@@ -562,6 +562,74 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no aof-use-
     }
 }
 
+# Two nodes. A merges first. Then P merges, and it saves an RDB for about 10 seconds before it removes the elements that A
+# deleted. Return when the GC cutoff of P passed all these writes (some heartbeats after the merge). The save still runs.
+proc mma_slow_save {A P net keys} {
+    mma_elem_outage $A $P $net $keys {foreach {type key} $keys {$A del $key}}
+    set now [clock microseconds]
+    mm_net_control [lindex $net 1] "heal *"
+    wait_for_condition 300 100 {[$A exists padp]} else {fail "A did not merge"}
+    $P config set rdb-key-save-delay [expr {10000000 / ([llength $keys] / 2 + 2)}]
+    mm_net_heal $net
+    wait_for_condition 300 100 {[status $P rdb_bgsave_in_progress] == 1 && [status $P mm_away_keys_pending] == [llength $keys] / 2} else {
+        fail "[status $P mm_away_keys_pending] keys wait"
+    }
+    wait_for_condition 170 50 {[status $P mvcc_gc_progress_clock] > $now} else {fail "the GC of P does not go on"}
+    after 500
+    assert_equal {1 0} [list [status $P rdb_bgsave_in_progress] [status $P mm_away_elements_removed]]
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test {MM away: the elements that a peer deleted go also after a save that is longer than the period of the GC} {
+        lassign $nodes A P
+        set keys {hash hash:late set set:late zset zset:late stream stream:late pathhash pathhash:late list list:late}
+        mma_slow_save $A $P $net $keys
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+        foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key n1]}
+        assert_equal 18 [status $P mm_away_elements_removed]
+        wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "the GC does not go on with the keys"}
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test {MM away: a partial write during a long save keeps its element} {
+        lassign $nodes A P
+        $A hset hash:late c 5
+        mma_slow_save $A $P $net {hash hash:late set set:late}
+        $P hincrby hash:late c 1
+        after 100
+        assert_equal 1 [status $P rdb_bgsave_in_progress]
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0} else {fail "[status $P mm_away_keys_pending] keys wait"}
+        assert_equal {6 {c n1}} [list [$P hget hash:late c] [lsort [$P hkeys hash:late]]]
+        assert_equal n1 [$P smembers set:late]
+    }
+}
+
+foreach end {FLUSHALL mm-remove-deleted-keys} {
+    mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+        test "MM away: the GC goes on with the keys that waited for the save after $end" {
+            lassign $nodes A P
+            mma_slow_save $A $P $net {hash hash:late set set:late}
+            assert {[status $P mvcc_element_clocks] > 0}
+            if {$end eq {FLUSHALL}} {
+                $P flushall
+                mma_elem_add $P hash hash:late o1
+            } else {
+                $P config set mm-remove-deleted-keys no
+                assert_equal 0 [status $P mm_away_keys_pending]
+                wait_for_condition 30 50 {[status $P mvcc_element_clocks] == 0} else {fail "[status $P mvcc_element_clocks] element clocks"}
+                assert_equal 1 [status $P rdb_bgsave_in_progress]
+            }
+            $P config set rdb-key-save-delay 0
+            wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [status $P rdb_bgsave_in_progress] == 0} else {fail "[status $P mm_away_keys_pending] keys wait"}
+            wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "[status $P mvcc_element_clocks] element clocks"}
+            assert_equal [expr {$end eq {FLUSHALL} ? {o1} : {k1 n1 o1 o2}}] [mma_elems $P hash hash:late]
+        }
+    }
+}
+
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
     test {MM away: a new write on a key that waits for the save keeps only the new element} {
         lassign $nodes A P
@@ -2066,9 +2134,10 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         }
     }
 }
-# After a failed save the node tries again in 60 seconds. The GC removes the log entries of the new writes before that.
+# After a failed save the node tries again in 60 seconds. The GC cutoff passes the new writes before that, and their log entries
+# stay until the removal.
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
-    test "MM away: a key that got a partial write while it waits for its removal stays, also after the GC of the log" {
+    test "MM away: a key that got a partial write while it waits for its removal stays, also after the GC cutoff passed the write" {
         lassign $nodes A P
         foreach k {new old} {
             $A set $k:set 10
@@ -2104,13 +2173,16 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         wait_for_condition 300 100 {[$A exists padp] == 1 && [status $A mm_mesh_closed] == 1} else {fail "A did not merge from P"}
         foreach k {set incr} {$P incr new:$k}
         foreach k {hset hincrby} {$P hincrby new:$k f 1}
-        wait_for_condition 300 100 {[status $P mm_ops_entries] == 0} else {fail "the log has [status $P mm_ops_entries] entries"}
-        assert_equal 8 [status $P mm_away_keys_pending]
+        set now [clock microseconds]
+        wait_for_condition 300 100 {[status $P mvcc_gc_progress_clock] > $now} else {fail "the GC of P does not go on"}
+        after 2500
+        assert_equal {4 8} [list [status $P mm_ops_entries] [status $P mm_away_keys_pending]]
         wait_for_condition 900 100 {[status $P mm_away_keys_pending] == 0} else {fail "the keys still wait"}
         assert_equal {pad padp} [lsort [concat [$P keys old:*] [$P keys pad*]]]
         assert_equal {11 2 2 2} [list [$P get new:set] [$P get new:incr] [$P hget new:hset f] [$P hget new:hincrby f]]
         assert_equal {1 1 1 1} [list [$A get new:set] [$A get new:incr] [$A hget new:hset f] [$A hget new:hincrby f]]
         assert_equal 4 [status $P mm_away_keys_removed]
+        wait_for_condition 300 100 {[status $P mm_ops_entries] == 0} else {fail "the log has [status $P mm_ops_entries] entries"}
     }
 }
 }

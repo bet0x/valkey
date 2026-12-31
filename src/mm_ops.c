@@ -83,6 +83,7 @@ void replicationMMOpMark(sds mk, uint64_t ts);
 int replicationMMOpMarkStays(uint64_t ts);
 void replicationMMOpMarkGone(uint64_t ts);
 int replicationMMAwayWaits(void);
+int mmAwayGcHolds(sds mk);
 void replicationMMAwayWritten(sds mk);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
@@ -7454,9 +7455,10 @@ static mmoKey *mmoKeepDropBeforeFold(sds mk, mmoKey *k) {
 }
 
 /* Remove the entries of a log that are older than the cutoff, MMO_GC_CHUNK entries at a time. At the deadline (0: no
- * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. */
+ * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. The log of a key that waits
+ * for its removal after a merge stays (mmAwayGcHolds()). */
 static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
-    if (mmSnapHolds(mk)) return;
+    if (mmSnapHolds(mk) || mmAwayGcHolds(mk)) return;
     size_t removed = 0;
     while (k->n && mmoAt(k, 0)->ts < gc->cutoff) {
         if (gc->stop) {

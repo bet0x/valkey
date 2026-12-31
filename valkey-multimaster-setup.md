@@ -1453,6 +1453,8 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,
   the keys stay and the node tries again after one minute. The node does not delete these files: delete them when you do
   not need them.
+  Until the removal, the node keeps the clocks and the partial writes of these keys longer than `mvcc-tombstone-max-age`,
+  also above `mvcc-tombstone-max-memory`. A flush of these keys or `mm-remove-deleted-keys no` ends this at once.
 - INFO multimaster: `mm_away_keys_removed`, `mm_away_elements_removed`, `mm_away_keys_pending` (keys that wait for the
   save, also those that lose only elements), `mm_away_saves`,
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).

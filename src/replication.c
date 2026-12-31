@@ -583,11 +583,12 @@ static struct {
 
 /* The local keys that a merge found to be deleted (mmAwayCollect()), until an RDB with them is on the disk and they are
  * removed (mmAwayCron()). written: the keys that got a write since then whose log entry is gone
- * (replicationMMAwayWritten()). */
+ * (replicationMMAwayWritten()). keys: the keys in found and saved, with the number of their entries (mmAwayGcHolds()). */
 static struct {
     list *found;
     list *saved;
     dict *written;
+    dict *keys;
     int saving;
     int again;
     mstime_t retry;
@@ -13325,6 +13326,8 @@ static int mmSlotsAll(const unsigned char *slots) {
     return 1;
 }
 
+static void mmAwayFlushed(void);
+
 /* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
  * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
@@ -13441,6 +13444,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     mvccClockRaise(ts);
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END, &mfi);
     if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
+    mmAwayFlushed();
 }
 
 /* The tie-break of the key clock of a key (mvccTieStr()), or NULL. */
@@ -18753,6 +18757,15 @@ static void mvccGcKeyClockHeld(sds mk, uint64_t ts) {
     mvcc_gc_slots.done_gen = 0;
 }
 
+/* Return 1 if the existing key mk, or elements of it, wait for their removal after a merge (mmAwayCron()). The GC then
+ * keeps the key clock, the element clocks, the record and the log of partial writes of the key, also above
+ * mvcc-tombstone-max-memory: the removal compares them with the clocks that the merge found. Without the clocks, each
+ * element looks like a newer write and stays (the save before the removal can take minutes). Without the log, a new
+ * partial write of an element is not seen and is lost. */
+int mmAwayGcHolds(sds mk) {
+    return mm_away_job.keys && dictFind(mm_away_job.keys, mk) && mvccComposedKeyExists(mk);
+}
+
 static void mvccGcKeyClockScan(void *privdata, void *entry) {
     const mvccKeyClockEntry *e = entry;
     mvccGcScan *gc = privdata;
@@ -18767,7 +18780,7 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
     if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || e->clock >= gc->cutoff
                                         : mvccGcKeepsTtlRegister(mvcc_key, cutoff))
         return;
-    if (!mvccComposedKeyExists(mvcc_key) && mvccGcHoldsTomb(mvcc_key, e->clock)) {
+    if (mvccComposedKeyExists(mvcc_key) ? mmAwayGcHolds(mvcc_key) : mvccGcHoldsTomb(mvcc_key, e->clock)) {
         mvccGcKeyClockHeld(mvcc_key, e->clock);
         return;
     }
@@ -18952,11 +18965,13 @@ static void mvccAgesMarkLate(sds mk, mvccKeyElems *e) {
     if (e->ages->dirty & MVCC_AGES_FEED && e->ages->next[1] && now >= e->ages->next[1] && mvcc_gc_feed) mvccGcMarkForReplicas(mk);
 }
 
-/* Return 1 if the GC keeps the element state e of the key mk: for its log of partial writes (mmOpsHoldsElems(), the bytes
- * of a large key are an estimate), or because its slot is importing. The source of the import removes its old state and
- * sends the change, and later items with only the changed elements (ELEMS) need the state that the source sent. */
+/* Return 1 if the GC keeps the element state e of the key mk: the key waits for its removal after a merge
+ * (mmAwayGcHolds()), or for its log of partial writes (mmOpsHoldsElems(), the bytes of a large key are an estimate), or
+ * because its slot is importing. The source of the import removes its old state and sends the change, and later items with
+ * only the changed elements (ELEMS) need the state that the source sent. */
 static int mvccGcHoldsElems(sds mk, mvccKeyElems *e) {
     if (server.cluster_enabled && clusterIsAnySlotImporting() && clusterIsSlotImporting(mvccComposedKeySlot(mk))) return 1;
+    if (mmAwayGcHolds(mk)) return 1;
     if (mmOpsKeyCount() == 0) return 0;
     size_t n = dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0);
     return mmOpsHoldsElems(mk, sdslen(mk), mvcc_gc.cutoff, e->reset.ts, e->charge + n * 128);
@@ -44818,7 +44833,8 @@ static void mmAwayElemsRefused(unsigned long n) {
 }
 
 /* A key of this node that the peer deleted (n 0), or that has n elements (names, with the clocks of their last writes) that
- * the peer deleted. A list has the ID keys of its elements as names. done: the elements before it are done. */
+ * the peer deleted. A list has the ID keys of its elements as names. done: the elements before it are done. waits: it is in
+ * mm_away_job.keys. */
 typedef struct mmAwayKey {
     sds mk;
     uint64_t clock;
@@ -44829,6 +44845,7 @@ typedef struct mmAwayKey {
     size_t n;
     size_t cap;
     size_t done;
+    int waits;
 } mmAwayKey;
 
 static void mmAwayElemsFree(mmAwayKey *k) {
@@ -44840,7 +44857,20 @@ static void mmAwayElemsFree(mmAwayKey *k) {
     k->n = k->cap = k->done = 0;
 }
 
+/* Free the entry p of mm_away_job. After the last entry of its key, the GC goes on with the key (mmAwayGcHolds()). */
 static void mmAwayKeyFree(void *p) {
+    mmAwayKey *k = p;
+    if (k->waits) {
+        dictEntry *de = dictFind(mm_away_job.keys, k->mk);
+        if (dictGetSignedIntegerVal(de) > 1)
+            dictSetSignedIntegerVal(de, dictGetSignedIntegerVal(de) - 1);
+        else
+            dictDelete(mm_away_job.keys, k->mk);
+        if (dictSize(mm_away_job.keys) == 0) {
+            dictRelease(mm_away_job.keys);
+            mm_away_job.keys = NULL;
+        }
+    }
     mmAwayElemsFree(p);
     sdsfree(((mmAwayKey *)p)->mk);
     zfree(p);
@@ -44853,6 +44883,14 @@ static void mmAwayFoundAdd(mmAwayKey *k) {
         listSetFreeMethod(mm_away_job.found, mmAwayKeyFree);
     }
     if (mm_away_job.written) dictDelete(mm_away_job.written, k->mk);
+    if (mm_away_job.keys == NULL) mm_away_job.keys = dictCreate(&mvccNameSetDictType);
+    dictEntry *de = dictFind(mm_away_job.keys, k->mk);
+    if (de == NULL) {
+        de = dictAddRaw(mm_away_job.keys, sdsdup(k->mk), NULL);
+        dictSetSignedIntegerVal(de, 0);
+    }
+    dictSetSignedIntegerVal(de, dictGetSignedIntegerVal(de) + 1);
+    k->waits = 1;
     listAddNodeTail(mm_away_job.found, k);
     mm_gaps.away = 1;
 }
@@ -45226,7 +45264,9 @@ static void mmAwayFeed(int dbid, robj **argv, int argc) {
 #define MM_AWAY_ELEMS_STEP 256
 
 /* Remove the next elements of k (at most MM_AWAY_ELEMS_STEP) that have no newer write since the merge found them. They go
- * without a clock, as after the GC of their tombstones, and the key clock stays. Return 1 if k is done. */
+ * without a clock, as after the GC of their tombstones, and the key clock stays. If a partial write that came after the merge
+ * left the log at the limit of its entries, and no record shows its element, all elements of a hash or sorted set stay. Return 1
+ * if k is done. */
 static int mmAwayElemsRemove(mmAwayKey *k) {
     int dbid;
     robj *keyobj, *o = mmAwayValue(k->mk, &dbid, &keyobj);
@@ -45238,7 +45278,8 @@ static int mmAwayElemsRemove(mmAwayKey *k) {
     } else if (mvccIsCollection(o)) {
         mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
         uint64_t reset = e ? e->reset.ts : mvccGetKeyClock(dbid, keyobj);
-        int type = o->type, argc = 2;
+        int type = o->type, argc = 2, ops = type == OBJ_HASH || type == OBJ_ZSET;
+        int unknown = ops && !mvccAgesValid(e) && mm_away_job.written && dictFind(mm_away_job.written, k->mk);
         robj **argv = mvccArgv(2 + (int)(end - k->done), type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : (type == OBJ_ZSET ? "ZREM" : "XDEL")), keyobj);
         sds *paths = zmalloc(sizeof(sds) * (end - k->done + 1));
         for (size_t i = k->done; i < end; i++) {
@@ -45247,7 +45288,7 @@ static int mmAwayElemsRemove(mmAwayKey *k) {
             char buf[CONFIG_RUN_ID_SIZE + 3];
             uint64_t clock = ce ? ((mvccClock *)dictGetVal(ce))->ts : reset;
             if (clock > k->clocks[i] && ce == NULL && mvccAgesGet(e, k->names[i], &age, buf)) clock = age.ts;
-            if (clock > k->clocks[i] || ((type == OBJ_HASH || type == OBJ_ZSET) && mmAwayOpAfter(dbid, keyobj, e, k->names[i], k->clocks[i])) || !mvccHasElement(o, k->names[i])) continue;
+            if (unknown || clock > k->clocks[i] || (ops && mmAwayOpAfter(dbid, keyobj, e, k->names[i], k->clocks[i])) || !mvccHasElement(o, k->names[i])) continue;
             if (type == OBJ_PATH_HASH)
                 paths[removed] = sdsdup(k->names[i]);
             else
@@ -45295,6 +45336,26 @@ static void mmAwayJobClear(void) {
     mmAwayWrittenFree();
 }
 
+/* A flush removed keys: those of them that wait for the save or the removal wait no more. The GC goes on with a new key of
+ * the same name at once, not after the next try of a save that the flush stopped. */
+static void mmAwayFlushed(void) {
+    list **lists[] = {&mm_away_job.found, &mm_away_job.saved};
+    if (!replicationMMAwayWaits()) return;
+    for (int i = 0; i < 2; i++) {
+        if (*lists[i] == NULL) continue;
+        listIter li;
+        listNode *ln;
+        listRewind(*lists[i], &li);
+        while ((ln = listNext(&li)) != NULL)
+            if (!mvccComposedKeyExists(((mmAwayKey *)listNodeValue(ln))->mk)) listDelNode(*lists[i], ln);
+        if (listLength(*lists[i])) continue;
+        listRelease(*lists[i]);
+        *lists[i] = NULL;
+    }
+    mm_gaps.away = replicationMMAwayWaits();
+    mmAwayWrittenFree();
+}
+
 /* Save the data of this node, with the keys of mm_away_job.found, to an own RDB file. The save of the node (dbfilename,
  * its save points, LASTSAVE) does not change. */
 static void mmAwaySave(void) {
@@ -45336,7 +45397,8 @@ int replicationMMAwaySaveAgain(void) {
 }
 
 /* A background save to the disk (a child or a forkless save) ended. Return 0 if it was not the save of mmAwaySave().
- * Without the file the keys stay, and the node tries again after one minute, or at once if multi-master stopped the save. */
+ * Without the file the keys stay, and the node tries again after one minute, or at once if multi-master stopped the save.
+ * No try if no key waits now (mmAwayFlushed(), mmAwayJobClear()). */
 int replicationMMAwaySaveDone(int ok) {
     if (!mm_away_job.saving) return 0;
     mm_away_job.saving = 0;
@@ -45346,6 +45408,7 @@ int replicationMMAwaySaveDone(int ok) {
         mm_away_job.elems_removed_now = 0;
         return 1;
     }
+    if (!replicationMMAwayWaits()) return 1;
     if (mm_away_job.again) {
         mm_away_job.retry = 0;
     } else {
