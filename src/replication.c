@@ -17754,6 +17754,13 @@ static int mvccAgesHasElement(robj *o, sds name) {
     return o->type == OBJ_SET ? setTypeIsMember(o, name) : mvccHasElement(o, name);
 }
 
+/* Return 1 if the last-ID register of e has a write that is older than the cutoff of the GC and that a node can lack. */
+static int mvccGcLastsWait(const mvccKeyElems *e) {
+    for (uint32_t i = 0; i < e->nlasts; i++)
+        if (e->lasts[i].clock.ts > mvcc_ages.safe && e->lasts[i].clock.ts < mvcc_gc.cutoff) return 1;
+    return 0;
+}
+
 /* The value of the composed key mk if the element GC keeps a record of its elements (mvccAges), or can start one: the
  * reset clock is newer than mvcc_ages.safe, so a node that is away can lack a write of it, and there is room. A new
  * record needs a reset clock that such a node can have, or none, if the records use more than half of their limit. Else
@@ -17763,7 +17770,7 @@ static robj *mvccAgesValue(sds mk, mvccKeyElems *e) {
     int valid = mvccAgesValid(e), dbid;
     uint64_t safe = mvcc_ages.safe;
     int peers = safe || mmDeadNodeHolds() || (server.upstream_runtime && listLength(server.upstream_runtime));
-    if (!peers || mvccAgesOver(0) || (valid && e->reset.ts <= safe && e->ages->top <= safe && e->ages->ops <= safe) ||
+    if (!peers || mvccAgesOver(0) || (valid && e->reset.ts <= safe && e->ages->top <= safe && e->ages->ops <= safe && !mvccGcLastsWait(e)) ||
         (!valid && safe && e->reset.ts > safe + MVCC_AGES_LAG_US && mvccAgesOver(mvccAgesLimit() / 2))) {
         if (e->ages) {
             mmSnapBefore(MM_SNAP_ELEMS, mk);
@@ -17924,9 +17931,25 @@ static int mvccGcHoldsElems(sds mk, mvccKeyElems *e) {
     return mmOpsHoldsElems(mk, sdslen(mk), mvcc_gc.cutoff, e->reset.ts, e->charge + n * 128);
 }
 
-/* The GC removes the writes of the last-ID register of a stream that are older than this clock (mvccAgesEnd()). */
-static uint64_t mvccGcLastsCutoff(const mvccKeyElems *e, uint64_t cutoff) {
-    return mvccAgesValid(e) && mvcc_ages.safe + 1 < cutoff ? mvcc_ages.safe + 1 : cutoff;
+/* The GC of the last-ID register of the stream key mk with the entry e (o: mvccAgesValue()). With a record, the writes
+ * that a node can lack stay (mvccAgesEnd()). Such a write can pass the cutoff before each element clock that starts the
+ * record: an XADD whose entry got an XDEL some time later, or an XSETID. Then it starts the record. Before, the register
+ * lost it, and a late DEL of the key that is older than it removed an empty stream that stays on the other nodes.
+ * Return 1 if the entry changed. */
+static int mvccGcLasts(sds mk, mvccKeyElems *e, robj *o) {
+    uint64_t cutoff = mvcc_gc.cutoff;
+    int changed = 0;
+    if (o && !mvccAgesValid(e) && mvccGcLastsWait(e)) {
+        if (mvccAgesOver(sizeof(mvccAges) + 128)) {
+            mvcc_ages.refused++;
+        } else {
+            mvccAgesNew(e, mvccAgesOpsOf(mk));
+            e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+            changed = 1;
+        }
+    }
+    if (mvccAgesValid(e) && mvcc_ages.safe + 1 < cutoff) cutoff = mvcc_ages.safe + 1;
+    return mvccStreamLastPrune(e, cutoff, NULL, 1) || changed;
 }
 
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
@@ -17991,7 +18014,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     }
     if (e->nprev || e->nlasts) mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
     if (e->nprev) mvccTtlPrevPrune(e, gc->cutoff, NULL);
-    if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, gc->cutoff), NULL, 1)) {
+    if (e->nlasts && mvccGcLasts(mvcc_key, e, scan)) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
     }
@@ -18228,7 +18251,7 @@ static int mvccGcElemsBigStep(long long deadline) {
         mmSnapBefore(MM_SNAP_ELEMS, bk->mk);
         mvccFieldTtlCompact(e);
         if (e->nprev) mvccTtlPrevPrune(e, mvcc_gc.cutoff, NULL);
-        if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, mvcc_gc.cutoff), NULL, 1)) {
+        if (e->nlasts && mvccGcLasts(bk->mk, e, ctx.o)) {
             mvccMarkComposed(bk->mk);
             mvccGcMarkForReplicas(bk->mk);
         }

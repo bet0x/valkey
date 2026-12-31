@@ -1498,6 +1498,76 @@ mma_mesh 2 [list rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-div
 }
 }
 
+# A stream can be empty and still be a key with a last ID, so each check also reads EXISTS and the last ID. One node
+# deletes the key, the other one moves its last ID later (XADD or XSETID) and removes an entry with XDEL 1.2 s after that.
+# The GC runs each second, so it passes the write of the last ID before the XDEL. The late DEL then removes the older entries,
+# and the stream stays with its last ID, as without a GC. Before, the GC removed the clock of the last ID, and the late
+# DEL removed the key on one node only. With a restart, P has this state from its RDB.
+if {[mm_net_supported]} {
+foreach restart {no rdb} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergence-repair no} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+    if {$restart eq {rdb}} {$P config set save "3600 1000000"}
+    $P config rewrite
+
+    test "MM away: a late DEL keeps the last ID of a stream when a forced GC passed the last ID before a newer XDEL (restart $restart)" {
+        foreach k {xadd:a xadd:p xsetid:a xsetid:p} {
+            foreach id {1-1 1-2} {$A xadd $k $id e 1}
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        $P del xadd:a xsetid:a
+        $A del xadd:p xsetid:p
+        after 20
+        foreach {n w} [list $A a $P p] {
+            $n xadd xadd:$w 3-1 e 1
+            $n xsetid xsetid:$w 9-1
+        }
+        after 1200
+        foreach {n w} [list $A a $P p] {
+            $n xdel xadd:$w 3-1
+            $n xdel xsetid:$w 1-1
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        after 4500
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        if {$restart ne {no}} {
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+        }
+        wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [$R debug digest] eq [$P debug digest]} else {fail "the replica has other data"}
+        mm_net_heal $net
+        $A set enda 1
+        $P set endp 1
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$P exists enda] && [$A exists endp]} else {fail "the frames did not come"}
+        wait_for_condition 100 100 {[$R exists enda] && [$R debug digest] eq [$P debug digest]} else {fail "the replica has other data after the heal"}
+        set bad {}
+        foreach {n who} [list $A A $P P $R replica] {
+            foreach {k last} {xadd:a 3-1 xadd:p 3-1 xsetid:a 9-1 xsetid:p 9-1} {
+                set have [list exists [$n exists $k] entries [$n xrange $k - +]]
+                if {[$n exists $k]} {lappend have last [dict get [$n xinfo stream $k] last-generated-id]}
+                if {$have ne [list exists 1 entries {} last $last]} {lappend bad "$k on $who: $have"}
+            }
+        }
+        assert_equal {} $bad
+        assert_equal 1 [mma_equal $nodes]
+        foreach n $nodes {
+            assert_equal 0 [status $n mm_divergence_repairs]
+            $n debug mm-tombstone-check
+            $n debug mm-ops-check
+        }
+    }
+}
+}
+}
+}
+
 # The node with the old RDB has a GC cutoff above the writes that it lost.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
