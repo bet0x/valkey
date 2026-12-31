@@ -5625,6 +5625,9 @@ typedef struct mmOriginProgress {
     int hole; /* 1 if frames hole_lo..hole_hi of the origin are not processed and its link does not carry them. */
     unsigned long long hole_lo;
     unsigned long long hole_hi;
+    unsigned long long hole_more; /* The holes after hole_log_ms that only counted (mmOriginHoleLog()). */
+    long long hole_log_ms;        /* The last line for a hole in the log (monotonic ms), 0: none. */
+    int hole_told;                /* The last line said that a hole is open. */
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
     uint64_t dclamped;                /* The highest data cover before a new process of the origin lowered it (mmDataCoverClamp()). */
@@ -6576,11 +6579,46 @@ static int rreplaySeenCovers(sds origin, const mmOriginProgress *p, unsigned lon
 static int mmOriginHoleOpen(sds origin, mmOriginProgress *p) {
     if (!p->hole) return 0;
     if (!rreplaySeenCovers(origin, p, p->hole_lo, p->hole_hi)) return 1;
-    serverLog(LL_NOTICE, "Origin %s: this node processed its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
-              origin, p->hole_lo, p->hole_hi);
+    if (p->hole_told && p->hole_more == 0) {
+        serverLog(LL_NOTICE, "Origin %s: this node processed its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
+                  origin, p->hole_lo, p->hole_hi);
+        p->hole_told = 0;
+    }
     p->hole = 0;
     mm_from_holes_filled++;
     return 0;
+}
+
+#define MM_HOLE_LOG_MS 10000
+
+/* Log a new or larger hole of the origin. The first one goes to the log at once. Under overload own frames can leave
+ * the queue of the origin before each frame, many times in one ms: the next ones in MM_HOLE_LOG_MS only count, and
+ * mmOriginHoleLogCron() writes one line for them. */
+static void mmOriginHoleLog(sds origin, mmOriginProgress *p, unsigned long long from) {
+    long long now = getMonotonicUs() / 1000;
+    if (p->hole_more || (p->hole_log_ms && now - p->hole_log_ms < MM_HOLE_LOG_MS)) {
+        p->hole_more++;
+        return;
+    }
+    p->hole_log_ms = now;
+    p->hole_told = 1;
+    serverLog(LL_WARNING, "Origin %s: its forward link carries its frames from replay id %llu, and this node did not process its frames %llu to %llu. Its progress stays until these frames come or a merge from it completes.",
+              origin, from, p->hole_lo, p->hole_hi);
+}
+
+/* The line for the holes of the origin that only counted (mmOriginHoleLog()), at the end of each MM_HOLE_LOG_MS. */
+static void mmOriginHoleLogCron(sds origin, mmOriginProgress *p) {
+    long long now = getMonotonicUs() / 1000;
+    if (p->hole_more == 0 || now - p->hole_log_ms < MM_HOLE_LOG_MS) return;
+    if (p->hole)
+        serverLog(LL_WARNING, "Origin %s: its forward link had %llu more holes in the last %lld seconds. This node did not process its frames %llu to %llu. Its progress stays until these frames come or a merge from it completes.",
+                  origin, p->hole_more, (now - p->hole_log_ms) / 1000, p->hole_lo, p->hole_hi);
+    else
+        serverLog(LL_WARNING, "Origin %s: its forward link had %llu more holes in the last %lld seconds, the last one with its frames %llu to %llu. No hole is open now.",
+                  origin, p->hole_more, (now - p->hole_log_ms) / 1000, p->hole_lo, p->hole_hi);
+    p->hole_told = p->hole;
+    p->hole_more = 0;
+    p->hole_log_ms = now;
 }
 
 /* Check the hole of the forward link c of an origin with the progress p (REPLCONF mm-from: the link carries each frame
@@ -6602,8 +6640,7 @@ static void mmOriginProgressCheckFrom(client *c, mmOriginProgress *p) {
     p->gap = 1;
     p->updated = server.unixtime;
     mm_from_holes++;
-    serverLog(LL_WARNING, "Origin %s: its forward link carries its frames from replay id %llu, and this node did not process its frames %llu to %llu. Its progress stays until these frames come or a merge from it completes.",
-              origin, from, p->hole_lo, p->hole_hi);
+    mmOriginHoleLog(origin, p, from);
 }
 
 /* REPLCONF mm-from <replay-id> on the forward link c of an origin (upstreamRuntimeAnnounceFrom() of the origin). Set
@@ -11299,7 +11336,7 @@ static void mmOriginGapEnd(sds origin, mmOriginProgress *p, unsigned long long m
         if (p->hole_hi <= merged_hi) {
             serverLog(LL_NOTICE, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
                       origin, p->hole_lo, p->hole_hi);
-            p->hole = 0;
+            p->hole = p->hole_told = 0;
             mm_from_holes_filled++;
         } else {
             serverLog(LL_WARNING, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu. Its frames %llu to %llu, which its forward link did not carry, are a hole that opened after the start of the merge: they stay a hole until they come or the next merge from it completes.",
@@ -11324,7 +11361,7 @@ static void mmRepairSyncStart(mmRepairRequest *r) {
  * tells its replay id again). The gap stays only for a queued repair. */
 static void mmOriginHoleDrop(sds origin, mmOriginProgress *p) {
     if (!p->hole) return;
-    p->hole = 0;
+    p->hole = p->hole_told = 0;
     p->gap = mmRepairQueueHasOrigin(origin);
 }
 
@@ -11341,8 +11378,10 @@ static void mmOriginHoleCron(void) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         sds origin = dictGetKey(de);
-        if (!p->hole) continue;
-        if (!mmOriginHoleOpen(origin, p)) {
+        int had = p->hole, open = mmOriginHoleOpen(origin, p);
+        mmOriginHoleLogCron(origin, p);
+        if (!open) {
+            if (!had) continue;
             p->gap = mmRepairQueueHasOrigin(origin);
             continue;
         }

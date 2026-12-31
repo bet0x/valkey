@@ -496,6 +496,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set rdb-key-save-delay 20000
         set loglines [count_log_lines 0]
         set done [count_log_message 0 "completed: its lost frames are repaired"]
+        set holes [getInfoProperty [$C info multimaster] mm_link_holes]
         if {$fail} {assert_equal OK [$C debug mm-session-fail 3]}
         $C debug mm-stream-drop 100000
         $C config set primaryauth ""
@@ -511,7 +512,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         $A replicaof add $C_host $C_port
         $A set mm:late:$r:second 1
-        wait_for_log_messages 0 {"*its forward link carries its frames from replay id*"} $loglines 100 50
+        wait_for_condition 100 50 {[getInfoProperty [$C info multimaster] mm_link_holes] > $holes} else {fail "no second hole"}
         assert_equal $done [count_log_message 0 "completed: its lost frames are repaired"]
         wait_for_condition 300 100 {
             [count_log_message 0 "completed: its lost frames are repaired"] > $done
@@ -708,4 +709,36 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [srv -1 port] [status $A master_port]
     }
 }
+}
+
+# Under overload own frames can leave the queue of a node before each frame, so its link tells a new first replay id
+# (REPLCONF mm-from) thousands of times in a minute. The log had one line for each.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+    test {MM upstreams: many holes of a forward link give one line in the log at once, and then one line for each period} {
+        set origin [string repeat a 40]
+        set peer [valkey_client]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer} [list replconf uuid $origin] {replconf mm-boot 1}] {
+            $peer {*}$cmd
+        }
+        set first "its forward link carries its frames from replay id"
+        for {set i 2} {$i <= 201} {incr i} {$peer replconf mm-from $i}
+        assert_equal 200 [getInfoProperty [r info multimaster] mm_link_holes]
+        assert_equal 1 [count_log_message 0 "$first 2, and this node did not process its frames 1 to 1"]
+        assert_equal 1 [count_log_message 0 $first]
+        wait_for_log_messages 0 {"*had 199 more holes in the last 1? seconds. This node did not process its frames 1 to 200.*"} 0 150 100
+
+        set ts [clock microseconds]
+        for {set i 1} {$i <= 200} {incr i} {mm_peer_rreplay $peer $origin 9 $i [expr {$ts + $i}] SET mm:holes:$i v}
+        wait_for_log_messages 0 {"*this node processed its frames 1 to 200, which its forward link did not carry. Its progress moves again.*"} 0 30 100
+
+        for {set i 202} {$i <= 206} {incr i} {
+            $peer replconf mm-from $i
+            mm_peer_rreplay $peer $origin 9 [expr {$i - 1}] [expr {$ts + $i}] SET mm:holes:$i v
+        }
+        wait_for_log_messages 0 {"*had 5 more holes in the last 1? seconds, the last one with its frames * to 205. No hole is open now.*"} 0 150 100
+        assert_equal 1 [count_log_message 0 $first]
+        assert_equal 2 [count_log_message 0 "more holes in the last"]
+        assert_equal 1 [count_log_message 0 "Its progress moves again"]
+        $peer close
+    }
 }
