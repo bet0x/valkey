@@ -97,8 +97,8 @@ The behavior that this branch implements includes:
    of a module command must name each key that it uses (as for ACL and cluster mode).
 
    Admin commands, and the commands that upstream Valkey refuses during a load in the background, still get LOADING. A
-   served write goes to the AOF, the replicas and the peers at once. Above `maxmemory`, a write gets OOM (a merge does
-   not evict keys). Clients blocked on a key (`BLPOP`) continue after the merge.
+   served write goes to the AOF, the replicas and the peers at once. Above `maxmemory`, the merge evicts keys
+   between its steps, and a write gets OOM only if no key can go (for example with `noeviction`). Clients blocked on a key (`BLPOP`) continue after the merge.
 
    `INFO multimaster` shows:
    - `mm_status:merging` and `mm_ready:1`.

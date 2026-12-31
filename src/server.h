@@ -4283,6 +4283,8 @@ void replicationMMMergeLoadEnds(int success);
 #define MM_MERGE_ADMIT_OOM 3
 int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_command);
 void replicationMMMergeServeBegin(void);
+unsigned long replicationMMMergeEvictTimeLimitUs(void);
+int replicationMMMergeKeepsEvictKey(int dbid, robj *keyobj);
 void replicationMMMergeModuleKey(const char *module, int dbid, robj *keyobj, int write);
 void replicationMMMergeModuleCall(const char *module, client *c);
 void replicationMMMergeServeEnd(void);

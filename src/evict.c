@@ -56,6 +56,7 @@
  * Empty entries have the key pointer set to NULL. */
 #define EVPOOL_SIZE 16
 #define EVPOOL_CACHED_SDS_SIZE 255
+#define EVICT_MERGE_KEPT_MAX 1000 /* Keys of a multi-master merge that one eviction cycle skips. */
 struct evictionPoolEntry {
     unsigned long long idle; /* Object idle time (inverse frequency for LFU) */
     sds key;                 /* Key name. */
@@ -477,6 +478,8 @@ int performEvictions(void) {
     }
 
     unsigned long eviction_time_limit_us = evictionTimeLimitUs();
+    unsigned long kept = 0, merge_time_limit_us = replicationMMMergeEvictTimeLimitUs();
+    if (merge_time_limit_us > eviction_time_limit_us) eviction_time_limit_us = merge_time_limit_us;
 
     latencyStartMonitor(latency);
 
@@ -597,6 +600,12 @@ int performEvictions(void) {
         if (bestkey) {
             db = server.db[bestdbid];
             robj *keyobj = createStringObject(bestkey, sdslen(bestkey));
+            if (replicationMMMergeKeepsEvictKey(bestdbid, keyobj)) {
+                decrRefCount(keyobj);
+                if (++kept < EVICT_MERGE_KEPT_MAX && elapsedUs(evictionTimer) <= eviction_time_limit_us) continue;
+                startEvictionTimeProc();
+                break;
+            }
             delta = evictSingleKey(db, keyobj, bestslot);
             mem_freed += delta;
             decrRefCount(keyobj);

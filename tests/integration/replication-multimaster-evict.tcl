@@ -739,3 +739,81 @@ start_server [list overrides $mme_overrides] {
     }
 }
 }
+
+# A merge of more data than maxmemory. The node evicts between the steps of the merge: it stays near maxmemory, and its
+# clients get no OOM. The first merge goes to a node with few keys (the peer key clocks go to the node as a whole), the
+# second one to a node with local keys, also hashes that merge element by element.
+proc mme_merge_writes {r level what} {
+    set value [string repeat w 1000]
+    set errors 0
+    set writes 0
+    set over 0
+    set limit [lindex [$r config get maxmemory] 1]
+    for {set i 0} {$i < 2000} {incr i} {
+        set merging [expr {[status $r mm_status] eq {merging}}]
+        if {!$merging && $writes} break
+        if {!$merging} {after 5; continue}
+        for {set j 0} {$j < 20} {incr j} {
+            if {[catch {$r set w:$what:$writes $value} e]} {
+                incr errors
+                assert_match {*OOM*} $e
+            }
+            incr writes
+        }
+        set over [expr {max($over, [s $level used_memory] - $limit)}]
+    }
+    assert_morethan $writes 100
+    return [list $errors $over]
+}
+
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    set A [srv -1 client]
+    set P [srv 0 client]
+    set fill {
+        for i = 1, 20000 do server.call('set', 's:' .. i, string.rep(ARGV[1], 1500)) end
+        for i = 1, 500 do for f = 1, 20 do server.call('hset', 'h:' .. i, ARGV[1] .. f, string.rep('v', 100)) end end
+    }
+
+    test {MM evict merge: a merge above maxmemory evicts keys, and the clients get no OOM} {
+        $P eval $fill 0 a
+        $A config set maxmemory-policy allkeys-random
+        $A config set maxmemory [expr {[s -1 used_memory] + 12000000}]
+        $A config set multi-master-merge-step-delay 50000
+        $P config set mm-divergence-repair no
+        $A replicaof add [srv 0 host] [srv 0 port]
+        lassign [mme_merge_writes $A -1 first] errors over
+        assert_equal 0 $errors
+        assert_lessthan $over 6000000
+        assert_morethan [s -1 evicted_keys] 10000
+        assert_morethan [status $A mm_merge_bulk_keys] 0
+
+        $A replicaof remove [srv 0 host] [srv 0 port]
+        $P eval $fill 0 b
+        $A eval {for i = 1, 500 do server.call('hset', 'h:' .. i, 'own', i) end} 0
+        set evicted [s -1 evicted_keys]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        lassign [mme_merge_writes $A -1 second] errors over
+        assert_equal 0 $errors
+        assert_lessthan $over 6000000
+        assert_morethan [expr {[s -1 evicted_keys] - $evicted}] 10000
+    }
+
+    test {MM evict merge: the evicted keys come back complete when the node has memory again} {
+        $A config set maxmemory 0
+        $A config set multi-master-merge-step-delay 0
+        $P replicaof add [srv -1 host] [srv -1 port]
+        foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+        wait_for_condition 600 100 {[mme_same $A $P] && [$A dbsize] >= 20500} else {
+            fail "A has [$A dbsize] keys, P [$P dbsize]"
+        }
+        foreach n [list $A $P] {
+            assert_equal [string repeat b 1500] [$n get s:20000]
+            foreach h {h:1 h:250 h:500} {
+                foreach f {a1 a20 b1 b20} {assert_equal [string repeat v 100] [$n hget $h $f]}
+            }
+        }
+        assert_equal [$A debug digest-value h:250] [$P debug digest-value h:250]
+    }
+}
+}

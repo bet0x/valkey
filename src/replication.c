@@ -13751,6 +13751,8 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
 #define MM_MERGE_HOLD_WRITES 1
 #define MM_MERGE_HOLD_ALL 2
 
+#define MM_MERGE_EVENTS_MS 10
+
 static int mm_merge_phase = MM_MERGE_PHASE_NONE;
 static dict *mm_merge_hold = NULL;
 static const rdbSaveInfo *mm_merge_rsi = NULL;
@@ -13824,6 +13826,9 @@ static void mmAwayListRefused(void *mk, size_t n);
 static int mm_away_feed = 0;
 static int mm_away_split = 0;
 static int mm_merge_admit_write = 0;
+static int mm_merge_evict_step = 0;
+static int mmMergeEvict(int merge_step);
+static void mmMergeServeStart(void);
 static int mm_merge_module_logged = 0;
 static int mm_merge_saved_loading;
 static int mm_merge_saved_merge_loading;
@@ -13990,8 +13995,9 @@ static int mmMergeAdmitCommand(struct serverCommand *cmd, robj **argv, int argc,
  * of the peer before the first key), so it wins over the peer value, and a read sees the old or the merged value of
  * each key. The command waits for the end of the merge (MM_MERGE_ADMIT_HOLD, blockPostponeClient()) if the merge has
  * work for one of its keys that the command can change or see in the middle (mmMergeKeyHold()), if it can use keys that
- * are not in its arguments, and for each write outside the load of the keys. A write that the merge serves gets OOM
- * above maxmemory: a merge does not evict keys. Links of peers, primaries and replicas keep the old rules. */
+ * are not in its arguments, and for each write outside the load of the keys. Above maxmemory, a write
+ * that the merge serves evicts keys as out of a merge (mmMergeEvict()), and gets OOM if no key can go. Links of peers,
+ * primaries and replicas keep the old rules. */
 int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_command) {
     if (mm_merge_phase == MM_MERGE_PHASE_NONE || !server.active_replica || !server.multi_master || c->cmd == NULL)
         return MM_MERGE_ADMIT_NONE;
@@ -14024,7 +14030,7 @@ int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_comm
         if (!mm_merge_held) mm_merge_held_since = getMonotonicUs();
         mm_merge_held = 1;
     } else if (admit == MM_MERGE_ADMIT_SERVE && is_write_command && is_denyoom_command && server.maxmemory &&
-               getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR) {
+               mmMergeEvict(0) == EVICT_FAIL) {
         admit = MM_MERGE_ADMIT_OOM;
     }
     return admit;
@@ -14105,6 +14111,12 @@ void replicationMMMergeModuleCall(const char *module, client *c) {
  * expires keys (a write, or each command in KEYS), it gets keyspace notifications as a client write (not as a change of
  * the merge), and modules do not see the merge flags. */
 void replicationMMMergeServeBegin(void) {
+    mmMergeServeStart();
+    server.mm_merge_served_cmds++;
+}
+
+/* The state of a served command (replicationMMMergeServeBegin()), also for the evictions of a merge. */
+static void mmMergeServeStart(void) {
     serverAssert(!server.mm_merge_serving);
     mm_merge_saved_loading = server.loading;
     mm_merge_saved_merge_loading = server.mm_merge_loading;
@@ -14113,7 +14125,6 @@ void replicationMMMergeServeBegin(void) {
     server.mm_merge_loading = 0;
     mvcc_aof_paused = 0;
     server.mm_merge_serving = (mm_merge_phase == MM_MERGE_PHASE_KEYS || mm_merge_admit_write) ? 1 : 2;
-    server.mm_merge_served_cmds++;
 }
 
 void replicationMMMergeServeEnd(void) {
@@ -14121,6 +14132,48 @@ void replicationMMMergeServeEnd(void) {
     server.mm_merge_loading = mm_merge_saved_merge_loading;
     mvcc_aof_paused = mm_merge_saved_aof_paused;
     server.mm_merge_serving = 0;
+}
+
+/* Evict keys in a merge above maxmemory, so the data that the merge adds does not put the node above it: between the
+ * steps of the merge (merge_step 1, up to MM_MERGE_EVENTS_MS), or for a served write (merge_step 0, the time of a normal
+ * eviction). An eviction is as a served write of the key: it runs where a served DEL can run, not for a key that has
+ * merge work (replicationMMMergeKeepsEvictKey()). A key that goes before the merge loads it comes back with the peer
+ * value. Return the result of performEvictions(). */
+static int mmMergeEvict(int merge_step) {
+    if (server.maxmemory == 0) return EVICT_OK;
+    if (mm_merge_phase == MM_MERGE_PHASE_NONE || mm_merge_phase == MM_MERGE_PHASE_PREP ||
+        (mm_merge_phase == MM_MERGE_PHASE_AUX && !mm_merge_aux_ready))
+        return EVICT_OK;
+    if (getMaxmemoryState(NULL, NULL, NULL, NULL) == C_OK) return EVICT_OK;
+    int admit_write = mm_merge_admit_write;
+    mm_merge_admit_write = 1;
+    mm_merge_evict_step = merge_step;
+    mmMergeServeStart();
+    int result = performEvictions();
+    replicationMMMergeServeEnd();
+    mm_merge_evict_step = 0;
+    mm_merge_admit_write = admit_write;
+    return result;
+}
+
+/* The time limit of an eviction between the steps of a merge, 0 for each other eviction. */
+unsigned long replicationMMMergeEvictTimeLimitUs(void) {
+    return mm_merge_evict_step ? MM_MERGE_EVENTS_MS * 1000 : 0;
+}
+
+/* Return 1 if an eviction must not remove the key keyobj now: a merge runs and has work for the key (mmMergeKeyHold()),
+ * or the key has a log of partial writes that joins the merge at its end. Else, in a merge, note the key as touched
+ * before it goes, and forget that the merge changed it: the notification of the key is "evicted". */
+int replicationMMMergeKeepsEvictKey(int dbid, robj *keyobj) {
+    if (!server.mm_merge_serving || mm_merge_phase == MM_MERGE_PHASE_NONE) return 0;
+    if (mmMergeKeyHold(dbid, keyobj)) return 1;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int logged = mmOpsHasState(mk, sdslen(mk));
+    sdsfree(mk);
+    if (logged) return 1;
+    mmMergeNoteTouchedKey(dbid, keyobj);
+    mvccMergeUnmarkKey(dbid, keyobj);
+    return 0;
 }
 
 /* Return 1 while a full sync with merge runs. The clients blocked on keys continue after it. */
@@ -14562,19 +14615,19 @@ static int mmMergeCanYield(void) {
     return mm_yield_depth > 0 && !ProcessingEventsWhileBlocked && !server.in_fork_child && !server.execution_nesting && !mm_snap_encoding;
 }
 
-#define MM_MERGE_EVENTS_MS 10
-
 /* Process the events of the clients as during a load, each MM_MERGE_EVENTS_MS (or loading-process-events-interval-ms
  * if it is shorter): the clients get their replies during the merge (replicationMMMergeAdmit()), the frames of peer
- * links wait (replicationMMHoldsInput()). server.loading is set only for the events. The timers do not run, so a
- * forkless save gets its time slice here, and the clients that waited for its keys run again (save: a save was active at
- * the last call). */
+ * links wait (replicationMMHoldsInput()). Above maxmemory, keys go first (mmMergeEvict()). server.loading
+ * is set only for the events. The timers do not run, so a forkless save gets its time slice here, and the clients that
+ * waited for its keys run again (save: a save was active at the last call). */
 static void mmMergeYieldIfDue(void) {
     static int save = 0;
     monotime now = getMonotonicUs();
     long long interval_ms = server.loading_process_events_interval_ms;
     if (interval_ms > MM_MERGE_EVENTS_MS) interval_ms = MM_MERGE_EVENTS_MS;
     if (now - mm_merge_yield_last < (monotime)interval_ms * 1000) return;
+    mmMergeEvict(1);
+    now = getMonotonicUs();
     if (bgIteration_iterationActive()) {
         save = 1;
         bgIteration_feedWhileBlocked();
@@ -15973,7 +16026,7 @@ static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
 /* This node removes the key with the value val (NULL: elements of it) without a delete (dbGenericDelete()): an eviction, or a
  * write that does not go to the replicas. The peers keep the key. A plain replica of this node gets the state before the DEL of the key. */
 void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
-    if (!server.active_replica || !server.multi_master || server.loading || server.mm_merging || dbid < 0) return;
+    if (!server.active_replica || !server.multi_master || server.loading || (server.mm_merging && !server.mm_merge_serving) || dbid < 0) return;
     uint64_t now = (uint64_t)ustime();
     if (server.mvcc_clock > now) now = server.mvcc_clock;
     mvccPartialForgetElems(dbid, key, val);
