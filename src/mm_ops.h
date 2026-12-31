@@ -119,6 +119,9 @@ unsigned long mmOpsKeyCount(void);
 
 void mmOpsMergeBegin(void);
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len, uint64_t floor);
+void mmOpsMergeLate(void);
+void mmOpsMergeBothLack(void);
+int mmOpsMergeHasLog(sds mk);
 unsigned long mmOpsMergeEnd(uint64_t floor);
 void mmOpsMergeBaseFrom(sds mk, uint64_t floor);
 int mmOpsMergeHasBase(sds mk);

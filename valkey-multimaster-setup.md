@@ -1104,6 +1104,10 @@ Other fields (not a complete list):
   `mvcc-tombstone-max-memory` passed them, because a peer can lack them. The bytes are an estimate, with the element clocks
   that stay for them. Both go to 0 when all nodes have the writes.
 - `mm_ops_kept_dropped`: partial writes that left the logs above `multi-master-ops-keep-memory` while a peer could lack them.
+- `mm_ops_late_applied`, `mm_ops_late_lost`, `mm_ops_late_unknown`: partial writes in merges that are older than the GC floor.
+  The first are writes that the other node never had, and they applied. The second are such writes that are lost, or keys of
+  which each node had such writes without a log. For the third it is not known if the other node had them, so they did not apply (see "A removed node that
+  comes back").
 - `mm_partial_held`: values that the last merge kept different on the two nodes, because it is not known which node has all
   writes (see "A node that comes back after a long outage").
 - `mm_partial_newest_wins`: values where no node had all writes, so the newest write won and another write was lost.
@@ -1561,6 +1565,30 @@ pair of nodes that merges first. With `no`, the deleted elements
 of a key also come back. When you set `no`, the keys that wait for the save or the removal stay. The peers take
 them back in the repair of the divergence, so keep `mm-divergence-repair yes`. When you set `yes` again, the keys that
 are missing at that time are not deletes.
+
+### A removed node that comes back
+
+After `REPLICAOF REMOVE`, `MULTIMASTER FORGET`, or the remove of its cluster from
+`multi-master-peers`, the other nodes keep nothing for the node. The rule is the same for each of these commands: **a removed
+node comes back with an empty data directory.** Stop it, move its RDB, AOF and `*.local` files away, start it, and add it.
+Do not use `FLUSHALL` for this: a flush is a write, and the other nodes can get it.
+
+If the node took writes that you need, you can add it with its data. The nodes then do this:
+
+- Full writes (`SET`, `HSET`, `SADD`, `RPUSH`, `XADD` and the like) merge as after an outage.
+- `INCR`, `INCRBYFLOAT`, `PFADD`, `HINCRBY`, `HINCRBYFLOAT` and `ZINCRBY` of the time apart apply one time, if the nodes can
+  prove that the others never had them (`mm_ops_late_applied`).
+- `APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD` and `INCREX` apply if no other node has a newer partial write of the same key.
+  Else they are lost (`mm_ops_late_lost`, and a warning in the log).
+- Older partial writes of the node are also lost if the others folded the log of the key after them
+  (`multi-master-ops-key-max-entries`). If the logs of both sides are gone, only the writes of one side stay in the key. Both
+  cases count in `mm_ops_late_lost`.
+- Without a proof, for example after a restart that lost the state, or if the node comes back with a new origin ID, partial
+  writes that are older than the GC floor do not apply (`mm_ops_late_unknown`, and a warning in the log).
+- Update all nodes before you add a removed node. With a node of an older version in the mesh, the partial writes of the time
+  apart can be lost, and that node does not count or log it. The nodes still end with the same data, and the repair stops.
+- A key that the others deleted can come back, if the node also wrote it (see "In doubt" in "A node that comes back after a long outage"). In cluster mode with three or
+  more clusters, a deleted key can also come back if the node did not write it.
 
 ### A node that is gone
 

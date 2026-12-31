@@ -89,6 +89,10 @@ void replicationMMAwayWritten(sds mk);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 int replicationMMAwayOpKept(sds mk, sds name);
+int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break);
+uint64_t replicationMMMergeOpsFloor(sds mk);
+uint64_t replicationMMFoldClock(int dbid, robj *keyobj);
+int replicationMMOpInOrder(int dbid, robj *keyobj, sds mk, int in, uint64_t ts);
 robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
@@ -119,7 +123,8 @@ typedef struct mmoEntry {
     long long delta;
     uint8_t kind;
     uint8_t flags;
-    uint8_t additive;
+    uint8_t additive : 1;
+    uint8_t late : 2; /* In a merge: MMO_LATE_* (mmOpsMergeLate()). */
     uint8_t cmd;
     uint32_t charge : 31;
     uint32_t peer_had : 1; /* mmOpsMergePeerHad() */
@@ -265,6 +270,10 @@ static struct {
     unsigned long long peer_folds_direct;
     robj *fold_payload;
     unsigned long long folds_below_floor;
+    unsigned long late_both;
+    unsigned long long late_applied;
+    unsigned long long late_lost;
+    unsigned long long late_unknown;
     unsigned long long emits_skipped;
     unsigned long long rewinds_direct;
     unsigned long long batch_rewinds_direct;
@@ -6273,7 +6282,12 @@ uint64_t mmOpsMergeKeyFloor(const char *mk, size_t len) {
     return mmOpsKeyFloor(mk, len, de && ((mmoKey *)dictGetVal(de))->log_hold ? 1 : mmo.merge_floor);
 }
 
-/* Return 1 if one of the two sides of the current merge has a log of partial writes of the key. */
+/* Return 1 if one of the two sides of the current merge has a log of partial writes of the key (composed key mk). */
+int mmOpsMergeHasLog(sds mk) {
+    return mmo.merge != NULL && dictFind(mmo.merge, mk) != NULL;
+}
+
+/* mmOpsMergeHasLog() with the database and the name of the key. */
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
     if (mmo.merge == NULL) return 0;
     sds mk = mmoComposeKey(dbid, name, len);
@@ -6504,7 +6518,7 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
  * so each value is its base value, and keep these entries for mmOpsMergeEnd(). The merge uses the GC floor of this node
  * at its start (mmo.merge_floor) to its end. The GC marks of this node stay: each base value holds the writes up to the
  * mark of its key, and a mark above the GC floor of the peer makes the merge of a key without a log on both sides use
- * the floor rule (mvccMergeMarkAbove() in replication.c). Without the marks, the merge used the rules without clocks
+ * the floor rule (mvccMergeFloorCmp() in replication.c). Without the marks, the merge used the rules without clocks
  * for such a key, and the value of the peer could win and lose the partial writes that the local GC put in the local
  * value. */
 void mmOpsMergeBegin(void) {
@@ -6718,11 +6732,60 @@ static int mmoUndoDeltasOnValue(robj **v, mmoEntry **e, size_t lo, size_t hi) {
     return 1;
 }
 
+/* A kept entry that is older than the floor of its key (mmoEntry.late). A node that was removed (REPLICAOF REMOVE, MULTIMASTER
+ * FORGET) writes while the GC of the others goes on, so its writes can be older than their floor when it comes back:
+ * - MMO_LATE_APPLY: it is proved that the other side never had the write, so no base value has it, and it applies. A write
+ *   whose result depends on the order (MMO_LATE_LOST) applies only if it is in order (replicationMMOpInOrder())
+ * - MMO_LATE_UNKNOWN: it is not known if the other side had it. It does not apply, as it could count two times
+ * - an entry that is older than a fold of the other side (a new write of the full key, multi-master-ops-key-max-entries) does not
+ *   apply: MMO_LATE_LOST with the proof, else MMO_LATE_UNKNOWN
+ * - 0: the other side had it, so the base value has it. */
+#define MMO_LATE_APPLY 1
+#define MMO_LATE_LOST 2
+#define MMO_LATE_UNKNOWN 3
+
+static int mmoOrderFree(const mmoEntry *en) {
+    if (en->additive || en->kind != MMO_STRING) return 1;
+    return en->cmd == MMO_CMD_INCRBYFLOAT || en->cmd == MMO_CMD_PFADD || en->cmd == MMO_CMD_HLLMERGE;
+}
+
+/* Return 1 if the kept entry en is older than the floor of its key and does not apply. */
+static int mmoMergeBelow(const mmoEntry *en, uint64_t floor) {
+    return en->ts < floor && en->late != MMO_LATE_APPLY;
+}
+
+/* After the merge of the values, and before the GC marks of this node take the marks of the peer: set mmoEntry.late for the
+ * kept entries of each key that are older than the floor of the key, or than the fold that gave its value. */
+void mmOpsMergeLate(void) {
+    if (mmo.merge == NULL) return;
+    dictIterator *di = dictGetSafeIterator(mmo.merge);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmoKey *m = dictGetVal(de);
+        if (m->dbid < 0) continue;
+        uint64_t floor = replicationMMMergeOpsFloor(dictGetKey(de)), fold = m->n ? replicationMMFoldClock(m->dbid, m->key) : 0;
+        if (fold >= floor) floor = fold + 1;
+        for (size_t i = 0; i < m->n && mmoAt(m, i)->ts < floor; i++) {
+            replicationMMMergeYield(1);
+            mmoEntry *en = mmoAt(m, i);
+            int in = !(en->flags & MMO_LOCAL_KEPT), never = replicationMMOpNeverHad(dictGetKey(de), in, en->ts, en->tb);
+            if (never == 0)
+                en->late = MMO_LATE_UNKNOWN;
+            else if (never > 0 && fold && en->ts <= fold && !mmoFresh(m, en))
+                en->late = MMO_LATE_LOST;
+            else if (never > 0)
+                en->late = mmoOrderFree(en) || replicationMMOpInOrder(m->dbid, m->key, dictGetKey(de), in, en->ts) ? MMO_LATE_APPLY : MMO_LATE_LOST;
+        }
+    }
+    dictReleaseIterator(di);
+}
+
 /* A key of the peer RDB of a merge, with its peer log (state): undo the peer entries that are not older than floor on
  * the loaded value (*valp, NULL if the key did not exist before them) and keep them for mmOpsMergeEnd(). The older
  * entries stay in the value and leave the log (the GC of the peer did not reach them yet): mmOpsMergeEnd() raises the
  * GC mark of the key to the newest of them (mmo.merge_marks). Not at once: that mark can be newer than the local floor,
- * and the floors of the key for this merge (mmOpsKeyFloor()) must not change. A run of counter writes of one target
+ * and the floors of the key for this merge (mmOpsKeyFloor()) must not change. The newest of the older entries that this node
+ * never had are undone and kept too (mmOpsMergeLate()). A run of counter writes of one target
  * (at most MMO_MERGE_RUN_MAX) is undone as one sum. Return C_ERR if the log is not valid. */
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len, uint64_t floor) {
     size_t n;
@@ -6731,6 +6794,7 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     size_t first = 0;
     while (first < n && e[first]->ts < floor) first++;
     sds mk = mmoComposeKey(dbid, name, len);
+    while (first && replicationMMOpNeverHad(mk, 1, e[first - 1]->ts, e[first - 1]->tb) > 0) first--;
     for (size_t i = 0; i < first; i++) {
         mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[i]->tb, e[i]->ts);
         replicationMMAwayOpNote(mk, e[i]->kind == MMO_STRING ? NULL : e[i]->elem, e[i]->ts, e[i]->tb);
@@ -6828,7 +6892,7 @@ int mmOpsMergeGoneAfter(sds mk, uint64_t ts) {
  * processes events between two runs (replicationMMMergeYield()). */
 static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, uint64_t floor, const mmoSeq *s, long long *sum) {
     mmoEntry *a = e[i];
-    if (!a->additive || a->ts < floor) return 0;
+    if (!a->additive || mmoMergeBelow(a, floor)) return 0;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     robj *o = dbFind(db, objectGetVal(k->key));
     if (o == NULL || o->type != (a->kind == MMO_STRING ? OBJ_STRING : OBJ_HASH)) return 0;
@@ -6851,7 +6915,7 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
     while (j < n && j - i < MMO_MERGE_RUN_MAX) {
         mmoEntry *x = e[j];
         long long nv, nacc;
-        if (!x->additive || x->ts < floor || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) || mmoSeqAfter(s, x) ||
+        if (!x->additive || mmoMergeBelow(x, floor) || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) || mmoSeqAfter(s, x) ||
             (when != -1 && when < (long long)(x->ts / 1000)) || (x->flags & MMO_EXPIRED) || __builtin_add_overflow(v, x->delta, &nv) ||
             __builtin_add_overflow(acc, x->delta, &nacc))
             break;
@@ -6862,6 +6926,29 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
     if (j - i < 2) return 0;
     *sum = acc;
     return j - i;
+}
+
+/* In a merge: each side has partial writes of a key that the other side never had, and no log has them any more. Only one value
+ * stays (mvccMergeFloorCmp() in replication.c). */
+void mmOpsMergeBothLack(void) {
+    mmo.late_both++;
+}
+
+/* The end of a merge: count and log the partial writes that are older than the GC floor. lost: also each key of
+ * mmOpsMergeBothLack(). */
+static void mmoLateReport(unsigned long late, unsigned long lost, unsigned long unknown) {
+    mmo.late_applied += late;
+    mmo.late_lost += lost;
+    mmo.late_unknown += unknown;
+    if (late) serverLog(LL_NOTICE, "MM merge: %lu applied partial writes are of a node that was not in the mesh when the GC of the other nodes passed their clocks.", late);
+    if (lost)
+        serverLog(LL_WARNING,
+                  "MM merge: %lu partial writes, or keys with such writes, of a node that was not in the mesh are lost: the logs of the newer writes of the other nodes are gone, or both nodes have such writes without a log (mm_ops_late_lost %llu).",
+                  lost, mmo.late_lost);
+    if (unknown)
+        serverLog(LL_WARNING,
+                  "MM merge: %lu partial writes that are older than the GC floor or a fold did not apply: it is not known if the other node had them (mm_ops_late_unknown %llu). If one of the nodes was removed from the mesh, its writes from that time can be missing: a removed node must come back with an empty data directory.",
+                  unknown, mmo.late_unknown);
 }
 
 /* After the merge of the values, or after a merge that failed (floor 0): apply the kept entries of each key that are not
@@ -6877,15 +6964,20 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
  * sides needs no floor: its value holds no partial write that is not in a GC mark. The entries of an element that the
  * merge keeps against an older delete (replicationMMAwayOpKept()) apply too, but they leave the log as in a GC: the
  * delete is newer, so a later merge would refuse them. The record of the key gets their clocks, or the node that made
- * the delete would not see in its own merge which element has a write that it never had. Return the number of applied
- * peer entries that this node did not have. */
+ * the delete would not see in its own merge which element has a write that it never had. An older entry that the other
+ * side never had applies too (mmOpsMergeLate()). Return the number of applied peer entries that this node did not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     mmoMergeMarksEnd(floor);
-    if (mmo.merge == NULL) return 0;
+    unsigned long both = floor ? mmo.late_both : 0;
+    mmo.late_both = 0;
+    if (mmo.merge == NULL) {
+        mmoLateReport(0, both, 0);
+        return 0;
+    }
     dict *merge = mmo.merge;
     mmo.merge = NULL;
     int keep_floor = replicationMMMergeKeepsNodeFloor();
-    unsigned long applied = 0, changes = 0;
+    unsigned long applied = 0, changes = 0, late = 0, lost = 0, unknown = 0;
     dictIterator *di = dictGetIterator(merge);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -6913,6 +7005,8 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 for (size_t r = i; r < i + run; r++) {
                     mmoEntry *x = me[r];
                     if (!(x->flags & MMO_LOCAL_KEPT)) changes++;
+                    late += x->ts < kfloor;
+                    x->late = 0;
                     mmoEntryClearUndo(x);
                     x->flags = MMO_EXISTED | MMO_DELTA | MMO_CHANGED;
                     mmoInsertSorted(k, x);
@@ -6923,8 +7017,9 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 i += run - 1;
                 continue;
             }
-            if (en->ts >= kfloor && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
+            if (!mmoMergeBelow(en, kfloor) && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
                 if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
+                late += en->ts < kfloor;
                 mmoRun(k, en, &seq);
                 if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb, 1))
                     mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
@@ -6935,14 +7030,21 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 replicationMMMergeYield(1);
                 continue;
             }
-            if (en->ts < kfloor || !mmoFresh(k, en)) {
-                if (en->ts < kfloor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
+            int below = mmoMergeBelow(en, kfloor), order = en->late == MMO_LATE_LOST;
+            if (below || !mmoFresh(k, en)) {
+                if (en->late > MMO_LATE_APPLY && (mmoFresh(k, en) ? below : en->ts <= replicationMMFoldClock(k->dbid, k->key))) {
+                    lost += order;
+                    unknown += !order;
+                }
+                if (below && !order) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 mmoEntryFree(en);
                 replicationMMMergeYield(1);
                 continue;
             }
             if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
             en->flags &= ~MMO_LOCAL_KEPT;
+            late += en->ts < kfloor;
+            en->late = 0;
             mmoRun(k, en, &seq);
             mmoInsertSorted(k, en);
             applied++;
@@ -6955,6 +7057,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
     dictReleaseIterator(di);
     dictRelease(merge);
     if (applied) serverLog(LL_NOTICE, "MM merge: applied %lu partial writes of both sides in clock order", applied);
+    mmoLateReport(late, lost + both, unknown);
     if (!keep_floor && floor > mmo.gc_floor) mmo.gc_floor = floor;
     return changes;
 }
@@ -8058,6 +8161,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_batched:%llu\r\n"
                         "mm_ops_key_folds:%llu\r\n"
                         "mm_ops_folds_below_floor:%llu\r\n"
+                        "mm_ops_late_applied:%llu\r\n"
+                        "mm_ops_late_lost:%llu\r\n"
+                        "mm_ops_late_unknown:%llu\r\n"
                         "mm_ops_gc_marks:%lu\r\n"
                         "mm_ops_kept_keys:%lu\r\n"
                         "mm_ops_kept_bytes:%zu\r\n"
@@ -8085,7 +8191,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_slot_dropped_frames:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.in_doubt, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.kept_keys, mmo.kept_bytes + mmo.held_bytes, mmo.kept_dropped, mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
+                        mmo.folds_below_floor, mmo.late_applied, mmo.late_lost, mmo.late_unknown, mmOpsGcMarkCount(), mmo.kept_keys, mmo.kept_bytes + mmo.held_bytes, mmo.kept_dropped, mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,

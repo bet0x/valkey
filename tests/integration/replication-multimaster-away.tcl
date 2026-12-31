@@ -2741,3 +2741,140 @@ mma_mesh 2 [list rreplay-pending-max-entries 100000 repl-backlog-size 10mb multi
 }
 }
 }
+
+if {[mm_net_supported]} {
+# The third node leaves the mesh: it removes the peers first. A node keeps the progress of a removed node that still has a link to
+# it, and its GC then waits for that node.
+proc mma_late_leave {nodes net peers} {
+    set C [lindex $nodes 2]
+    foreach i $peers {$C replicaof remove {*}[mm_net_addr $net $i]}
+    after 500
+    foreach i $peers {[lindex $nodes $i] replicaof remove {*}[mm_net_addr $net 2]}
+    foreach i $peers {
+        wait_for_condition 100 100 {![string match "*id=[status $C mm_origin_id]*" [[lindex $nodes $i] info multimaster]]} else {
+            fail "a node still has the progress of the removed node"
+        }
+    }
+}
+
+# C leaves the mesh and writes. The GC of A and B passes the clocks of its writes, because it does not wait for a removed
+# node. C comes back to A first, and to B when the GC of A and C removed the late writes from the logs. The late writes count
+# one time on each node, with the writes from before the removal, which all nodes had. An APPEND that is older than an APPEND
+# that A folded is lost, and the counter tells it.
+mma_mesh 3 {mm-divergence-repair no} {
+    test "MM away: the partial writes of a removed node apply one time when it comes back, also on a node that it joins later" {
+        lassign $nodes A B C
+        proc mma_late_state {n} {
+            list [$n get cnt] [$n hget h f] [$n zscore z m] [$n get flt] [$n get own] [$n get app] [$n get old] [$n pfcount pf]
+        }
+        proc mma_late_write {n cnt text} {
+            $n incrby cnt $cnt
+            $n hincrby h f $cnt
+            $n zincrby z $cnt m
+            $n incrbyfloat flt $cnt.5
+            $n append app $text
+            $n pfadd pf $text
+        }
+        $A set cnt 5
+        $A hset h f 5
+        $A zadd z 5 m
+        $A set flt 5
+        $A set app s
+        $A set old s
+        $A pfadd pf s
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        mma_late_write $C 1 p
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$A get cnt] == 6} else {fail "no convergence before the removal"}
+        mma_wait_covered $nodes
+        mma_late_leave $nodes $net {0 1}
+        $C append old c
+        mma_late_write $A 10 a
+        $A append old a
+        wait_for_condition 100 100 {[mma_equal [list $A $B]]} else {fail "A and B are not equal"}
+        mma_late_write $C 100 c
+        $C incrby own 7
+        set late [clock microseconds]
+        after 10
+        $A set last 1
+        foreach n [list $A $B] {
+            wait_for_condition 300 100 {[status $n mm_ops_gc_floor] > $late && [status $n mm_ops_entries] == 0} else {
+                fail "the GC did not pass the writes: [$n info multimaster]"
+            }
+        }
+        $A replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 0]
+        set want {116 116 116 117.5 7 spac sa 4}
+        foreach n [list $A $C] {
+            wait_for_condition 200 100 {[mma_late_state $n] eq $want} else {fail "after the return to A: [mma_late_state $n]"}
+        }
+        assert_equal 0 [status $C mm_ops_late_unknown]
+        assert_equal 1 [status $C mm_ops_late_lost]
+        assert_morethan [status $C mm_ops_late_applied] 5
+        foreach n [list $A $C] {
+            wait_for_condition 300 100 {[status $n mm_ops_entries] == 0} else {fail "[status $n mm_ops_entries] entries"}
+        }
+        $B replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 1]
+        foreach n $nodes {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mma_late_state $B] eq $want && [mma_equal $nodes]} else {fail "B: [mma_late_state $B]"}
+        after 3000
+        foreach n $nodes {assert_equal $want [mma_late_state $n]}
+    }
+
+    # C leaves again. The GC of C removes its log too, so A and C each have a write that the other never had.
+    test "MM away: if both nodes have folded partial writes that the other never had, one of them is lost and the counter tells it" {
+        mma_late_leave $nodes $net {0 1}
+        $A incrby cnt 1
+        $C incrby cnt 2
+        set member 0
+        after 1100
+        $C config set multi-master-ops-keep-memory 0
+        $C sadd junk {*}[lmap i [lrepeat 2000 m] {incr member}]
+        after 2100
+        $C sadd junk last
+        $C config set mvcc-tombstone-max-memory 1kb
+        $A set last 2
+        foreach n $nodes {
+            wait_for_condition 300 100 {[status $n mm_ops_entries] == 0} else {fail "[status $n mm_ops_entries] entries"}
+        }
+        set lost [status $C mm_ops_late_lost]
+        $A replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 300 100 {[mma_equal [list $A $C]] && [$C get last] eq 2} else {fail "[$A get cnt] [$C get cnt]"}
+        assert_equal [expr {$lost + 1}] [status $C mm_ops_late_lost]
+        assert {[$A get cnt] in {117 118}}
+        $C config set mvcc-tombstone-max-memory 0
+        $C config set multi-master-ops-keep-memory 64mb
+    }
+
+    # C leaves again and starts with another origin ID: A does not know if it had the writes of this origin.
+    test "MM away: an old partial write of an origin that the other node does not know does not apply, and the counter tells it" {
+        mma_late_leave $nodes $net 0
+        after 1100
+        $C config set save "3600 1"
+        $C config rewrite
+        set old [status $C mm_origin_id]
+        set f [open [srv 0 config_file] a]
+        puts $f "\nmulti-master-origin-id 0123456789abcdef0123456789abcdef01234567"
+        close $f
+        restart_server 0 true false
+        set C [srv 0 client]
+        set nodes [list $A $B $C]
+        # B got the frames of C from A, so B still has the old ID as a member: FORGET removes it.
+        wait_for_condition 200 100 {![catch {$B multimaster forget $old} err] || [string match *Unknown* $err]} else {fail $err}
+        set cnt [$A get cnt]
+        $C incrby cnt 1000
+        after 10
+        $A set last 3
+        set late [clock microseconds]
+        after 10
+        $A set last 4
+        wait_for_condition 300 100 {[status $A mm_ops_gc_floor] > $late} else {fail "the GC did not pass the write"}
+        $A replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 300 100 {[mma_equal [list $A $C]] && [$C get last] eq 4} else {fail "[$A get cnt] [$C get cnt]"}
+        assert_equal $cnt [$C get cnt]
+        assert_equal 1 [status $C mm_ops_late_unknown]
+    }
+}
+}
