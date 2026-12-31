@@ -5,11 +5,12 @@
 
 set rte_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
 
+# The lines of mm-node.local, without a valid line of the key of the replication IDs.
 proc rte_node_file {dir} {
     set fd [open [file join $dir mm-node.local] r]
     set lines [split [string trim [read $fd]] "\n"]
     close $fd
-    return $lines
+    return [lsearch -all -inline -not -regexp $lines {^replid [0-9a-f]{40} [0-9]+$}]
 }
 
 proc rte_dir {r} {

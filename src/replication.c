@@ -202,7 +202,9 @@ static sds mm_node_lineage;  /* The lineage line of mm-node.local at its last re
 static int mm_node_lineage_copy;
 static sds mm_node_lost;  /* The lost line of mm-node.local at its last read, NULL: none (mm_lineage_lost). */
 #define MM_LINEAGE_MAX 16 /* Origin IDs in a lineage, and in the list of lost IDs. */
-#define MM_NODE_CONTENT_MAX (CONFIG_RUN_ID_SIZE + 128 + 2 * MM_LINEAGE_MAX * (CONFIG_RUN_ID_SIZE + 1))
+static int mm_replid_dirty = 0; /* The state of the replication IDs in mm-node.local is not up to date (mmReplidNodeLines()). */
+static void mmReplidNodeRead(const char *text);
+static sds mmReplidNodeLines(sds text);
 /* The origin ID and the gen of mm-node.local at a start with multi-master off (replicationMMNodeRead()). */
 static char mm_start_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_start_node_gen;
@@ -4918,10 +4920,12 @@ static void mmLineageStartup(void) {
 }
 
 /* Read the origin ID (first line), the gen ("gen <n>", second line), the lineage ("lineage <copy> <id>,...|-") and the lost
- * IDs ("lost <id>,...") of mm-node.local from fd. A file without a valid origin ID gives none. */
+ * IDs ("lost <id>,...") and the state of the replication IDs (mmReplidNodeRead()) of mm-node.local from fd. A file without a valid origin ID gives none. */
 static void mmNodeParse(int fd) {
-    char buf[MM_NODE_CONTENT_MAX];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    struct stat st;
+    size_t size = fstat(fd, &st) == 0 && st.st_size > 0 ? (size_t)st.st_size : 0;
+    sds buf = sdsnewlen(NULL, size);
+    ssize_t n = pread(fd, buf, size, 0);
     mm_node_origin[0] = '\0';
     mm_node_gen = 0;
     sdsfree(mm_node_lineage);
@@ -4929,7 +4933,10 @@ static void mmNodeParse(int fd) {
     mm_node_lineage_copy = 0;
     sdsfree(mm_node_lost);
     mm_node_lost = NULL;
-    if (n < CONFIG_RUN_ID_SIZE) return;
+    if (n < CONFIG_RUN_ID_SIZE) {
+        sdsfree(buf);
+        return;
+    }
     buf[n] = '\0';
     sds id = sdsnewlen(buf, CONFIG_RUN_ID_SIZE);
     if (isValidReplicationUUID(id)) {
@@ -4950,8 +4957,10 @@ static void mmNodeParse(int fd) {
             mm_node_lost = mmLineageAdd(sdsempty(), list, NULL);
             sdsfree(list);
         }
+        mmReplidNodeRead(buf + CONFIG_RUN_ID_SIZE);
     }
     sdsfree(id);
+    sdsfree(buf);
 }
 
 /* Lock mm-node.local in the dir while the node runs with multi-master, and read the origin ID that it holds.
@@ -5083,18 +5092,15 @@ static uint64_t mmNodeGen(void) {
 
 /* The content of mm-node.local: the origin ID of this node, and the count of its processes (a second line "gen <n>",
  * the gen of the process tag, spec 007 D15 rule 13) when it is known, and its lineage and lost IDs
- * (mm_lineage) if it has them. An older version reads only the first line.
- * Return the length. */
-static size_t replicationMMNodeContent(char *buf, size_t size) {
-    memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
-    buf[CONFIG_RUN_ID_SIZE] = '\n';
-    size_t len = CONFIG_RUN_ID_SIZE + 1;
+ * (mm_lineage) if it has them, and the state of the replication IDs. An older version ignores the lines that it does not know. */
+static sds replicationMMNodeContent(void) {
+    sds text = sdscatfmt(sdsempty(), "%s\n", server.mm_origin_id);
     uint64_t gen = mmNodeGen();
-    if (gen) len += snprintf(buf + len, size - len, "gen %llu\n", (unsigned long long)gen);
+    if (gen) text = sdscatfmt(text, "gen %U\n", (unsigned long long)gen);
     if (mm_lineage_copy || (mm_lineage && sdslen(mm_lineage)))
-        len += snprintf(buf + len, size - len, "lineage %d %s\n", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-");
-    if (mm_lineage_lost) len += snprintf(buf + len, size - len, "lost %s\n", mm_lineage_lost);
-    return len;
+        text = sdscatfmt(text, "lineage %i %s\n", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-");
+    if (mm_lineage_lost) text = sdscatfmt(text, "lost %s\n", mm_lineage_lost);
+    return mmReplidNodeLines(text);
 }
 
 /* Write the origin ID and the gen to mm-node.local when one of them changed. The flush to the disk occurs in a
@@ -5103,12 +5109,13 @@ static size_t replicationMMNodeContent(char *buf, size_t size) {
  * again, the flush occurs here. The start-up write is replicationMMNodeSaveAtStart(). */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty))
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
         return;
     uint64_t gen = mmNodeGen();
-    char buf[MM_NODE_CONTENT_MAX];
-    size_t len = replicationMMNodeContent(buf, sizeof(buf));
-    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len) {
+    sds text = replicationMMNodeContent();
+    int written = ftruncate(mm_node_fd, 0) == 0 && pwrite(mm_node_fd, text, sdslen(text), 0) == (ssize_t)sdslen(text);
+    sdsfree(text);
+    if (!written) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }
@@ -5124,6 +5131,7 @@ void replicationMMNodeSave(void) {
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = gen;
     mm_lineage_dirty = 0;
+    mm_replid_dirty = 0;
 }
 
 /* Write content to a new mm-node.local: a temporary file that the node locks first, fsync, rename, fsync of the dir.
@@ -5166,14 +5174,16 @@ static int replicationMMNodeReplace(const char *buf, size_t len) {
  * writes flush in the background (replicationMMNodeSave()). */
 static void replicationMMNodeSaveAtStart(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty))
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
         return;
     uint64_t gen = mmNodeGen();
-    char buf[MM_NODE_CONTENT_MAX];
-    size_t len = replicationMMNodeContent(buf, sizeof(buf));
-    if (replicationMMNodeReplace(buf, len) == C_ERR &&
-        (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len ||
-         replicationMMNodeFsync(mm_node_fd) == -1)) {
+    sds text = replicationMMNodeContent();
+    size_t len = sdslen(text);
+    int written = replicationMMNodeReplace(text, len) == C_OK ||
+                  (ftruncate(mm_node_fd, 0) == 0 && pwrite(mm_node_fd, text, len, 0) == (ssize_t)len &&
+                   replicationMMNodeFsync(mm_node_fd) == 0);
+    sdsfree(text);
+    if (!written) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }
@@ -5181,6 +5191,7 @@ static void replicationMMNodeSaveAtStart(void) {
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = gen;
     mm_lineage_dirty = 0;
+    mm_replid_dirty = 0;
 }
 
 /* The data of this node has an own write with a clock up to clock (a load, a merge): raise the frame clock to it, so
@@ -46578,19 +46589,22 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
 }
 
 /* The replication IDs of this node on a multi-master node. An ID is 12 bytes of a keyed hash of its number, then the
- * number (8 bytes) under a mask that the hash gives. For other nodes it looks as random as each ID. This process knows
- * each ID that it made, and its number, without a table (mmReplidNumber()).
- * mm_replid_number: the number of the last ID. mm_replid_stale: after the time of the IDs up to this number, a merge
- * changed data that the frames do not show (mm_merge_unshown). A peer that syncs after it has an ID with a higher number.
- * mm_old_replids: the IDs that this process had but did not make, each with the number of the last own ID at the time when
- * this node changed it. One comes with a start, a load or a change of the role, not with a merge, so all of them stay. */
+ * number (8 bytes) under a mask that the hash gives. For other nodes it looks as random as each ID. This node knows each ID
+ * that it made, and its number, without a table (mmReplidNumber()).
+ * mm_replid_key: one key for the life of the node, in mm-node.local. An ID of an earlier process is known too.
+ * mm_replid_number: the number of the last ID, 0: no key yet. A number is the time in microseconds, or one more than the
+ * last number: so it is higher than the numbers of the earlier processes, also after a crash.
+ * mm_replid_stale: after the time of the IDs up to this number, a merge changed data that the frames do not show
+ * (mm_merge_unshown). It goes to mm-node.local at that merge. A peer that syncs after it has an ID with a higher number.
+ * mm_old_replids: the IDs that this node had but did not make, each with the number of the last own ID at the time when
+ * this node changed it. One comes with a start, a load or a change of the role, not with a merge, so all of them stay.
+ * The stale ones go to mm-node.local too. */
 #define MM_REPLID_BYTES (CONFIG_RUN_ID_SIZE / 2)
 #define MM_REPLID_HASH_BYTES (MM_REPLID_BYTES - 8)
 static dict *mm_old_replids = NULL;
 static unsigned char mm_replid_key[MM_REPLID_BYTES];
 static uint64_t mm_replid_number = 0;
 static uint64_t mm_replid_stale = 0;
-static int mm_replid_stale_set = 0;
 static int mm_merge_unshown = 0;
 
 /* A merge starts. Its changes can be more than lost frames if this node has a divergence with an origin, or a key that can
@@ -46618,36 +46632,55 @@ static void mmReplidMake(uint64_t number, char id[CONFIG_RUN_ID_SIZE + 1]) {
     for (int i = 0; i < MM_REPLID_BYTES; i++) snprintf(id + 2 * i, 3, "%02x", raw[i]);
 }
 
-/* Return the number of an ID that this process made, or 0. */
+/* Read 20 bytes from 40 hex digits. Return 0 if the text is not that. */
+static int mmReplidBytes(const char *hex, unsigned char raw[MM_REPLID_BYTES]) {
+    for (int i = 0; i < MM_REPLID_BYTES; i++) {
+        if (!isxdigit((unsigned char)hex[2 * i]) || !isxdigit((unsigned char)hex[2 * i + 1])) return 0;
+        char byte[3] = {hex[2 * i], hex[2 * i + 1], '\0'};
+        raw[i] = (unsigned char)strtoul(byte, NULL, 16);
+    }
+    return 1;
+}
+
+/* Return the number of an ID that this node made, or 0. */
 static uint64_t mmReplidNumber(const char *id) {
     unsigned char raw[MM_REPLID_BYTES], mask[20];
     char made[CONFIG_RUN_ID_SIZE + 1];
-    if (mm_replid_number == 0 || strlen(id) != CONFIG_RUN_ID_SIZE) return 0;
-    for (int i = 0; i < MM_REPLID_BYTES; i++) {
-        char hex[3] = {id[2 * i], id[2 * i + 1], '\0'};
-        raw[i] = (unsigned char)strtoul(hex, NULL, 16);
-    }
+    if (mm_replid_number == 0 || strlen(id) != CONFIG_RUN_ID_SIZE || !mmReplidBytes(id, raw)) return 0;
     mmReplidHash(raw, MM_REPLID_HASH_BYTES, mask);
     uint64_t number = 0;
     for (int i = 0; i < 8; i++) number |= (uint64_t)(raw[MM_REPLID_HASH_BYTES + i] ^ mask[i]) << (8 * i);
-    if (number == 0 || number > mm_replid_number) return 0;
     mmReplidMake(number, made);
     return strcasecmp(id, made) ? 0 : number;
 }
 
-/* Give this node a new replication ID (changeReplicationId()). An ID that this process did not make goes to the table. */
+/* Add an ID that this node did not make to the table. An ID that is there keeps its number. */
+static void mmOldReplidAdd(const char *id, size_t len, uint64_t number) {
+    if (mm_old_replids == NULL) mm_old_replids = dictCreate(&mvccNameSetDictType);
+    sds name = sdsnewlen(id, len);
+    sdstolower(name);
+    dictEntry *de = dictAddRaw(mm_old_replids, name, NULL);
+    if (de)
+        dictSetUnsignedIntegerVal(de, number);
+    else
+        sdsfree(name);
+}
+
+/* Make the key of the IDs, if mm-node.local had none (a new node, or an older version wrote the file). */
+static void mmReplidKeyMake(void) {
+    if (mm_replid_number) return;
+    getRandomBytes(mm_replid_key, sizeof(mm_replid_key));
+    mm_replid_number = (uint64_t)ustime();
+    mm_replid_dirty = 1;
+}
+
+/* Give this node a new replication ID (changeReplicationId()). An ID that this node did not make goes to the table. */
 static void mmReplidNew(void) {
-    if (mm_replid_number == 0) getRandomBytes(mm_replid_key, sizeof(mm_replid_key));
-    if (mmReplidNumber(server.replid) == 0) {
-        if (mm_old_replids == NULL) mm_old_replids = dictCreate(&mvccNameSetDictType);
-        sds id = sdsnew(server.replid);
-        dictEntry *de = dictAddRaw(mm_old_replids, id, NULL);
-        if (de)
-            dictSetUnsignedIntegerVal(de, mm_replid_number);
-        else
-            sdsfree(id);
-    }
-    mmReplidMake(++mm_replid_number, server.replid);
+    mmReplidKeyMake();
+    if (mmReplidNumber(server.replid) == 0) mmOldReplidAdd(server.replid, CONFIG_RUN_ID_SIZE, mm_replid_number);
+    uint64_t now = (uint64_t)ustime();
+    mm_replid_number = now > mm_replid_number ? now : mm_replid_number + 1;
+    mmReplidMake(mm_replid_number, server.replid);
 }
 
 /* A merge changed the data, and this node has a new replication ID now. If the frames do not show the changes, each ID
@@ -46655,19 +46688,61 @@ static void mmReplidNew(void) {
 static void mmOldReplidsStale(void) {
     if (!mm_merge_unshown) return;
     mm_replid_stale = mm_replid_number - 1;
-    mm_replid_stale_set = 1;
+    mm_replid_dirty = 1;
+    replicationMMNodeSave();
+}
+
+/* Read the state of the replication IDs from mm-node.local: "replid <key> <stale>" and "stale <id>,...", the stale IDs that this
+ * node did not make. A process that has a key keeps it (CONFIG SET dir). */
+static void mmReplidNodeRead(const char *text) {
+    const char *line = strstr(text, "\nreplid ");
+    unsigned char key[MM_REPLID_BYTES];
+    if (mm_replid_number || line == NULL || strcspn(line + 8, " \n") != CONFIG_RUN_ID_SIZE || !mmReplidBytes(line + 8, key)) return;
+    memcpy(mm_replid_key, key, sizeof(key));
+    mm_replid_stale = strtoull(line + 8 + CONFIG_RUN_ID_SIZE, NULL, 10);
+    mm_replid_number = (uint64_t)ustime();
+    if (mm_replid_number <= mm_replid_stale) mm_replid_number = mm_replid_stale + 1;
+    line = strstr(text, "\nstale ");
+    if (line == NULL) return;
+    line += 7;
+    while (strcspn(line, ",\n") == CONFIG_RUN_ID_SIZE) {
+        mmOldReplidAdd(line, CONFIG_RUN_ID_SIZE, 0);
+        line += CONFIG_RUN_ID_SIZE;
+        if (*line == ',') line++;
+    }
+}
+
+/* Add the state of the replication IDs to the text of mm-node.local (mmReplidNodeRead()). */
+static sds mmReplidNodeLines(sds text) {
+    char hex[CONFIG_RUN_ID_SIZE + 1];
+    mmReplidKeyMake();
+    for (int i = 0; i < MM_REPLID_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", mm_replid_key[i]);
+    text = sdscatfmt(text, "replid %s %U\n", hex, (unsigned long long)mm_replid_stale);
+    if (mm_old_replids == NULL || mm_replid_stale == 0) return text;
+    const char *sep = "stale ";
+    dictIterator *di = dictGetIterator(mm_old_replids);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        if (dictGetUnsignedIntegerVal(de) > mm_replid_stale) continue;
+        text = sdscatfmt(text, "%s%S", sep, dictGetKey(de));
+        sep = ",";
+    }
+    dictReleaseIterator(di);
+    return *sep == ',' ? sdscatlen(text, "\n", 1) : text;
 }
 
 /* Return 1 if the replica c asks to continue the stream of this node from before a merge that changed data which the frames
  * do not show: the replica can have each frame and still have the old data. It needs a full sync with all keys. The number
  * of merges since then does not matter. After that sync the replica asks with a newer ID, so it gets filtered RDBs again.
- * An ID of another node (a new peer, a peer that had another primary) does not tell that the replica lacks a merge. */
+ * An own ID with a number above the last one is of an earlier process with a clock that was ahead. This node cannot place it,
+ * so it counts as stale. An ID of another node (a new peer, a peer that had another primary) does not tell that the
+ * replica lacks a merge. */
 static int mmReplicaLacksMerge(client *c) {
     if (c->argc < 2) return 0;
     const char *id = objectGetVal(c->argv[1]);
     uint64_t number = mmReplidNumber(id);
-    if (number) return number <= mm_replid_stale;
-    if (mm_old_replids == NULL || !mm_replid_stale_set) return 0;
+    if (number) return number <= mm_replid_stale || number > mm_replid_number;
+    if (mm_old_replids == NULL || mm_replid_stale == 0) return 0;
     sds old = sdsnew(id);
     sdstolower(old);
     dictEntry *de = dictFind(mm_old_replids, old);

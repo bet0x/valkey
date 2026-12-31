@@ -2761,6 +2761,27 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 100 100 {[status $R master_link_status] eq {up} && [$R get m:17] eq {v}} else {fail "R did not sync again"}
         assert_equal [expr {$filtered + 1}] [status $S mm_merge_filter_rdbs]
     }
+
+    test {MM merge: a replica that missed a merge of its primary before a restart gets the data that no frame shows} {
+        $P set hidden2 v
+        $P set seen2 v
+        wait_for_condition 100 50 {[$R get seen2] eq {v}} else {fail "R did not get the frames of P"}
+        set written [clock microseconds]
+        wait_for_condition 200 100 {[regexp "id=$id,\[^\r\n\]*data_cover=(\[0-9\]+)" [$R info multimaster] -> cover] && $cover > $written} else {
+            fail "R has no data cover for the writes of P"
+        }
+        foreach n [list $S $R] {$n eval {server.set_repl(server.REPL_NONE); return server.call('del', 'hidden2')} 0}
+        $S acl setuser default -psync -sync
+        $S client kill type replica
+        mm_stale_merge $S $P $h $pp m:18
+        assert_equal v [$S get hidden2]
+        assert_equal 0 [$R exists hidden2]
+        $S save
+        restart_server -1 true false
+        set S [srv -1 client]
+        wait_for_condition 200 100 {[status $R master_link_status] eq {up} && [$R get m:18] eq {v}} else {fail "R did not sync"}
+        assert_equal v [$R get hidden2]
+    }
 }
 }
 }
