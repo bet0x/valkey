@@ -2235,6 +2235,63 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         }
     }
 }
+# A deletes keys while it has no link to B and C, and merges with B first. C has a link to B, and gets its link to A only later.
+# hold yes: A keeps the tombstones. hold no: the GC removes them, as above the memory limit of the tombstones. C then merges
+# from B while B still has the keys, so the data covers of C pass the deletes.
+foreach {hold repair} {yes no no no no yes} {
+    mma_mesh 3 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair $repair mm-hold-tombstones $hold] {
+        test "MM away: deleted keys stay deleted when three nodes merge at different times, tombstones stay $hold, repair $repair" {
+            lassign $nodes A B C
+            mma_partial_make $A old
+            for {set i 0} {$i < 5} {incr i} {
+                $A set old:set:$i v
+                $A hset old:hash:$i a 1 b 2
+                $A rpush old:list:$i a b
+            }
+            mma_wait_settled $nodes
+            foreach n $nodes {
+                wait_for_condition 200 100 {[status $n mm_data_cover_compared] ne 0} else {fail "the nodes did not compare their data"}
+            }
+            mm_net_cut $net {0} {1 2} reject
+            wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+            mma_partial_make $C new
+            after 10
+            $A del {*}[$A keys *]
+            after 10
+            $C set old:set:0 new
+            set pad [string repeat x 500]
+            for {set i 0} {$i < 60} {incr i} {
+                $A set pad $pad
+                $C set padp $pad
+                $B set padb $pad
+            }
+            set cut [clock microseconds]
+            foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+            foreach n [list $B $C] {
+                wait_for_condition 100 100 {[status $n mm_mesh_closed] == 1 && [status $n mvcc_gc_progress_clock] > $cut} else {fail "the safe clock did not pass the cut"}
+            }
+            after 3000
+            assert_equal [expr {$hold ? 24 : 0}] [status $A mvcc_tombstones]
+            mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+            mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+            wait_for_condition 300 100 {[$A exists padb] && [$B exists pad] && [status $B mm_away_keys_pending] == 0} else {fail "A and B did not merge"}
+            after 3000
+            foreach n [list $A $B] {assert_equal {old:set:0 9} [list [$n keys old:*] [mma_count $n new:*]]}
+            mm_net_heal $net
+            wait_for_condition 300 100 {
+                [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [status $C mm_away_keys_pending] == 0
+            } else {
+                fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+            }
+            foreach n $nodes {
+                assert_equal {old:set:0 new 9} [list [$n keys old:*] [$n get old:set:0] [mma_count $n new:*]]
+                $n debug mm-tombstone-check
+            }
+            assert_equal [expr {$hold ? 0 : 23}] [status $C mm_away_keys_removed]
+            foreach n $nodes {assert {[status $n mm_away_missed] ne 1}}
+        }
+    }
+}
 # After a failed save the node tries again in 60 seconds. The GC cutoff passes the new writes before that, and their log entries
 # stay until the removal.
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {

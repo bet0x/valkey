@@ -320,12 +320,14 @@ static struct {
  * this node lost, or that it dropped without a clock. The key can then exist on another node, so a merge does not use
  * the missing key of this node as a delete (mmAwaySide). loaded: the ranges come from the data that the start loaded.
  * away: this node can still have keys that a peer deleted while this node was away (mmAwayCollect()), and its data covers
- * do not show it any more. */
+ * do not show it any more (mmAwayMark()). missed: the clock at which this node merged from a node whose RDB did not show
+ * these deletes (mmAwayMissedNote()), 0 for none. Not in cluster mode. */
 #define MM_GAPS_MAX 16
 typedef struct mmGaps {
     int n;
     int loaded;
     int away;
+    uint64_t missed;
     struct {
         uint64_t lo, hi;
     } r[MM_GAPS_MAX + 1];
@@ -515,6 +517,7 @@ typedef struct mmProof {
 static mmProof mm_proof;
 static uint64_t mm_proof_start = 0;       /* The clock at the start of this process, or at the last mmProofReset(). */
 static uint64_t mm_proof_frames_from = 0; /* Each own write with a higher clock got a frame for each peer cluster, and no such frame was lost. */
+static uint64_t mmProofNow(void);
 static void mmProofOwnFramesLost(void);
 static void mmProofReset(void);
 static void mmProofGc(const uint64_t *slot_cutoffs, uint64_t age_cutoff, uint64_t cutoff);
@@ -544,6 +547,8 @@ static int mmProofOwnFrom(client *c, const char *value);
  * mm-away-ages), and list_sets_gone: mmListSetsGone() of the peer. ops_gone: mvcc_ages.ops_gone of the peer. ops: the
  * elements with a partial write in a peer log that this node did not have, and that the merge puts in the value at
  * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()).
+ * passed: the node with the key did not get deletes of the other side whose tombstones the GC removed. whole: the side without
+ * the key has each write that the other node has from other origins (up to mm_gaps.missed). peer_away: the mark +A of the peer.
  * known: the ranges do not count for a write without a known clock up to it (mm_unclocked). unclocked: a missing key
  * without a key clock, whose writes in the logs the side had, is a delete. peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
 typedef struct mmAwaySide {
@@ -557,11 +562,14 @@ typedef struct mmAwaySide {
     uint64_t gc;
     uint64_t known;
     int unclocked;
+    int passed;
+    int whole;
 } mmAwaySide;
 
 static struct {
     int started;
     int filtered;
+    int peer_away;
     unsigned long refused;
     uint64_t gc_own;
     uint64_t gc_peer;
@@ -10655,6 +10663,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
     if (!has_gaps) mmGapsAdd(&gaps, 0, UINT64_MAX);
     if (replace) {
         mm_gaps = gaps;
+        mm_gaps.missed = gaps.away ? mmProofNow() : 0;
         mm_gaps.loaded = has_gaps;
         if (!has_gaps) mm_gaps.n = 0;
         mm_unclocked.compared = rsi->mm_away_compared;
@@ -10930,13 +10939,13 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\nmm_data_cover_stream_losses:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\nmm_data_cover_relay_runs_kept:%llu\r\n"
-                        "mm_data_cover_gaps:%d\r\nmm_data_cover_compared:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n"
+                        "mm_data_cover_gaps:%d\r\nmm_data_cover_compared:%d\r\nmm_away_missed:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
                         "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises, mm_dcover.stream_losses,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.relay_runs_kept,
-                        mm_gaps.n, mmUnclockedCompared(), mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed,
+                        mm_gaps.n, mmUnclockedCompared(), mm_gaps.missed != 0, mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed,
                         mm_dcover.aof_records, mm_dcover.aof_loaded,
                         mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
                         atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
@@ -43496,7 +43505,7 @@ sds replicationMMSwitchProgress(void) {
 sds replicationMMMergeCover(const char *host, int port) {
     if (!server.active_replica || !server.multi_master || mm_cover_unsynced || mmClusterProto() ||
         server.failover_state != NO_FAILOVER || replicationMMDivergedOrigins() || server.debug_mm_merge_cover_off ||
-        (mm_gaps.away && mm_away_job.found == NULL && mm_away_job.saved == NULL))
+        mm_gaps.missed)
         return NULL;
     if (mm_repair_queue) {
         listIter li;
@@ -43965,7 +43974,8 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
         while (ok && (de = dictNext(di)) != NULL) {
             sds origin = dictGetKey(de);
             if (sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
-            ok = mmRdbFilterCoverOk(origin, ((mmOriginProgress *)dictGetVal(de))->max_clock, gc, &why_origin, why_clocks);
+            const mmOriginProgress *p = dictGetVal(de);
+            ok = mmRdbFilterCoverOk(origin, p->max_clock > p->dmerged ? p->max_clock : p->dmerged, gc, &why_origin, why_clocks);
         }
         dictReleaseIterator(di);
         if (ok && mm_forgotten) {
@@ -44062,6 +44072,7 @@ typedef struct mmAwayNode {
     } *o;
     int n;
     uint64_t gc;
+    const char *own;
 } mmAwayNode;
 
 static void mmAwayNote(mmAwayNode *node, const char *origin, uint64_t cover, uint64_t max) {
@@ -44084,6 +44095,7 @@ static uint64_t mmAwayCover(const mmAwayNode *node, const char *origin) {
 
 static void mmAwayNodeSelf(mmAwayNode *node) {
     node->gc = mm_away.gc_own;
+    node->own = server.mm_origin_id;
     mmAwayNote(node, server.mm_origin_id, mmDataCoverOwn(), server.mm_frame_clock);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -44108,6 +44120,7 @@ static int mmAwayNodePeer(mmAwayNode *node, const rdbSaveInfo *rsi) {
     if (rsi->mm_origin_id[0] == '\0' || rsi->mm_data_cover_aux == NULL || rsi->mm_cover_aux == NULL || rsi->mm_data_merged_aux == NULL)
         return 0;
     node->gc = mm_away.gc_peer;
+    node->own = rsi->mm_origin_id;
     mmAwayNote(node, rsi->mm_origin_id, 0, mmRdbFrameClock(rsi));
     const sds values[] = {rsi->mm_data_cover_aux, rsi->mm_cover_aux, rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
     for (int l = 0; l < 4; l++) {
@@ -44177,6 +44190,12 @@ static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwa
     for (int i = 0; i < lacks->n && !passed; i++) {
         uint64_t need = lacks->o[i].max < lacks->gc ? lacks->o[i].max : lacks->gc;
         passed = mmAwayCover(has, lacks->o[i].id) < need;
+    }
+    side->passed = passed;
+    side->whole = 1;
+    for (int i = 0; i < has->n; i++) {
+        uint64_t need = has->o[i].cover < mm_gaps.missed ? has->o[i].cover : mm_gaps.missed;
+        if (strcasecmp(has->o[i].id, has->own) && mmAwayCover(lacks, has->o[i].id) < need) side->whole = 0;
     }
     if (!passed || lacks->gc == 0) return;
     side->limit = lacks->gc - 1 < side->all ? lacks->gc - 1 : side->all;
@@ -44315,6 +44334,7 @@ static void mmAwayStart(const rdbSaveInfo *rsi) {
     if (!removes && !rsi->mm_away_elems) return;
     mmAwayNode self = {0}, peer = {0};
     if (mmAwayNodePeer(&peer, rsi)) {
+        mm_away.peer_away = peer_gaps.away;
         mmAwayNodeSelf(&self);
         mmAwayCapSelf(&self, rsi);
         mmAwaySideCovers(&mm_away.in, &self, &mm_gaps);
@@ -45173,11 +45193,39 @@ static void mmAwayCollectBare(const rdbSaveInfo *rsi, unsigned long long clocks,
     }
 }
 
+int replicationMMAwayWaits(void) {
+    return mm_away_job.found != NULL || mm_away_job.saved != NULL;
+}
+
+static void mmAwayMark(void) {
+    mm_gaps.away = replicationMMAwayWaits() || mm_gaps.missed != 0;
+}
+
+/* The merge raises the data covers of this node, but its RDB does not show each delete below them: the peer still has keys that
+ * wait for their removal there, or it left out keys (a filtered RDB). If this node did not get these deletes, it keeps the mark
+ * +A until it merged all keys of a node without the mark that has all these writes. So a later merge with any node still
+ * finds the deletes, and a node that removed the keys does not take them back from this node. */
+static void mmAwayMissedNote(void) {
+    if (!mm_away.out.passed) return;
+    int missed = mm_gaps.missed != 0;
+    if (mm_away.filtered || mm_away.peer_away)
+        mm_gaps.missed = mmProofNow();
+    else if (mm_away.out.whole)
+        mm_gaps.missed = 0;
+    if (!missed && mm_gaps.missed)
+        serverLog(LL_NOTICE, "MM merge: this node can still have keys that another node deleted while this node was away, because %s. The next merges of this node get all keys of the peer, until one of them shows these deletes.",
+                  mm_away.peer_away ? "the peer did not remove its keys yet" : "the RDB of the peer left out keys");
+    else if (missed && mm_gaps.missed == 0)
+        serverLog(LL_NOTICE, "MM merge: this merge shows the keys that another node deleted while this node was away.");
+    mmAwayMark();
+}
+
 /* The merge is done: find the local keys that the peer RDB does not have and that the peer deleted (mmAwayTest()), and the
  * elements that the peer deleted of a key that got a new write here (mmAwayElemsFind()). Not
  * with a filtered RDB: it leaves out keys that the peer has, and the peer makes it only for a node that missed no
  * tombstone (replicationMMRdbFilterBegin()). The keys go later, after a save (mmAwayCron()). */
 static void mmAwayCollect(const rdbSaveInfo *rsi) {
+    mmAwayMissedNote();
     if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) return;
     unsigned long found = 0, parts = 0;
     unsigned long long clocks = 0;
@@ -45216,17 +45264,13 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
     dictReleaseIterator(di);
     mmAwayCollectLogs(rsi, &found, &parts);
     mmAwayCollectBare(rsi, clocks, &found, &parts);
-    mm_gaps.away = mm_away_job.found != NULL || mm_away_job.saved != NULL;
+    mmAwayMark();
     if (found)
         serverLog(LL_WARNING, "MM merge: the peer deleted %lu keys of this node while this node was away. This node saves an RDB with them, then it removes them.",
                   found);
     if (parts)
         serverLog(LL_WARNING, "MM merge: the peer deleted a part of the elements of %lu keys that this node wrote while it was away. This node saves an RDB with them, then it removes them.",
                   parts);
-}
-
-int replicationMMAwayWaits(void) {
-    return mm_away_job.found != NULL || mm_away_job.saved != NULL;
 }
 
 /* The GC removes from the log of the key mk a write that came after the merge: the log does not show it any more, so the
@@ -45399,7 +45443,7 @@ static void mmAwayFlushed(void) {
         listRelease(*lists[i]);
         *lists[i] = NULL;
     }
-    mm_gaps.away = replicationMMAwayWaits();
+    mmAwayMark();
     mmAwayWrittenFree();
 }
 
@@ -45411,7 +45455,7 @@ static void mmAwaySave(void) {
     if (ln == NULL) {
         listRelease(mm_away_job.found);
         mm_away_job.found = NULL;
-        mm_gaps.away = 0;
+        mmAwayMark();
         mmAwayWrittenFree();
         return;
     }
@@ -45504,7 +45548,7 @@ static void mmAwayCron(long long budget) {
     }
     if (mm_away_job.saved) listRelease(mm_away_job.saved);
     mm_away_job.saved = NULL;
-    mm_gaps.away = mm_away_job.found != NULL;
+    mmAwayMark();
     mmAwayWrittenFree();
     serverLog(LL_WARNING, "MM merge: removed %llu keys and %llu elements of other keys that the peer deleted while this node was away. The RDB %s has them.",
               mm_away_job.removed_now, mm_away_job.elems_removed_now, mm_away_job.file);
@@ -46093,6 +46137,7 @@ void replicationMMRemoveDeletedKeysChanged(void) {
         return;
     }
     mmAwayJobClear();
+    mm_gaps.missed = 0;
     mm_gaps.away = 0;
     mm_away.in.limit = mm_away.out.limit = 0;
 }

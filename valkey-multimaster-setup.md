@@ -1463,6 +1463,9 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
   `mm_data_cover_compared`: 1 if this node had equal data with all members after its last such range (a few seconds after
   the links are up). It is for keys that only partial writes made.
+  `mm_away_missed`: 1 if this node merged from a node that still had such keys to remove (three or more nodes, not in cluster
+  mode). This node can then have the same keys. Its next merges are full, and the first one that shows the deletes ends this.
+  With `mm-divergence-repair no`, that merge comes only when a link to one of the nodes comes back.
 - In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
   In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
   clock ranges that this node had completely), `mm_cluster_known_floor` (missing keys with a clock up to it prove nothing),
@@ -1533,8 +1536,8 @@ In doubt, the key stays on all nodes:
   a frame after that (an eviction, a write of a script with `REPL_NONE`), or if one of the two started from an AOF without
   a clean shutdown. A clean restart keeps the proof.
 - A key that was written less than about one second before the links went down.
-- With three or more nodes, if the nodes merge at different times: a node that did not merge yet with the node that
-  deleted the key gives the key back.
+- In cluster mode with three or more clusters, if the clusters merge at different times: a cluster that did not merge yet with
+  the cluster that deleted the key can give the key back. Outside cluster mode the key stays deleted.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
 - Cluster mode: the keys of a slot that moved to another node, and of a node that became a primary (a failover), in one of
