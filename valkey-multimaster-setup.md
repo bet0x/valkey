@@ -895,7 +895,11 @@ Other fields (not a complete list):
   always with `repl-diskless-load swapdb`). This counts one. In the same way, a primary that disables multi-master
   frees its table of list states with `lazyfree-lazy-server-del`. Its plain replicas free their tables for
   `MVCCSTATE LISTCLEAR ALL` with `lazyfree-lazy-user-flush`. The list terms then leave the digest in one step.
-- `mvcc_gc_fed_keys`: the `MVCCSTATE KEY` items that the GC sent to the replication stream for plain replicas. The GC
+- `mvcc_gc_fed_elems`: how many of the items of `mvcc_gc_fed_keys` have only the changed elements of a large key. A
+  key with more than 64 element clocks gets one full item and then only its changes. If a plain replica of an older
+  version is attached (also behind another replica), all items are full: update all plain replicas to get the smaller
+  stream.
+- `mvcc_gc_fed_keys`: the `MVCCSTATE` items of keys that the GC sent to the replication stream for plain replicas. The GC
   items go to the stream only in two cases:
   - The node has an attached plain replica.
   - A plain replica can still continue with a partial sync from the backlog.

@@ -7227,8 +7227,8 @@ static sds genMultiMasterInfoString(sds info) {
     unsigned long mm_func_inactive = 0, mm_func_deletes = 0;
     unsigned long long mm_func_digest = 0;
     replicationMMFuncInfo(&mm_func_inactive, &mm_func_deletes, &mm_func_digest);
-    unsigned long long mvcc_gc_fed_keys, mvcc_gc_psync_refused;
-    mvccGcFeedStats(&mvcc_gc_fed_keys, &mvcc_gc_psync_refused);
+    unsigned long long mvcc_gc_fed_keys, mvcc_gc_fed_elems, mvcc_gc_psync_refused;
+    mvccGcFeedStats(&mvcc_gc_fed_keys, &mvcc_gc_fed_elems, &mvcc_gc_psync_refused);
     info = sdscatprintf(
         info,
         FMTARGS(
@@ -7332,6 +7332,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
+    info = sdscatprintf(info, "mvcc_gc_fed_elems:%llu\r\n", mvcc_gc_fed_elems);
     unsigned long long mvcc_tombs, mvcc_tomb_bytes, mvcc_elem_clocks, mvcc_elem_bytes, mvcc_limit_cuts, mvcc_limit_cutoff;
     unsigned long long mvcc_ages, mvcc_ages_bytes, mvcc_ages_refused;
     replicationMVCCAges(&mvcc_ages, &mvcc_ages_bytes, &mvcc_ages_refused);

@@ -14838,6 +14838,7 @@ typedef struct mvccFieldTtl {
 
 #define MVCC_SENT_AOF 0
 #define MVCC_SENT_EXPORT 1
+#define MVCC_SENT_FEED 2
 
 /* known: the receiver has the element clocks and field TTL registers of a key, except those of names (mvccElemNote()).
  * For a slot export it is the number of the export (mvcc_export_gen), so a new export knows nothing. names: the
@@ -14867,7 +14868,7 @@ typedef struct mvccKeyElems {
     uint64_t charged_at; /* The clock of these bytes (mvccKeyElemsSetKey()). */
     struct mvccAges *ages; /* Upper limits of the clocks of the elements whose clocks a forced GC removed (NULL: none). */
     int slim;              /* The entry is there only for ages: the GC cutoff passed its key clock (mvccAgesSlim()). */
-    mvccElemsSent sent[2]; /* The elements that the AOF (MVCC_SENT_AOF) and the target of a slot export (MVCC_SENT_EXPORT) have. */
+    mvccElemsSent sent[3]; /* The elements that the AOF (MVCC_SENT_AOF), the target of a slot export (MVCC_SENT_EXPORT) and the plain replicas (MVCC_SENT_FEED) have. */
 } mvccKeyElems;
 
 /* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
@@ -14981,6 +14982,10 @@ static int mvccAofTracking(void);
 /* The number of the last slot export that started its stream (replicationMMSlotExportStarted()). */
 static unsigned long long mvcc_export_gen = 1;
 
+/* The number of the current GC feed for the plain replicas (mvccGcFeedUpdate()): a new number when no plain replica can
+ * continue the stream, or when this node does not make the feed. */
+static unsigned long long mvcc_feed_gen = 1;
+
 /* The next record of e for this receiver has all its elements (mvccElemNote()). */
 static void mvccElemsSentReset(mvccElemsSent *sent) {
     sent->known = 0;
@@ -14992,6 +14997,7 @@ static void mvccElemsSentReset(mvccElemsSent *sent) {
 static void mvccElemsNoteAll(mvccKeyElems *e) {
     mvccElemsSentReset(&e->sent[MVCC_SENT_AOF]);
     mvccElemsSentReset(&e->sent[MVCC_SENT_EXPORT]);
+    mvccElemsSentReset(&e->sent[MVCC_SENT_FEED]);
 }
 
 static void mvccElemSentNote(mvccKeyElems *e, mvccElemsSent *sent, int tracking, const_sds name) {
@@ -15004,13 +15010,14 @@ static void mvccElemSentNote(mvccKeyElems *e, mvccElemsSent *sent, int tracking,
 }
 
 /* The clock or the field TTL register of the element name of e changes. The record of a key with many elements for the
- * AOF or for a slot export has only the elements that changed since its last record (ELEMS item,
+ * AOF, for a slot export or for the plain replicas has only the elements that changed since its last record (ELEMS item,
  * mvccStateRecordAddState()): one write of a hash with 100000 fields wrote the clocks of all fields. A change that the
  * receiver does not follow, or a change of more than half of the elements, gives a record with all elements. */
 static void mvccElemNote(mvccKeyElems *e, const_sds name) {
-    mvccElemsSent *aof = &e->sent[MVCC_SENT_AOF], *export = &e->sent[MVCC_SENT_EXPORT];
+    mvccElemsSent *aof = &e->sent[MVCC_SENT_AOF], *export = &e->sent[MVCC_SENT_EXPORT], *feed = &e->sent[MVCC_SENT_FEED];
     if (aof->known) mvccElemSentNote(e, aof, mvccAofTracking(), name);
     if (export->known) mvccElemSentNote(e, export, export->known == mvcc_export_gen && clusterIsAnySlotExporting(), name);
+    if (feed->known) mvccElemSentNote(e, feed, feed->known == mvcc_feed_gen, name);
 }
 
 /* Set the clock c of the element name of e (mvccElemClockAdd()). */
@@ -19502,6 +19509,7 @@ void replicationMVCCGcCron(void) {
     if (!paused) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
     if (!paused) mmLatencyRun("mm-gc-replica-lists", mmListGcCron(ustime() + budget));
     mmLatencyRun("mm-away", mmAwayCron(server.hz > 200 ? 1000 : 5000));
+    if (!server.active_replica || !server.multi_master || (server.primary_host && mmClusterProto())) mvcc_feed_gen++;
     if (!server.active_replica || !server.multi_master) return;
     mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
     if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
@@ -20594,7 +20602,10 @@ static dict *mvcc_gc_dirty = NULL;
 static int mvcc_gc_feed = 0;                         /* The GC step sends its items to the stream (mvccGcFeedUpdate()). */
 static long long mvcc_gc_plain_offset = -1;          /* The stream offset when a plain replica was last attached. */
 static long long mvcc_gc_unfed_offset = -1;          /* The stream offset of the last GC change without a GC item. */
-static unsigned long long mvcc_gc_fed_keys = 0;      /* KEY items of the GC feed. */
+static unsigned long long mvcc_gc_fed_keys = 0;      /* KEY and ELEMS items of the GC feed. */
+static unsigned long long mvcc_gc_fed_elems = 0;     /* ELEMS items of the GC feed. */
+static int mvcc_gc_feed_elems = 0;                   /* Each plain replica knows ELEMS (mvccGcFeedUpdate()). */
+static dict *mvcc_gc_elems_keys = NULL;              /* Keys whose last item in the stream is ELEMS (mvccGcElemsKeyNote()). */
 static unsigned long long mvcc_gc_psync_refused = 0; /* Partial syncs of plain replicas refused for a GC change. */
 static int mvcc_aof_paused = 0;
 
@@ -20700,10 +20711,10 @@ static sds mvccEncodeChangedElems(sds mvcc_key, mvccKeyElems *e, dict *names, sd
 /* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry, and a
  * PARTIAL item for a key that can lack older writes (a KEY item without it removes that state). No
  * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
- * sets the empty tie-break and not no tie-break. For the receiver sent_to (MVCC_SENT_AOF, MVCC_SENT_EXPORT; -1: a full
+ * sets the empty tie-break and not no tie-break. For the receiver sent_to (MVCC_SENT_AOF, MVCC_SENT_EXPORT, MVCC_SENT_FEED; -1: a full
  * state), the element entry can have only the elements that changed (ELEMS item, mvccElemNote()). */
-static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts, int sent_to) {
-    static const int ages_of[2] = {MVCC_AGES_AOF, MVCC_AGES_EXPORT};
+static int mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts, int sent_to) {
+    static const int ages_of[3] = {MVCC_AGES_AOF, MVCC_AGES_EXPORT, MVCC_AGES_FEED};
     mvccTieBuf tie_buf;
     const char *tie_break = ts ? mvccKcTie(server.mvcc_key_clock, mvcc_key, &tie_buf) : NULL;
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
@@ -20711,11 +20722,11 @@ static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t t
     if (tie_break && tblen == 0) tblen = 1;
     mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
     mvccElemsSent *sent = e && sent_to >= 0 ? &e->sent[sent_to] : NULL;
-    unsigned long long gen = sent_to == MVCC_SENT_EXPORT ? mvcc_export_gen : 1;
+    unsigned long long gens[3] = {1, mvcc_export_gen, mvcc_feed_gen}, gen = sent ? gens[sent_to] : 0;
     sds removed = NULL, entry;
     if (sent) mvcc_ages_target = ages_of[sent_to];
     if (sent_to == MVCC_SENT_EXPORT && e && e->ages && sent->known != gen) e->ages->dirty |= MVCC_AGES_EXPORT;
-    if (sent && sent->known == gen)
+    if (sent && sent->known == gen && (sent_to != MVCC_SENT_FEED || mvcc_gc_feed_elems))
         entry = mvccEncodeChangedElems(mvcc_key, e, sent->names, &removed);
     else
         entry = e ? mvccEncodeKeyElems(mvcc_key, e) : sdsempty();
@@ -20729,9 +20740,10 @@ static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t t
     r->keys++;
     uint64_t since = mvccPartialGet(mvcc_key);
     if (since) mvccStateRecordAddPartial(r, mvcc_key, since);
-    if (!sent) return;
+    if (!sent) return 0;
     mvccElemsSentReset(sent);
     if (dictSize(e->elems) > MVCC_AOF_ELEMS_MIN) sent->known = gen;
+    return removed != NULL;
 }
 
 static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
@@ -20789,22 +20801,79 @@ static int mvccGcPlainReplica(client *c) {
     return c->repl_data && !(c->repl_data->replica_capa & REPLICA_CAPA_MM_ACK);
 }
 
+/* The plain replicas get an ELEMS item of this key: a replica of an older version ignores it. If such a replica comes
+ * later (also with a partial sync, or behind another replica), it needs the full state of these keys
+ * (mvccGcElemsKeysAgain()). A key without an element entry needs none: each new name takes out up to two of them, so the
+ * set does not grow above the number of large keys. */
+static void mvccGcElemsKeyNote(sds mvcc_key) {
+    mvccMarkIn(&mvcc_gc_elems_keys, mvcc_key);
+    for (int i = 0; i < 2 && dictSize(mvcc_gc_elems_keys); i++) {
+        sds mk = dictGetKey(dictGetRandomKey(mvcc_gc_elems_keys));
+        if (server.mvcc_key_elems == NULL || dictFind(server.mvcc_key_elems, mk) == NULL) dictDelete(mvcc_gc_elems_keys, mk);
+    }
+}
+
+/* A replica that does not know ELEMS is attached: each key whose last item was ELEMS goes to the stream again, with its
+ * full state and its full record (mvccAges). */
+static void mvccGcElemsKeysAgain(void) {
+    if (mvcc_gc_elems_keys == NULL || dictSize(mvcc_gc_elems_keys) == 0) return;
+    dictIterator *di = dictGetIterator(mvcc_gc_elems_keys);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, dictGetKey(de)) : NULL;
+        mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
+        if (e && e->ages) e->ages->dirty |= MVCC_AGES_FEED;
+        mvccGcMarkForReplicas(dictGetKey(de));
+    }
+    dictReleaseIterator(di);
+    dictEmpty(mvcc_gc_elems_keys, NULL);
+}
+
+/* REPLCONF ACK of the replica c, with MM-ELEMS 1 or without it (elems 0). */
+static void mvccGcReplicaElems(client *c, int elems) {
+    c->repl_data->mm_elems = elems ? 1 : -1;
+}
+
+/* Return 1 if this replica tells its primary with REPLCONF ACK that it knows ELEMS items: it is a plain replica of a
+ * multi-master node, and no replica of this node is known not to know them (it gets the same stream). Upstream Valkey
+ * and a node without a multi-master primary do not get this option. */
+static int mvccGcElemsAnnounce(void) {
+    if ((server.active_replica && server.multi_master) || !replicationMMRules()) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (((client *)listNodeValue(ln))->repl_data->mm_elems < 0) return 0;
+    return 1;
+}
+
 /* Set mvcc_gc_feed for the GC step of this cron call: the GC items go to the replication stream only when a plain
  * replica is attached, or when a plain replica can still continue with a partial sync from the backlog: the backlog has
  * the stream after the offset where the last plain replica went away (mvcc_gc_plain_offset). The peers of a mesh are
- * replicas of this node, and they do not need the items. */
+ * replicas of this node, and they do not need the items. The feed has ELEMS items only while each plain replica sends
+ * MM-ELEMS 1 with REPLCONF ACK (not before its first ACK). */
 static void mvccGcFeedUpdate(void) {
+    static int had_old = 0;
+    int plain = 0, old = 0, elems = 1;
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
-        if (!mvccGcPlainReplica(listNodeValue(ln))) continue;
-        mvcc_gc_plain_offset = server.primary_repl_offset;
-        mvcc_gc_feed = 1;
-        return;
+        client *c = listNodeValue(ln);
+        if (!mvccGcPlainReplica(c)) continue;
+        plain = 1;
+        if (c->repl_data->mm_elems < 0) old = 1;
+        if (c->repl_data->mm_elems != 1) elems = 0;
     }
-    mvcc_gc_feed = server.repl_backlog != NULL && mvcc_gc_plain_offset >= 0 &&
-                   mvcc_gc_plain_offset + 1 >= server.repl_backlog->offset;
+    mvcc_gc_feed_elems = elems;
+    if (plain) mvcc_gc_plain_offset = server.primary_repl_offset;
+    mvcc_gc_feed = plain || (server.repl_backlog != NULL && mvcc_gc_plain_offset >= 0 &&
+                             mvcc_gc_plain_offset + 1 >= server.repl_backlog->offset);
+    if (old && !had_old) mvccGcElemsKeysAgain();
+    had_old = old;
+    if (mvcc_gc_feed) return;
+    mvcc_feed_gen++;
+    if (mvcc_gc_elems_keys) dictEmpty(mvcc_gc_elems_keys, NULL);
 }
 
 /* The GC changed MVCC state and the stream does not get the GC item (mvcc_gc_feed is 0): a plain replica with the
@@ -20843,10 +20912,11 @@ static int replicationMMGcPsyncMissed(client *c, long long psync_offset) {
     return 1;
 }
 
-/* The number of KEY items that the GC sent to the replication stream, and the number of partial syncs of plain replicas
+/* The number of KEY and ELEMS items that the GC sent to the replication stream, the number of ELEMS items of them, and the number of partial syncs of plain replicas
  * that it refused (replicationMMGcPsyncMissed()). */
-void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused) {
+void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *fed_elems, unsigned long long *psync_refused) {
     *fed_keys = mvcc_gc_fed_keys;
+    *fed_elems = mvcc_gc_fed_elems;
     *psync_refused = mvcc_gc_psync_refused;
 }
 
@@ -20884,7 +20954,9 @@ static int mvccAgesFeedWaits(sds mvcc_key) {
 }
 
 /* Send the MVCC state of each key that the tombstone GC changed to the replication stream of this node only
- * (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record), in each mode. A key without a
+ * (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record), in each mode. A large key that
+ * the replicas have gets an ELEMS item with only its changes, the last item of its record: a replica of an older version
+ * that is not known yet (a replica of a replica) ignores that item and the rest of the record. A key without a
  * clock and without an element entry is a KEY item with ts 0 and an empty entry: the replica removes its state. A plain
  * replica proxies the items to its own replicas. A peer node ignores the items and does not proxy them
  * (replicationMMHandlePrimaryLocalCommand()): each multi-master node removes old state itself. Not during a pause of the
@@ -20903,11 +20975,15 @@ static void mvccGcFeedReplicas(void) {
         dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
         uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
         if (r.argc == 0) mvccStateRecordAddClock(&r);
-        mvcc_ages_target = MVCC_AGES_FEED;
-        mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
-        mvcc_ages_target = 0;
+        int elems = mvccStateRecordAddState(&r, mvcc_key, clockp ? *clockp : 0, MVCC_SENT_FEED);
         mvcc_gc_fed_keys++;
-        if (r.keys == MVCC_STATE_KEYS_PER_RECORD) {
+        if (elems) {
+            mvcc_gc_fed_elems++;
+            mvccGcElemsKeyNote(mvcc_key);
+        } else if (mvcc_gc_elems_keys) {
+            dictDelete(mvcc_gc_elems_keys, mvcc_key);
+        }
+        if (elems || r.keys == MVCC_STATE_KEYS_PER_RECORD) {
             alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
             mvccStateRecordReset(&r);
         }
@@ -21524,6 +21600,7 @@ void mvccstateCommand(client *c) {
             j += 5;
         } else if (!strcasecmp(item, "ELEMS") && j + 5 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
                    mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5]), c->slot_migration_job != NULL) == C_OK) {
+            if (c->flag.primary) mvccGcElemsKeyNote(objectGetVal(c->argv[j + 1]));
             j += 6;
         } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
                    mvccStateClock(c->argv[j + 2], &clk, 0) && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
@@ -39565,6 +39642,10 @@ void replconfCommand(client *c) {
                 for (int k = j + 2; k + 1 < c->argc; k += 2)
                     if (!strcasecmp(objectGetVal(c->argv[k]), "mm-writer")) mmWriterStateReceive(c, objectGetVal(c->argv[k + 1]));
             }
+            int elems = 0;
+            for (int k = j + 2; k + 1 < c->argc; k += 2)
+                if (!strcasecmp(objectGetVal(c->argv[k]), "mm-elems")) elems = !strcmp(objectGetVal(c->argv[k + 1]), "1");
+            mvccGcReplicaElems(c, elems);
             c->repl_data->repl_ack_time = server.unixtime;
             /* If this was a diskless replication, we need to really put
              * the replica online when the first ACK is received (which
@@ -51572,7 +51653,8 @@ void replicationSendAck(void) {
         char writer[64];
         int writer_len = mmWriterStateValue(writer, sizeof(writer));
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0));
+        int elems = mvccGcElemsAnnounce();
+        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0) + (elems ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
@@ -51584,6 +51666,10 @@ void replicationSendAck(void) {
         if (writer_len > 0) {
             addReplyBulkCString(c, "MM-WRITER");
             addReplyBulkCBuffer(c, writer, writer_len);
+        }
+        if (elems) {
+            addReplyBulkCString(c, "MM-ELEMS");
+            addReplyBulkCString(c, "1");
         }
         c->flag.primary_force_reply = 0;
 

@@ -1219,6 +1219,95 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The MVCC state of each element of the hash mm:gce, the digests and the number of element clocks of node n.
+proc mm_gce_state {n} {
+    set all [list [status $n mm_digest] [$n debug digest] [status $n mvcc_element_clocks]]
+    foreach f [lsort [$n hkeys mm:gce]] {
+        lappend all [dict remove [$n multimaster keyinfo mm:gce $f] local element_local]
+    }
+    return $all
+}
+
+# The GC of n removes the element clocks from before the time (in ms), and count of them then stay on each node of nodes,
+# with the same state. The GC sets its cutoff once in a second, so the cutoff is up to about 1 s before or after the
+# time. Return the change of mvcc_gc_fed_keys and mvcc_gc_fed_elems, and the bytes of the stream of n.
+proc mm_gce_gc {n nodes time count} {
+    set before [list [status $n mvcc_gc_fed_keys] [status $n mvcc_gc_fed_elems] [status $n master_repl_offset]]
+    $n config set mvcc-tombstone-max-age [expr {([clock milliseconds] - $time) / 1000 + 1}]
+    $n debug mm-gc-pause 0
+    foreach node $nodes {
+        wait_for_condition 100 100 {[status $node mvcc_element_clocks] == $count} else {
+            fail "$count element clocks must stay: [status $node mvcc_element_clocks]"
+        }
+    }
+    $n debug mm-gc-pause 1
+    $n config set mvcc-tombstone-max-age 86400
+    set res {}
+    foreach f {mvcc_gc_fed_keys mvcc_gc_fed_elems master_repl_offset} b $before {lappend res [expr {[status $n $f] - $b}]}
+    set state [mm_gce_state $n]
+    foreach node $nodes {assert_equal $state [mm_gce_state $node]}
+    return $res
+}
+
+# N has the plain replica R, and R has the replica S. The fields a, b, c and d of the hash are older than the 1000 other
+# fields. A replica that sends REPLCONF ACK without MM-ELEMS is a replica of an older version: it is attached to R, and N
+# must then send the full state again.
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+    test {MM GC: the plain replicas get only the changed elements of a large key, and the same state, also after a promotion} {
+        set S [srv -2 client]
+        set R [srv -1 client]
+        set N [srv 0 client]
+        $N debug mm-gc-pause 1
+        $R replicaof [srv 0 host] [srv 0 port]
+        $S replicaof [srv -1 host] [srv -1 port]
+        foreach n [list $R $S] {
+            wait_for_condition 100 100 {[status $n master_link_status] eq {up}} else {fail "a replica did not connect"}
+        }
+        foreach g {a b c d} {
+            for {set i 0} {$i < 10} {incr i} {$N hset mm:gce $g$i v}
+            after 2000
+            set time($g) [clock milliseconds]
+            after 2000
+        }
+        for {set i 0} {$i < 1000} {incr i} {$N hset mm:gce field:$i v}
+
+        lassign [mm_gce_gc $N [list $N $R $S] $time(a) 1030] keys elems full_bytes
+        assert_equal {1 0} [list $keys $elems]
+        lassign [mm_gce_gc $N [list $N $R $S] $time(b) 1020] keys elems bytes
+        assert_morethan $full_bytes 30000
+        assert_lessthan $bytes 3000
+        assert_equal {1 1} [list $keys $elems]
+
+        set keys [status $N mvcc_gc_fed_keys]
+        set old [attach_to_replication_stream_on_connection -1]
+        puts -nonewline $old "REPLCONF ACK 1\r\n"
+        flush $old
+        $N debug mm-gc-pause 0
+        wait_for_condition 100 100 {[status $N mvcc_gc_fed_keys] == $keys + 1} else {fail "no full state for a replica of an older version"}
+        assert_equal 1 [status $N mvcc_gc_fed_elems]
+        $N debug mm-gc-pause 1
+        while {[string match -nocase "mvccstate*" [set item [read_from_replication_stream $old]]] == 0} {}
+        assert_match "*KEY*mm:gce*" $item
+        close_replication_stream $old
+        wait_for_ofs_sync $N $R
+        assert_equal [mm_gce_state $N] [mm_gce_state $R]
+
+        $R replicaof no one
+        $R config set active-replica yes
+        $R config set multi-master yes
+        $R debug mm-gc-pause 1
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S did not connect again"}
+        assert_equal {1 0} [lrange [mm_gce_gc $R [list $R $S] $time(c) 1010] 0 1]
+        lassign [mm_gce_gc $R [list $R $S] $time(d) 1000] keys elems bytes
+        assert_equal {1 1} [list $keys $elems]
+        assert_lessthan $bytes 3000
+    }
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
 start_server {overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
     test {MM GC: a plain replica that continues with a partial sync after a restart of its primary gets the GC of the restarted primary} {

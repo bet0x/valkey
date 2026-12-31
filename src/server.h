@@ -1466,6 +1466,7 @@ typedef struct ClientReplicationData {
     long long mm_writer_state_ms;            /* REPLCONF ACK MM-WRITER on a replica link: mstime() of the last report, 0 if none. */
     int mm_writer_state_mode;                /* REPLCONF ACK MM-WRITER: 1 if the writer mode of the replica is on. */
     unsigned long long mm_writer_state_pending; /* REPLCONF ACK MM-WRITER: the writer frames of the replica without an ACK. */
+    int mm_elems;                               /* REPLCONF ACK MM-ELEMS on a replica link: 1 if the replica knows MVCCSTATE ELEMS, -1 if not, 0 before its first ACK. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     int mm_boot_known;                       /* 1 if this node had the progress of the process of REPLCONF mm-boot before this link (an earlier link of it). */
@@ -4535,7 +4536,7 @@ unsigned long long mvccGcElemsKeyResumes(void);
 unsigned long long mvccKeyElemsLazyFrees(void);
 unsigned long long mvccGcElemsRemoved(void);
 unsigned long mvccGcElemsBigKeys(void);
-void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused);
+void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *fed_elems, unsigned long long *psync_refused);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(client *c, int is_may_replicate_command);
 int replicationMMRefWaits(client *c);
