@@ -181,12 +181,15 @@ proc mmf_populate {n} {
     r select 9
 }
 
-# Fail if a save that stopped left something: hooks, blocked clients or files.
+# Fail if a save that stopped left something: hooks, blocked clients or files. The server can start the next save by itself
+# at any time, and that save has a file until its end, so wait for a time with nothing left.
 proc mmf_clean {} {
-    wait_for_condition 100 50 {[s rdb_bgsave_in_progress] == 0} else {fail "the save did not stop"}
-    assert_equal {} [r debug mm-snapshot status]
-    assert_equal 0 [s blocked_clients]
-    assert_equal {} [glob -nocomplain [file join [lindex [r config get dir] 1] temp-*]]
+    set dir [lindex [r config get dir] 1]
+    wait_for_condition 100 50 {
+        [s rdb_bgsave_in_progress] == 0 && [r debug mm-snapshot status] eq {} && [s blocked_clients] == 0 && [glob -nocomplain [file join $dir temp-*]] eq {}
+    } else {
+        fail "the save left something: in progress [s rdb_bgsave_in_progress], status '[r debug mm-snapshot status]', [s blocked_clients] blocked clients, files [glob -nocomplain [file join $dir temp-*]]"
+    }
 }
 
 # Wait for the save that starts by itself after a save that stopped. saves: rdb_saves before it (INFO counts the starts).
