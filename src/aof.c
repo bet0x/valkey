@@ -805,14 +805,18 @@ cleanup:
     return ret;
 }
 
-/* Persist the aofManifest information pointed to by am to disk. */
+/* Persist the aofManifest information pointed to by am to disk.
+ * The main thread waits for the fsync of the file and of its directory. On a busy
+ * disk that can stop the event loop for a second at the start and at the end of an
+ * AOF rewrite: on a multi-master node the latency event mm-aof-manifest shows it. */
 int persistAofManifest(aofManifest *am) {
     if (am->dirty == 0) {
         return C_OK;
     }
 
     sds amstr = getAofManifestAsString(am);
-    int ret = writeAofManifestFile(amstr);
+    int ret;
+    mmLatencyRun("mm-aof-manifest", ret = writeAofManifestFile(amstr));
     sdsfree(amstr);
     if (ret == C_OK) am->dirty = 0;
     return ret;

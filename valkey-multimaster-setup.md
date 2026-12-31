@@ -1191,6 +1191,9 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
 - `mm-sync-file-read`: a read of the temporary file of a full sync without a fork
 - `mm-forkless-claim`: the wait of an internal write for a key that a forkless save writes
 - `mm-merge-gap`: the time between two turns of the event loop in a full sync with merge
+- `mm-aof-manifest`: the write and the fsync of the AOF manifest at the start and at the end of an AOF rewrite, with and
+  without a fork. On a busy disk it can stop the node for a second. The same fsync occurs without multi-master, but
+  there it has no event. If this event or `aof-write` is high, give the AOF a disk that no other program uses.
 
 Without multi-master, these events do not occur.
 
