@@ -821,3 +821,54 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A record of an origin that is not a member goes one hour after its last change. Each node sends all its records, so the
+# nodes gave a removed record back to each other. The clock shim moves the wall clock of the three nodes.
+if {[mm_skew_shim] eq ""} {
+    puts "The tests of the age of the link-state records need the clock skew shim (skipped)"
+} else {
+set mm_ls_skew [file normalize [tmpfile mm_ls_skew]]
+set mm_ls_options {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0 repl-timeout 1000000}
+start_server_with_clock_skew $mm_ls_skew [list tags {repl external:skip} overrides $mm_ls_options] {
+start_server_with_clock_skew $mm_ls_skew [list overrides $mm_ls_options] {
+start_server_with_clock_skew $mm_ls_skew [list overrides $mm_ls_options] {
+    set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [srv [expr {$j - 2}] host] [srv [expr {$j - 2}] port]
+    }
+    proc mm_ls_send {uuid records} {
+        set peer [valkey_client -2]
+        $peer replconf capa active-replica capa rreplay-peer uuid $uuid
+        assert_match {MMLINKS *} [$peer replconf mm-links "0000000000000000:$records"]
+        $peer close
+    }
+    proc mm_ls_records {nodes} {
+        lmap n $nodes {list [status $n mm_lsdb_records] [status $n mm_lsdb_retired] [status $n mm_lsdb_members]}
+    }
+
+    test {MM link state: old records of removed nodes go on all nodes, and an older copy does not make a retired node a member} {
+        wait_for_condition 100 100 {[mm_lsdb_stable_on $nodes 3]} else {fail "the mesh is not stable"}
+        set uuid [string repeat f 40]
+        set retired [string repeat 1 40]
+        set removed [string repeat 2 40]
+        set self [status [lindex $nodes 0] mm_origin_id]
+        set version [clock microseconds]
+        mm_ls_send $uuid "$retired.$version.0.-.ffffffffffffffff|$removed.$version.0.-.0"
+        wait_for_condition 50 100 {[mm_ls_records $nodes] eq {{5 1 3} {5 1 3} {5 1 3}}} else {fail "the records did not go to all nodes: [mm_ls_records $nodes]"}
+        mm_skew_set $mm_ls_skew 3700000000
+        wait_for_condition 50 100 {[mm_ls_records $nodes] eq {{3 0 3} {3 0 3} {3 0 3}}} else {fail "the old records stay: [mm_ls_records $nodes]"}
+        after 2500
+        assert_equal {{3 0 3} {3 0 3} {3 0 3}} [mm_ls_records $nodes]
+
+        mm_ls_send $uuid "$retired.[expr {$version - 1}].0.${self}f.0"
+        wait_for_condition 50 100 {[mm_ls_records $nodes] eq {{4 1 3} {3 0 3} {3 0 3}}} else {fail "the retired record did not come back: [mm_ls_records $nodes]"}
+        assert {[mm_lsdb_stable_on $nodes 3]}
+
+        mm_ls_send $uuid "$removed.$version.0.-.0"
+        after 1500
+        assert_equal {{4 1 3} {3 0 3} {3 0 3}} [mm_ls_records $nodes]
+        mm_ls_send $uuid "$removed.$version.0.${self}f.0"
+        wait_for_condition 50 100 {[mm_ls_records $nodes] eq {{5 1 4} {4 0 4} {4 0 4}}} else {fail "a node with a link to a member is no member: [mm_ls_records $nodes]"}
+    }
+}}}
+}

@@ -7841,6 +7841,72 @@ static void mmLinkStateEvaluate(void) {
     if (mm_lsdb_targets) dictEmpty(mm_lsdb_targets, NULL);
 }
 
+/* What this node keeps of a record that mmLinkStatePrune() removed. It does not send it. */
+typedef struct mmLinkOldRecord {
+    uint64_t version;
+    uint64_t seen;
+    time_t removed;
+    int retired;
+    int progress_gone;
+} mmLinkOldRecord;
+
+#define MM_LINK_OLD_MAX 4096
+
+static dictType mmLinkOldDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
+
+static dict *mm_lsdb_old = NULL;
+
+/* Note the record r of origin that goes now. Above MM_LINK_OLD_MAX notes, the oldest note goes. */
+static void mmLinkOldNote(sds origin, const mmLinkRecord *r) {
+    if (mm_lsdb_old == NULL) mm_lsdb_old = dictCreate(&mmLinkOldDictType);
+    dictDelete(mm_lsdb_old, origin);
+    if (dictSize(mm_lsdb_old) >= MM_LINK_OLD_MAX) {
+        dictEntry *oldest = NULL, *de;
+        dictIterator *di = dictGetIterator(mm_lsdb_old);
+        while ((de = dictNext(di)) != NULL)
+            if (oldest == NULL || ((mmLinkOldRecord *)dictGetVal(de))->removed < ((mmLinkOldRecord *)dictGetVal(oldest))->removed) oldest = de;
+        dictReleaseIterator(di);
+        dictDelete(mm_lsdb_old, dictGetKey(oldest));
+    }
+    mmLinkOldRecord *old = zmalloc(sizeof(*old));
+    old->version = r->version;
+    old->seen = r->seen;
+    old->retired = mmLinkRecordIsRetired(r);
+    old->progress_gone = r->progress_gone;
+    old->removed = server.unixtime;
+    dictAdd(mm_lsdb_old, sdsdup(origin), old);
+}
+
+/* Return 1 if the record r of origin from a peer is not newer than the record that this node removed, so it does not
+ * come back: each node sends all its records, and without this rule the nodes gave a removed record back to each other
+ * for ever. Two cases are different:
+ * - r is not retired and the removed record was: the peer was away and does not know that the origin is retired. The
+ *   record r becomes the retired record, so the peer gets it.
+ * - No record was retired, and r makes the origin a member (a link between it and a member is up again; the version of
+ *   the record of an older node does not change): this node takes it. */
+static int mmLinkOldRefuses(sds origin, mmLinkRecord *r) {
+    dictEntry *de = mm_lsdb_old && dictFind(mm_lsdb, origin) == NULL ? dictFind(mm_lsdb_old, origin) : NULL;
+    mmLinkOldRecord *old = de ? dictGetVal(de) : NULL;
+    if (old == NULL || r->version > old->version) return 0;
+    if (mmLinkRecordIsRetired(r)) return 1;
+    if (old->retired) {
+        r->version = old->version;
+        r->seen = old->seen;
+        r->cover = MM_LINK_RETIRED;
+        r->nedges = r->beacon = 0;
+        r->progress_gone = old->progress_gone;
+        return 0;
+    }
+    int member = mmLinkOriginIsMember(origin);
+    for (int e = 0; e < r->nedges && !member; e++) member = mmLinkOriginIsMember(r->edges[e].id);
+    return !member;
+}
+
 /* Put a record into the LSDB if it is newer. Return 1 if the LSDB changed. The same version can come with and without the
  * mark beacon: a node of an older version relays a record without the mark. */
 static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
@@ -7856,6 +7922,7 @@ static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
         mmLinkRecordFree(cur);
     } else {
         dictAdd(mm_lsdb, sdsdup(origin), r);
+        if (mm_lsdb_old) dictDelete(mm_lsdb_old, origin);
     }
     mm_lsdb_changes++;
     return 1;
@@ -7982,7 +8049,8 @@ static void mmLinkStateRefreshOwn(void) {
 /* Remove the records of nodes that are not members for one hour (removed nodes). A retired record stays for
  * mvcc-tombstone-max-age if that is longer: a node that was away for a long time can still send the old record. The
  * record of a node that is not retired stays while this node has its progress (mmDeadNodeCron() needs the record). The
- * record of a removed dead node stays until the node comes back or MULTIMASTER FORGET (mmDeadHoldsUpdate()). */
+ * record of a removed dead node stays until the node comes back or MULTIMASTER FORGET (mmDeadHoldsUpdate()). A peer that
+ * removes the record later still sends it: this node keeps a note and does not take it again (mmLinkOldRefuses()). */
 static void mmLinkStatePrune(void) {
     if (mm_lsdb == NULL) return;
     int count, removed = 0;
@@ -7999,6 +8067,7 @@ static void mmLinkStatePrune(void) {
         time_t keep = 3600;
         if (mmLinkRecordIsRetired(r) && server.mvcc_tombstone_max_age > keep) keep = (time_t)server.mvcc_tombstone_max_age;
         if (server.unixtime - r->updated > keep) {
+            mmLinkOldNote(dictGetKey(de), r);
             dictDelete(mm_lsdb, dictGetKey(de));
             removed = 1;
         }
@@ -8080,7 +8149,7 @@ static int mmLinkStateMerge(const char *records) {
             qsort(r->edges, r->nedges, sizeof(mmLinkEdge), mmLinkEdgeCompare);
             int own = !strcasecmp(f[0], server.mm_origin_id);
             if (!err && own && mmLinkRecordIsRetired(r)) mmLinkStateOwnRetired(r->version);
-            if (err || own)
+            if (err || own || mmLinkOldRefuses(f[0], r))
                 mmLinkRecordFree(r);
             else
                 changed |= mmLinkRecordStore(f[0], r);
@@ -8817,6 +8886,7 @@ static void mmLinkStateReset(void) {
     if (mm_lsdb == NULL) return;
     dictEmpty(mm_lsdb, NULL);
     dictEmpty(mm_lsdb_targets, NULL);
+    if (mm_lsdb_old) dictEmpty(mm_lsdb_old, NULL);
     mm_lsdb_stable = 0;
     mm_lsdb_members = 0;
     mm_lsdb_retired = 0;
