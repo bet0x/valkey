@@ -2775,6 +2775,7 @@ Checks (`INFO multimaster` on a primary):
   the node. The session is an rdb-only replica on the peer (as for `valkey-cli --rdb`).
 - `mm_cluster_synced_origins`: the peer origins that this primary merged from. A link to another origin (two clusters
   with data, a new primary in the peer cluster) gets a merge at once.
+  An origin leaves this count when its peer cluster is removed from `multi-master-peers` (item 8 below).
 - `mm_cluster_slot_applied_origins`: the origins with progress values of the convergence check of the links (this node,
   the peer origins, the relayed origins). The values of an origin go when its progress goes. An origin can come only
   with a merged or loaded RDB and have no progress on this node. The values of such an origin go after `repl-timeout`
@@ -2854,6 +2855,13 @@ Rules and limits:
    `diverged`. Under writes, each link has an epoch check (`epoch=` on the same line, `REPLCONF mm-epoch`, item 6 of
    section 1). It compares the epoch digest of the common slots. So the check confirms a divergence, and the end of a
    divergence, also while all clusters write.
+8. You can remove a peer cluster from `multi-master-peers` and add it again. The writes between the remove and the add go
+   to no queue. So, at the add, each cluster merges from the other one, also after a clean restart in between, and when
+   only one side had the remove. The log shows "is a new peer of this primary: a merge from it is queued" and "Asked
+   upstream ... to merge from this node". The writes of both sides stay, also counters. This needs the log entries of the
+   partial writes on both sides (`multi-master-ops-keep-memory`, `mvcc-tombstone-max-age`).
+
+   A change of the seed address in `multi-master-peers` is also a remove and an add: the clusters merge.
 
 ### 10.1) A standalone node and a cluster
 

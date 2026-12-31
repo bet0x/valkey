@@ -28216,9 +28216,13 @@ static int mmClusterClaimHold(uint64_t *minp) {
     return hold;
 }
 
+/* The claim of the heartbeat. During a hold the clock of this node still goes on, as without a hold: the RDB of a node
+ * without writes would else have a clock from before its proof (mmProof base), and a peer node that merges it would not
+ * count it as a full RDB (mmProofSideSet()). */
 static uint64_t mmClusterHeartbeatClock(void) {
     uint64_t min;
     if (mmClusterClaimHold(&min)) {
+        mvccNextLocalClock();
         mmProofOwnFramesLost();
         return mm_cluster_claim;
     }
@@ -34063,7 +34067,9 @@ int replicationMMPeerClusterReadMap(const char *seed_host, int seed_port) {
 /* Remove the links to the nodes of a peer cluster that left multi-master-peers, and their queues. The origin of each
  * link has no direct link now: if a peer cluster relays it (008 C14, a full mesh that became a chain), the relay claims
  * give its progress; else its progress goes after repl-timeout seconds without a frame or a claim (mmRelayRecompute()),
- * so it does not hold the GC by progress. */
+ * so it does not hold the GC by progress. The synced mark of the origin goes: the writes of the peer cluster from now on
+ * get no frame for this node, so if the peer cluster is added again, this node merges from it, and until then no GC by
+ * progress removes a log entry or a tombstone that the merge needs. */
 static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
     listNode *ln = listFirst(server.upstream_runtime);
     while (ln != NULL) {
@@ -34071,6 +34077,7 @@ static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime->mm_cluster == pc) {
             mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+            mmClusterSyncedRemove(runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id);
             if (p && mmClusterProto()) {
                 mmOriginProgressKeepSeen(runtime->peer_origin_id, p);
                 p->direct = 0;
@@ -34085,7 +34092,9 @@ static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
 }
 
 /* Make the peer clusters the same as multi-master-peers: keep a peer cluster with the same seed. The last map of a peer
- * that is removed goes at once: if the peer is added again, its seed is used without a check. */
+ * that is removed goes at once: if the peer is added again, its seed is used without a check. A peer cluster without a
+ * last map is new, or it was removed and is added again (also while this node did not run): the writes of this node from
+ * before now got no frame for it, so the owners of the slots of this node merge from this node (pc->repair). */
 static void mmClusterSyncPeerList(void) {
     mmRelayDecisionsReset();
     mm_cluster_peers_dirty = 0;
@@ -34123,9 +34132,11 @@ static void mmClusterSyncPeerList(void) {
             pc->moved->free = freeRReplayPendingFrame;
             pc->gone = listCreate();
             pc->gone->free = mmGoneNodeFree;
+            mvccNextLocalClock();
             mmProofOwnFramesLost();
             serverLog(LL_NOTICE, "Peer cluster %s:%d added.", pc->seed_host, pc->seed_port);
             mmPeerClusterSavedFind(pc);
+            pc->repair = pc->saved_count == 0;
         }
         listAddNodeTail(server.mm_peer_clusters, pc);
         sdsfree(host);

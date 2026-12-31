@@ -94,8 +94,16 @@ proc mmca_converged {as bs} {
     }
 }
 
-# Write 10 keys of each kind with prefix p into the slot of each tag: old from cluster A, oldp from cluster B, keep.
+# Write 10 keys of each kind with prefix p into the slot of each tag: old from cluster A, oldp from cluster B, keep. First
+# wait for the merges that follow the add of a peer cluster: a write before their end has no proof that the peer got it.
 proc mmca_fill {p tags as bs nodes_a nodes_b} {
+    set all [concat $as $bs]
+    wait_for_condition 200 100 {
+        [mmca_sum $all mm_cluster_claim_frozen] == 0 && [mmca_sum $all mm_repair_queue] == 0 &&
+        [mmca_sum $all mm_cluster_synced_origins] >= [llength $all]
+    } else {
+        fail "the merges of the first contact do not end"
+    }
     foreach tag $tags a $nodes_a b $nodes_b {
         for {set i 0} {$i < 10} {incr i} {
             R $a SET "{$tag}$p:old:$i" v
@@ -555,6 +563,67 @@ mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
                 assert_equal 0 [R $n EXISTS l$failover:1]
                 for {set i 2} {$i < 10} {incr i} {assert_equal {a b c} [R $n LRANGE l$failover:$i 0 -1]}
                 assert_equal OK [R $n DEBUG MM-DIGEST-CHECK]
+            }
+        }
+    }
+}
+
+# Remove the other cluster from multi-master-peers on the nodes idxs, and wait until they have no links.
+proc mmca_peers_remove {idxs} {
+    foreach i $idxs {R $i CONFIG SET multi-master-peers ""}
+    wait_for_condition 100 100 {
+        [mmca_sum $idxs active_upstream_runtime_links] == 0
+    } else {
+        fail "a removed peer cluster has a link"
+    }
+}
+
+# A peer cluster that is removed from multi-master-peers and added again: the writes between the remove and the add got no
+# frame. The clusters merge in both directions at the add. The counters of both clusters have the same value before the
+# add, so the digests are equal and the convergence check asks for no merge.
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    foreach {removed where} {{0 1} "both sides" 0 "the first side" 1 "the second side"} {
+        test "Writes between the remove and the add of a peer cluster on $where are on both clusters" {
+            foreach i {0 1} {R $i CONFIG SET mm-divergence-repair no}
+            R 0 FLUSHALL
+            for {set k 0} {$k < 20} {incr k} {
+                R 0 INCRBY cnt:$k 10
+                R 0 HINCRBY hash:$k f 10
+                R 0 RPUSH list:$k base
+                R 0 SET str:$k base
+                R 0 SET del:$k base
+            }
+            wait_for_condition 200 100 {
+                [mmca_equal 0 1] && [R 1 DBSIZE] == 100 && [mmca_sum {0 1} mm_restart_repair] == 0 &&
+                [mmca_sum {0 1} mm_repair_queue] == 0 && [mmca_sum {0 1} mm_cluster_synced_origins] == 2
+            } else {
+                fail "the clusters are not equal, or a merge of the start is open"
+            }
+            mmca_peers_remove $removed
+            foreach i {0 1} {
+                for {set k 0} {$k < 20} {incr k} {
+                    R $i INCR cnt:$k
+                    R $i HINCRBY hash:$k f 1
+                    R $i RPUSH list:$k n$i
+                    R $i SET str:$k n$i
+                }
+            }
+            for {set k 0} {$k < 20} {incr k} {R 0 DEL del:$k}
+            foreach i $removed {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -[expr {1 - $i}] port]"}
+            wait_for_condition 200 100 {
+                [mmca_equal 0 1] && [R 0 GET cnt:0] == 12 && [R 0 GET str:0] eq {n1} && [R 1 EXISTS del:0] == 0 &&
+                [s 0 mm_synced] == 1 && [s -1 mm_synced] == 1
+            } else {
+                fail "not equal: [R 0 GET cnt:0] [R 1 GET cnt:0] [R 0 GET str:0] [R 1 GET str:0]"
+            }
+            foreach i {0 1} {
+                for {set k 0} {$k < 20} {incr k} {
+                    assert_equal 12 [R $i GET cnt:$k]
+                    assert_equal 12 [R $i HGET hash:$k f]
+                    assert_equal {base n0 n1} [lsort [R $i LRANGE list:$k 0 -1]]
+                    assert_equal n1 [R $i GET str:$k]
+                    assert_equal 0 [R $i EXISTS del:$k]
+                }
             }
         }
     }
