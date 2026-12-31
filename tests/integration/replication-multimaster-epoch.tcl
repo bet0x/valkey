@@ -368,6 +368,43 @@ start_server [list overrides $mm_epoch_overrides] {
         assert_equal m3 [$nodeC smembers ep:late3:set]
     }
 
+    test {MM epoch: an expire just before a boundary that a peer sends after the boundary is a change before the boundary on all nodes} {
+        after 2500
+        set mismatches {}
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        # C writes the key with a TTL that ends 5 ms before the boundary T = S+2, and then A writes it without a
+        # TTL. C does not get this write, so its key expires, and the expire is newer than the write. C deletes the key and
+        # sends the expire only after T: A and B then have the key, and they must not count the delete as a change after T.
+        $nodeC debug set-active-expire 0
+        mm_epoch_wait_ms 450 500
+        mm_net_cut $net {2} {0} drop
+        set boundary [expr {([clock milliseconds] / 1000 + 2) * 1000}]
+        $nodeC set ep:late6:s c pxat [expr {$boundary - 5}]
+        after 50
+        $nodeA set ep:late6:s a
+        while {[clock milliseconds] < $boundary + 50} { after 5 }
+        assert_equal {} [$nodeC get ep:late6:s]
+        $nodeC debug set-active-expire 1
+        after 100
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+            assert_equal 0 [$r exists ep:late6:s]
+        }
+    }
+
     test {MM epoch: a late counter write that waits in the pending entries of its key is in the cut on all nodes} {
         $nodeA incr ep:late4:c
         after 2500

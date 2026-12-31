@@ -674,6 +674,7 @@ static int mmClockAheadPrimaryHeldLately(void);
 static int mmMergeSessionCover(client *c, sds cover, sds tags);
 static char mm_merge_sender[CONFIG_RUN_ID_SIZE + 1]; /* The origin ID of the node whose RDB the merge loads, "" if not known. */
 static int mm_merge_session_load = 0;                /* 1 while the merge of the RDB of a merge session runs (mmMergeSessionLoad()). */
+static uint64_t mmEpochWriteClock(struct serverCommand *cmd, robj **argv, int argc, uint64_t ts);
 int replicaIsInHandshakeState(void);
 static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
@@ -35915,11 +35916,12 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
     mvccStampKeys stamped;
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break, &stamped);
     if (server.mm_content_tracking) {
+        uint64_t epoch_ts = mmEpochWriteClock(payload_cmd, payload_argv, payload_argc, mvcc_ts);
         if (stamped.numkeys >= 0)
             mmEpochWriteTouchedKeys(payload_argv, payload_argc, stamped.result.keys, stamped.numkeys,
-                                    stamped.heap_clocks ? stamped.heap_clocks : stamped.clocks, dictid, mvcc_ts);
+                                    stamped.heap_clocks ? stamped.heap_clocks : stamped.clocks, dictid, epoch_ts);
         else
-            mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
+            mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, epoch_ts);
     }
     mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, stamped.result.keys, stamped.numkeys);
     mvccStampKeysFree(&stamped);
@@ -38895,6 +38897,14 @@ static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
     return r == RREPLAY_APPLY_STALE ? rreplayUnchangedResult() : r;
 }
 
+/* The clock at which a write with the clock ts changes its keys, for the epoch digest (mmEpochWriteTouched()): an
+ * MMEXPIRED deletes the key at the clock of the expire, and its frame has a later clock. */
+static uint64_t mmEpochWriteClock(struct serverCommand *cmd, robj **argv, int argc, uint64_t ts) {
+    long long when;
+    if (cmd == NULL || cmd->proc != mmexpiredCommand || !mmExpiredIsValid(argv, argc, 0, &when)) return ts;
+    return mmExpireClock(when);
+}
+
 /* MMEXPIRED is only a payload of an RREPLAY frame (mmExpiredApply()). */
 void mmexpiredCommand(client *c) {
     addReplyError(c, "MMEXPIRED is only a payload of an RREPLAY frame");
@@ -39315,7 +39325,7 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
     for (long long i = 0; i < n; i++) {
         mvccObserveRemoteClock(ops[i].ts, origin_uuid);
         int r = rreplayApplyPayload(c, ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].dbid, ops[i].ts, replay_tie_break);
-        if (server.mm_content_tracking) mmEpochWriteTouched(ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].dbid, ops[i].ts);
+        if (server.mm_content_tracking) mmEpochWriteTouched(ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].dbid, mmEpochWriteClock(ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].ts));
         if (r == RREPLAY_APPLY_ERR) {
             zfree(ops);
             return RREPLAY_APPLY_ERR;
@@ -40648,7 +40658,7 @@ void rreplayCommand(client *c) {
     int result = rreplayQueuePayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break)
                      ? RREPLAY_APPLY_RELAY
                      : rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
-    if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts);
+    if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dbid, mmEpochWriteClock(payload_cmd, payload_argv, payload_argc, mvcc_ts));
     if (result == RREPLAY_APPLY_ERR) {
         rreplayFrameRejected(c, "a payload that does not apply", origin_uuid, replay_id, seen_added, dedup_added);
         return;
