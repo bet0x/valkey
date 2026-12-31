@@ -578,6 +578,8 @@ void debugCommand(client *c) {
             "    Multi-master: 1 if the static check finds that the Lua code can call a command that can use any key (DBSIZE, SCAN, a module command), else 0.",
             "MM-OPS-DIGEST <key>",
             "    Multi-master: <entries>:<crc64> of the log of partial writes of the key, without the key name. 0 if the key has no log.",
+            "MM-OPS-BYTES <key>",
+            "    Multi-master: the allocated bytes of the log of partial writes of the key. 0 if the key has no log.",
             "MM-OPS-REWIND-DIRECT <0|1>",
             "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
             "MM-OPS-HOLD <0|1>",
@@ -828,6 +830,8 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-digest") && c->argc == 3) {
         sds d = mmOpsKeyDigest(c->db->id, c->argv[2]);
         addReplyBulkSds(c, d);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-bytes") && c->argc == 3) {
+        addReplyLongLong(c, (long long)mmOpsKeyAllocBytes(c->db->id, c->argv[2]));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-rewind-direct") && c->argc == 3) {
         mmOpsSetRewindDirect(atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);

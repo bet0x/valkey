@@ -3803,6 +3803,29 @@ sds mmOpsKeyDigest(int dbid, robj *key) {
     return out;
 }
 
+/* DEBUG MM-OPS-BYTES: the bytes that the log of a key has from the allocator, without the shared tie-breaks and the pending
+ * frames. Unlike used_memory it has no other memory of the server, so a test can compare it with an exact limit. */
+size_t mmOpsKeyAllocBytes(int dbid, robj *key) {
+    mmoKey *k = mmoKeyGet(dbid, key, 0);
+    if (k == NULL) return 0;
+    size_t bytes = zmalloc_size(k);
+    if (k->b) bytes += zmalloc_size(k->b) + zmalloc_size(k->start);
+    if (k->elems) bytes += hashtableMemUsage(k->elems);
+    for (size_t j = 0; j < k->nb; j++) {
+        mmoBlock *b = k->b[j];
+        bytes += zmalloc_size(b);
+        for (size_t i = 0; i < b->n; i++) {
+            const mmoEntry *en = b->e[i];
+            bytes += zmalloc_size((void *)en);
+            if (en->elem) bytes += sdsAllocSize(en->elem);
+            if (en->args) bytes += sdsAllocSize(en->args);
+            if (en->bytes) bytes += sdsAllocSize(en->bytes);
+            if (en->x) bytes += zmalloc_size(en->x) + (en->x->dump ? sdsAllocSize(en->x->dump) : 0);
+        }
+    }
+    return bytes;
+}
+
 /* DEBUG MM-OPS-REWIND-DIRECT: on 0 each rewind undoes and runs again each entry with the command (the path before
  * mmoRewindDirect()), for the tests that compare both. */
 /* DEBUG MM-OPS-HOLD: with on, the pending frames of each key stay on hold in the slices of the links

@@ -3370,14 +3370,14 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         foreach {cmd key args max} [list INCR o:mc$long {} 73 HINCRBY o:mh$long {f 3} 100 INCRBYFLOAT o:mf$long {1.5} 94 APPEND o:ma$long {x} 133] {
             for {set i 0} {$i < 1000} {incr i} { $rd $cmd $key {*}$args }
             for {set i 0} {$i < 1000} {incr i} { $rd read }
-            set m0 [s used_memory]
+            set m0 [r debug mm-ops-bytes $key]
             set e0 [status r mm_ops_entries]
             for {set b 0} {$b < $n} {incr b 1000} {
                 for {set i 0} {$i < 1000} {incr i} { $rd $cmd $key {*}$args }
                 for {set i 0} {$i < 1000} {incr i} { $rd read }
             }
             assert_equal $n [expr {[status r mm_ops_entries] - $e0}]
-            set per [expr {double([s used_memory] - $m0) / $n}]
+            set per [expr {double([r debug mm-ops-bytes $key] - $m0) / $n}]
             if {$jemalloc && $per > $max} {
                 fail "$cmd: $per bytes for each entry, more than $max"
             }

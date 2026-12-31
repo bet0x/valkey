@@ -1132,7 +1132,8 @@ Other fields (not a complete list):
 
   A version before this record stops the AOF load at it. A version that reads only records of one late write stops
   at a record of a batch. Before a downgrade, run `BGREWRITEAOF` and wait for its end. The new base has the full
-  logs. `DEBUG MM-OPS-DIGEST <key>` gives a hash of the log of a key, for tests.
+  logs. `DEBUG MM-OPS-DIGEST <key>` gives a hash of the log of a key, and
+  `DEBUG MM-OPS-BYTES <key>` its allocated bytes, for tests.
 - `mm_ops_emits_skipped`: rewinds that did not build the record of their key and its log, because nothing receives
   it. This is so when the AOF is off and no slot export or background iteration runs. The replicas and the peers get
   the frames, not this record.
