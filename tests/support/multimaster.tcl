@@ -546,7 +546,8 @@ proc mm_cluster_standalone_setup {primaries replicas} {
     }
 }
 
-# Return 1 if the first contact merges between the primaries R 0 .. primaries-1 and the standalone node R sa completed.
+# Return 1 if the first contact merges between the primaries R 0 .. primaries-1 and the node R sa completed. R sa is a
+# standalone node, or the only primary of the other cluster.
 proc mm_cluster_standalone_merged {primaries sa} {
     if {[s -$sa mm_cluster_synced_origins] < $primaries} { return 0 }
     for {set i 0} {$i <= $sa} {incr i} {

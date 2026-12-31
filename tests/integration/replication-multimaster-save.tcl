@@ -717,6 +717,7 @@ mm_start_two_clusters_nodes 1 1 1 0 {0 {forkless-infrastructure-enabled yes fork
         set X [srv 0 client]
         set Y [srv -2 client]
         mms_fill $X $n
+        wait_for_condition 200 100 {[mm_cluster_standalone_merged 1 2]} else {fail "the merges of the first contact do not end"}
         wait_for_condition 100 100 {[status [srv -1 client] master_link_status] eq {up} && [status $X rdb_bgsave_in_progress] == 0} else {fail "no replica"}
         set before [mms_counters $X]
         $X config set rdb-key-save-delay 1000
