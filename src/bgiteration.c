@@ -1654,6 +1654,8 @@ static void receiveItemsBackFromIterators(bool blocking) {
 }
 
 
+/* Give each iterator items for its thread, for the time of one cycle. A late timer gets more time, up to
+ * BGITER_CYCLE_BUDGET_MAX_MS. A prescan does not: its steps use all of their time, so longer steps stop the clients. */
 static long long bgIteration_feedIterators_task(struct aeEventLoop *eventLoop,
                                                 long long id,
                                                 void *clientData) {
@@ -1710,7 +1712,7 @@ static long long bgIteration_feedIterators_task(struct aeEventLoop *eventLoop,
     while ((node = listNext(&li)) != NULL && getMonotonicUs() < endTime) {
         bgIterator *it = listNodeValue(node);
         if (it->completed || it->terminated) continue;
-        feedIterator(it, endTime);
+        feedIterator(it, it->prescan_done ? endTime : MIN(endTime, startTime + BGITER_CYCLE_BUDGET_MS * 1000));
     }
 
     lastFeedEndTime = getMonotonicUs();
