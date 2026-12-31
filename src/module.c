@@ -14401,7 +14401,7 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
     ModuleLoadFunc onload;
     void *handle;
 
-    if (isForklessSaveInProgress()) {
+    if (isForklessSaveInProgress() || isForklessAofSaveActive()) {
         serverLog(LL_WARNING, "Module %s failed to load: cannot load during forkless save.", path);
         if (errmsg) *errmsg = "cannot load module during forkless save";
         return C_ERR;

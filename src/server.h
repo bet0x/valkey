@@ -2632,6 +2632,7 @@ struct valkeyServer {
     mstime_t aof_last_fsync;            /* mstime of last fsync() */
     time_t aof_rewrite_time_last;       /* Time used by last AOF rewrite run. */
     time_t aof_rewrite_time_start;      /* Current AOF rewrite start time. */
+    int aof_rewrite_forkless;           /* The current AOF rewrite has no child (rewriteAppendOnlyFileForkless()). */
     time_t aof_cur_timestamp;           /* Current record timestamp in AOF */
     int aof_timestamp_enabled;          /* Enable record timestamp in AOF */
     int aof_integrity_check;            /* Enable metadata integrity check in AOF */
@@ -2970,6 +2971,7 @@ struct valkeyServer {
     unsigned long long mm_merge_filter_gc_holds;                 /* GC cycles (each second) whose cutoff stopped at the cover of a replica that waits for its filtered RDB. */
     unsigned long long mm_snapshot_check_failures;               /* Forkless saves whose check of the multi-master state failed (mm_snapshot.c). */
     unsigned long long mm_snapshot_restarts;                     /* Forkless saves that multi-master stopped and started again later. */
+    unsigned long long mm_aof_forkless_rewrites;                 /* AOF rewrites that started without a fork. */
     int mm_snapshot_use_fork;                                    /* The next save uses fork: the check of the last forkless save failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
     unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
@@ -4663,6 +4665,9 @@ int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
 void backgroundRewriteDoneHandler(int exitcode, int bysignal);
 void killAppendOnlyChild(void);
+int aofRewriteInProgress(void);
+void aofForklessRewriteDone(int ok, int stopped);
+int aofForklessRewriteStops(int check_failed);
 void restartAOFAfterSYNC(void);
 void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);

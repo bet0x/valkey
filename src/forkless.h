@@ -8,6 +8,8 @@
 
 int forklessSaveToDisk(const char *filename);
 int forklessSaveToSockets(int req, int rdbver);
+int forklessSaveAofBase(const char *tmpfile);
+int isForklessAofSaveActive(void);
 void forklessSaveCancel(void);
 void forklessSaveCancelReplicaSync(void);
 int isForklessSaveInProgress(void);

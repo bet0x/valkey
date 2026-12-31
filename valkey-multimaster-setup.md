@@ -937,6 +937,7 @@ Other fields (not a complete list):
   The `master_<n>` line of an upstream has `replay_lag_ms` (the apply lag of its forward link).
 - `mm_forkless_frame_waits`: frames that waited for a key that a forkless save did not write yet. The link waits with
   its frame. Only with `forkless-policy prefer-forkless`.
+- `mm_aof_forkless_rewrites`: AOF rewrites that started without a fork. Only with `forkless-policy prefer-forkless`.
 - `mm_forkless_claim_waits`: internal writes (a late write, a fold, a field expire) that waited in the main thread for
   such a key. The latency event is `mm-forkless-claim`.
 - `mm_link_slices`: times that a peer link or a primary link stopped its input. The stop occurs at the end of its time
@@ -2388,7 +2389,12 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     `mm-remove-deleted-keys` removes keys use a thread. So the node does not stop for the `fork()` and needs no
     copy-on-write memory for these saves. The RDB has the data and the multi-master state of the start of the save, as with
     a fork.
-    - A full sync of a multi-master node, also with merge, and the AOF rewrite always fork. So plan the memory for a fork.
+    - The AOF rewrite (`BGREWRITEAOF`, the automatic one and the one after a merge) uses a thread too. It forks with
+      `aof-use-rdb-preamble no`. A `FLUSHALL` or `FLUSHDB`, also of a client, stops it, and it starts again. After two such stops,
+      or after a failed check, the next rewrite forks. A save and a rewrite do not run at the same time, as with a fork.
+      `INFO multimaster`: `mm_aof_forkless_rewrites`. `rdb_bgsave_in_progress` stays 0, `aof_rewrite_in_progress` is 1.
+    - `MODULE LOAD` fails while such a save or rewrite runs.
+    - A full sync of a multi-master node, also with merge, always forks. So plan the memory for a fork.
     - A client that writes to a large value or to a key with a large multi-master state waits until the save has it.
       Frames of peers wait the same way (`mm_forkless_frame_waits`).
     - A merge does not stop the save. The save goes on during the merge, and its RDB has the data of the start of the save,

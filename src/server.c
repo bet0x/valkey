@@ -939,10 +939,10 @@ int hasActiveChildProcess(void) {
     return server.child_pid != -1;
 }
 
-/* Returns true if a background save (fork or forkless) or child process is
- * active. */
+/* Returns true if a background save (fork or forkless), a forkless AOF rewrite
+ * or a child process is active. */
 int hasActiveSaveOrChild(void) {
-    return hasActiveChildProcess() || isSaveInProgress();
+    return hasActiveChildProcess() || isSaveInProgress() || isForklessAofSaveActive();
 }
 
 void resetChildState(void) {
@@ -5768,7 +5768,7 @@ int finishShutdown(void) {
 
     /* Kill the AOF saving child as the AOF we already have may be longer
      * but contains the full dataset anyway. */
-    if (server.child_type == CHILD_TYPE_AOF) {
+    if (aofRewriteInProgress()) {
         /* If we have AOF enabled but haven't written the AOF yet, don't
          * shutdown or else the dataset will be lost. */
         if (server.aof_state == AOF_WAIT_REWRITE) {
@@ -7348,7 +7348,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
             "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff,
             "mm_snapshot_check_failures:%llu\r\n", server.mm_snapshot_check_failures,
-            "mm_snapshot_restarts:%llu\r\n", server.mm_snapshot_restarts));
+            "mm_snapshot_restarts:%llu\r\n", server.mm_snapshot_restarts,
+            "mm_aof_forkless_rewrites:%llu\r\n", server.mm_aof_forkless_rewrites));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
                         server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,
@@ -7763,10 +7764,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "rdb_last_load_keys_expired:%lld\r\n", server.rdb_last_load_keys_expired,
                 "rdb_last_load_keys_loaded:%lld\r\n", server.rdb_last_load_keys_loaded,
                 "aof_enabled:%d\r\n", server.aof_state != AOF_OFF,
-                "aof_rewrite_in_progress:%d\r\n", server.child_type == CHILD_TYPE_AOF,
+                "aof_rewrite_in_progress:%d\r\n", aofRewriteInProgress(),
                 "aof_rewrite_scheduled:%d\r\n", server.aof_rewrite_scheduled,
                 "aof_last_rewrite_time_sec:%jd\r\n", (intmax_t)server.aof_rewrite_time_last,
-                "aof_current_rewrite_time_sec:%jd\r\n", (intmax_t)((server.child_type != CHILD_TYPE_AOF) ? -1 : time(NULL) - server.aof_rewrite_time_start),
+                "aof_current_rewrite_time_sec:%jd\r\n", (intmax_t)(!aofRewriteInProgress() ? -1 : time(NULL) - server.aof_rewrite_time_start),
                 "aof_last_bgrewrite_status:%s\r\n", (server.aof_lastbgrewrite_status == C_OK ? "ok" : "err"),
                 "aof_rewrites:%lld\r\n", server.stat_aof_rewrites,
                 "aof_rewrites_consecutive_failures:%lld\r\n", server.stat_aofrw_consecutive_failures,
@@ -8472,6 +8473,7 @@ static void sigShutdownHandler(int sig) {
             rdbRemoveTempFile(server.pid, 1);
             rdbRemoveTempFile(server.child_pid, 1);
             aofRemoveTempFile(server.child_pid, 1);
+            if (server.aof_rewrite_forkless) aofRemoveTempFile(server.pid, 1);
         }
         exit(1); /* Exit with an error since this was not a clean shutdown. */
     } else if (server.loading) {

@@ -269,9 +269,11 @@ static uint64_t mmSnapSum(const char *s, size_t len) {
 }
 
 /* Multi-master stops the forkless save. It starts again later: a save of the node as a scheduled BGSAVE, the save before
- * the removal of the keys that a peer deleted by its own cron (mmAwayCron()). */
+ * the removal of the keys that a peer deleted by its own cron (mmAwayCron()), an AOF rewrite as a scheduled rewrite
+ * (aofForklessRewriteDone()). */
 void mmSnapSaveAgain(void) {
     server.mm_snapshot_restarts++;
+    if (aofForklessRewriteStops(0)) return;
     if (!replicationMMAwaySaveAgain()) server.rdb_bgsave_scheduled = 1;
 }
 
@@ -279,7 +281,7 @@ static void mmSnapFail(const char *what, int t, const_sds mk) {
     if (snap.failed) return;
     snap.failed = 1;
     server.mm_snapshot_check_failures++;
-    server.mm_snapshot_use_fork = 1;
+    if (!aofForklessRewriteStops(1)) server.mm_snapshot_use_fork = 1;
     mmSnapSaveAgain();
     sds key = mk == NULL || server.hide_user_data_from_log ? sdsempty() : sdscatrepr(sdsnew(" key "), mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
     serverLog(LL_WARNING,

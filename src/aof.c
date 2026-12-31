@@ -33,6 +33,7 @@
 #include "sds.h"
 #include "server.h"
 #include "forkless.h"
+#include "mm_snapshot.h"
 #include "ordered_index.h"
 #include "bio.h"
 #include "rio.h"
@@ -1188,9 +1189,38 @@ void aof_background_fsync_and_close(int fd) {
     bioCreateCloseAofJob(fd, server.primary_repl_offset, 1);
 }
 
-/* Kills an AOFRW child process if exists */
+/* The state of the AOF rewrites without a fork (rewriteAppendOnlyFileForkless()). use_fork: the check of the last one
+ * failed. stops: how many of them stopped one after the other, because of a flush. */
+static struct {
+    int use_fork;
+    int stops;
+} aof_forkless;
+
+#define AOF_FORKLESS_MAX_STOPS 2 /* After so many stops the next rewrite uses fork: a flush does not stop a child. */
+
+/* Return 1 if an AOF rewrite runs, in a child or without a fork. */
+int aofRewriteInProgress(void) {
+    return server.child_type == CHILD_TYPE_AOF || server.aof_rewrite_forkless;
+}
+
+/* The process ID in the name of the temporary base file (aofRemoveTempFile()): a rewrite without a fork uses the ID of
+ * this process, which no child has. */
+static pid_t aofRewritePid(void) {
+    return server.aof_rewrite_forkless ? getpid() : server.child_pid;
+}
+
+/* Kills an AOFRW child process if exists. A rewrite without a fork ends here too: its file goes away now, and the
+ * thread of the save stops later. Until then isForklessAofSaveActive() is true and no other save or rewrite starts. */
 void killAppendOnlyChild(void) {
     int statloc;
+    if (server.aof_rewrite_forkless) {
+        serverLog(LL_NOTICE, "Stopping the running AOF rewrite without fork");
+        aofRemoveTempFile(aofRewritePid(), 0);
+        server.aof_rewrite_forkless = 0;
+        forklessSaveCancel();
+        server.aof_rewrite_time_start = -1;
+        return;
+    }
     /* No AOFRW child? return. */
     if (server.child_type != CHILD_TYPE_AOF) return;
     /* Kill AOFRW child, wait for child exit. */
@@ -1255,6 +1285,7 @@ int startAppendOnly(void) {
      * the sync: the replicas retry once the rewrite has started (see
      * replicationWaitsForAofRewrite()). */
     if (isReplyBlockingEnabled() && isForklessSaveInProgress()) forklessSaveCancelReplicaSync();
+    if (server.aof_rewrite_forkless) killAppendOnlyChild();
     if (hasActiveSaveOrChild() && server.child_type != CHILD_TYPE_AOF) {
         server.aof_rewrite_scheduled = 1;
         serverLog(LL_NOTICE, "AOF was enabled but there is already another background operation. An AOF background was "
@@ -2170,7 +2201,7 @@ void flushAppendOnlyFile(int force) {
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
      * children doing I/O in the background. */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
+    if (server.aof_no_fsync_on_rewrite && (hasActiveChildProcess() || server.aof_rewrite_forkless)) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
@@ -2273,7 +2304,7 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
      * AOF_WAIT_REWRITE without an active rewrite child, since aof_buf
      * data has nowhere to be merged from in that transient state. */
     if (!(server.aof_state == AOF_ON ||
-          (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF))) {
+          (server.aof_state == AOF_WAIT_REWRITE && aofRewriteInProgress()))) {
         return;
     }
 
@@ -4167,6 +4198,72 @@ werr:
  * AOF background rewrite
  * ------------------------------------------------------------------------- */
 
+/* The state of the server after the start of a rewrite, with a child or without a fork. */
+static void aofRewriteStarted(void) {
+    server.aof_rewrite_scheduled = 0;
+    server.aof_rewrite_time_start = time(NULL);
+    server.aof_rewrite_use_rdb_preamble = server.aof_use_rdb_preamble;
+    replicationMMAofRewriteStarted();
+}
+
+/* Return 1 if the next AOF base is written without a fork: only with the multi-master rules, with forkless-policy
+ * prefer-forkless and if a BGSAVE would not fork now (resolveBgsaveType()). A base of commands (aof-use-rdb-preamble no)
+ * and a base without the replication state need a child. In a command that another command runs, the data is not
+ * between two commands. */
+static int aofRewriteCanBeForkless(void) {
+    if (!mmSnapNeeded() || server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return 0;
+    rdbSaveInfo rsi;
+    const char *reason = NULL;
+    if (!server.aof_use_rdb_preamble)
+        reason = "aof-use-rdb-preamble is no";
+    else if (aof_forkless.use_fork)
+        reason = "the check of the last rewrite without fork failed";
+    else if (aof_forkless.stops >= AOF_FORKLESS_MAX_STOPS)
+        reason = "flushes stopped the last rewrites without fork";
+    else if (server.execution_nesting > 1 || aofPopulateBaseReplSaveInfo(&rsi) == NULL)
+        reason = "the state of the replication is not complete now";
+    if (reason) {
+        serverLog(LL_NOTICE, "Falling back to fork-based AOF rewrite: %s", reason);
+        return 0;
+    }
+    return resolveBgsaveType() == RDB_BGSAVE_TYPE_FORKLESS;
+}
+
+/* Start the write of the AOF base by the thread of a forkless save, with the data of now: the new INCR file is open and
+ * empty, so it gets each later write, as with a child. C_ERR: the caller forks, with the same INCR file. */
+static int rewriteAppendOnlyFileForkless(void) {
+    char tmpfile[256];
+    snprintf(tmpfile, sizeof(tmpfile), "temp-rewriteaof-bg-%d.aof", (int)getpid());
+    if (forklessSaveAofBase(tmpfile) != C_OK) return C_ERR;
+    server.aof_rewrite_forkless = 1;
+    server.mm_aof_forkless_rewrites++;
+    server.stat_aof_cow_bytes = 0;
+    serverLog(LL_NOTICE, "Background append only file rewriting started without fork");
+    aofRewriteStarted();
+    return C_OK;
+}
+
+/* The file of rewriteAppendOnlyFileForkless() is complete and on disk (ok), or it is not. stopped: no error, but a flush or
+ * the check of the multi-master state stopped the save. The AOF still needs the rewrite, so it starts again. After
+ * killAppendOnlyChild() there is nothing to do. */
+void aofForklessRewriteDone(int ok, int stopped) {
+    if (!server.aof_rewrite_forkless) return;
+    backgroundRewriteDoneHandler(ok || stopped ? 0 : 1, stopped ? SIGUSR1 : 0);
+    server.aof_rewrite_forkless = 0;
+    if (stopped) {
+        aof_forkless.stops++;
+        server.aof_rewrite_scheduled = 1;
+    }
+}
+
+/* Multi-master stops the running forkless save. Return 0 if it is not the save of an AOF base. check_failed: the next
+ * rewrite uses fork. */
+int aofForklessRewriteStops(int check_failed) {
+    if (!isForklessAofSaveActive()) return 0;
+    if (check_failed) aof_forkless.use_fork = 1;
+    return 1;
+}
+
 /* This is how rewriting of the append only file in background works:
  *
  * 1) The user calls BGREWRITEAOF
@@ -4180,6 +4277,9 @@ werr:
  *    4c) mark the rewritten INCR AOFs as history type
  *    4d) persist AOF manifest file
  *    4e) Delete the history files use bio
+ *
+ * A multi-master node with forkless-policy prefer-forkless does not fork: a thread writes the temp file of 2a
+ * (rewriteAppendOnlyFileForkless()), and the main thread does the steps of 4 when the file is on disk.
  */
 int rewriteAppendOnlyFileBackground(void) {
     pid_t childpid;
@@ -4230,6 +4330,8 @@ int rewriteAppendOnlyFileBackground(void) {
     server.aof_rewrite_base_checksum = server.aof_running_checksum;
     server.aof_repl_diverged_during_rewrite = false;
 
+    if (aofRewriteCanBeForkless() && rewriteAppendOnlyFileForkless() == C_OK) return C_OK;
+
     if ((childpid = serverFork(CHILD_TYPE_AOF)) == 0) {
         char tmpfile[256];
 
@@ -4260,17 +4362,14 @@ int rewriteAppendOnlyFileBackground(void) {
             return C_ERR;
         }
         serverLog(LL_NOTICE, "Background append only file rewriting started by pid %ld", (long)childpid);
-        server.aof_rewrite_scheduled = 0;
-        server.aof_rewrite_time_start = time(NULL);
-        server.aof_rewrite_use_rdb_preamble = server.aof_use_rdb_preamble;
-        replicationMMAofRewriteStarted();
+        aofRewriteStarted();
         return C_OK;
     }
     return C_OK; /* unreached */
 }
 
 void bgrewriteaofCommand(client *c) {
-    if (server.child_type == CHILD_TYPE_AOF) {
+    if (aofRewriteInProgress()) {
         addReplyError(c, "Background append only file rewriting already in progress");
     } else if (hasActiveSaveOrChild() || server.in_exec) {
         server.aof_rewrite_scheduled = 1;
@@ -4392,7 +4491,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         serverLog(LL_NOTICE, "Background AOF rewrite terminated with success");
 
-        snprintf(tmpfile, 256, "temp-rewriteaof-bg-%d.aof", (int)server.child_pid);
+        snprintf(tmpfile, 256, "temp-rewriteaof-bg-%d.aof", (int)aofRewritePid());
 
         serverAssert(server.aof_manifest != NULL);
 
@@ -4495,6 +4594,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+        aof_forkless.use_fork = aof_forkless.stops = 0;
 
         bool was_suspended = server.aof_repl_offsets_suspended;
         server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
@@ -4530,12 +4630,15 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.stat_aofrw_consecutive_failures++;
         }
 
-        serverLog(LL_WARNING, "Background AOF rewrite terminated by signal %d", bysignal);
+        if (server.aof_rewrite_forkless)
+            serverLog(LL_NOTICE, "Background AOF rewrite without fork stopped. It starts again.");
+        else
+            serverLog(LL_WARNING, "Background AOF rewrite terminated by signal %d", bysignal);
     }
 
 cleanup:
     replicationMMAofRewriteEnded(mm_rewrite_ok);
-    aofRemoveTempFile(server.child_pid, 0);
+    aofRemoveTempFile(aofRewritePid(), 0);
     /* Clear AOF buffer and delete temp incr aof for next rewrite. */
     if (server.aof_state == AOF_WAIT_REWRITE) {
         sdsfree(server.aof_buf);

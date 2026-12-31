@@ -4319,7 +4319,7 @@ void startSaving(int rdbflags) {
     /* Fire the persistence modules start event. */
     int subevent;
     if (rdbflags & RDBFLAGS_AOF_PREAMBLE) {
-        if (getpid() != server.pid) {
+        if (getpid() != server.pid || (rdbflags & RDBFLAGS_FORKLESS_SAVE)) {
             subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_AOF_START;
         } else {
             subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_SYNC_AOF_START;
@@ -5995,7 +5995,7 @@ void bgsaveCommand(client *c) {
 
     if (isSaveInProgress()) {
         addReplyError(c, "Background save already in progress");
-    } else if (hasActiveChildProcess() || server.in_exec) {
+    } else if (hasActiveSaveOrChild() || server.in_exec) {
         if (schedule || server.in_exec) {
             /* The save method is chosen when the scheduled save starts. */
             server.rdb_bgsave_scheduled = 1;

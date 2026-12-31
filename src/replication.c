@@ -36521,7 +36521,7 @@ void syncCommand(client *c) {
         } else {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
-            if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
+            if (!hasActiveSaveOrChild() && !replicationWaitsForAofRewrite()) {
                 startBgsaveForReplication(c->repl_data->replica_capa,
                                           c->repl_data->replica_req,
                                           replicaRdbVersion(c));
@@ -44606,7 +44606,8 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
 /* Multi-master: a full sync is a merge that keeps the local data. With the AOF on, the AOF stays on, so the local
  * writes in it and the writes during the next rewrite stay durable (stopAppendOnly() would write them only to a
  * temporary file until the rewrite ends). Only an AOF rewrite child stops (copy-on-write), and its rewrite starts
- * again after the load. A merge with changes also rewrites the AOF, to put the merged keys in it. */
+ * again after the load. A rewrite without a fork goes on: its base has the data of its start, as with a BGSAVE. A merge
+ * with changes also rewrites the AOF, to put the merged keys in it. */
 static int replicationMMAofKeptOnMerge(void) {
     return server.aof_state == AOF_ON && server.active_replica && server.multi_master;
 }

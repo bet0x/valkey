@@ -20,6 +20,7 @@ typedef struct {
     bool terminated;
     bool cancel_requested; /* Set by a cancel that arrives after iteration finished. */
     mmSnapWriter *mm;      /* The multi-master state of the keys (mm_snapshot.c), or NULL. */
+    int aof;               /* The file is the base of an AOF rewrite: it is not a save of the node (aofForklessRewriteDone()). */
     int write_target;
     union {
         struct {
@@ -295,7 +296,7 @@ static void *forklessSaveProcessor(void *arg) {
 
     /* Pin this background save thread to the configured bgsave CPU list, the
      * same way the fork-based bgsave child does */
-    serverSetCpuAffinity(server.bgsave_cpulist);
+    serverSetCpuAffinity(saveInfo->aof ? server.aof_rewrite_cpulist : server.bgsave_cpulist);
 
     serverLog(LL_NOTICE, "forkless-save: background processor started");
     int err = C_OK;
@@ -572,7 +573,20 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     zfree(saveInfo);
 }
 
+/* The end of a save for the base of an AOF rewrite. The states of the last RDB save do not change. */
+static void forklessAofBaseEnd(forklessSaveInfo *saveInfo) {
+    int stopped = saveInfo->terminated && saveInfo->err_code == C_OK;
+    int ok = !saveInfo->terminated && saveInfo->err_code == C_OK;
+    stopSaving(ok);
+    currentForklessSave = NULL;
+    atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.stat_current_save_keys_total, 0, memory_order_relaxed);
+    zfree(saveInfo);
+    aofForklessRewriteDone(ok, stopped);
+}
+
 /* Routine for background thread to close and rename the forkless save snapshot file.
+ * The base of an AOF rewrite has no final_file: the main thread renames it with the change of the manifest.
  * Closing the file requires synchronously flushing the content to disk, which can
  * take some time. */
 static void forklessSaveCloseSnapshotFile(void *args[]) {
@@ -600,7 +614,7 @@ static void forklessSaveCloseSnapshotFile(void *args[]) {
 
     pthread_mutex_lock(&forkless_rename_mutex);
     if (saveInfo->cancel_requested) saveInfo->terminated = true;
-    if (!saveInfo->terminated && saveInfo->err_code == C_OK) {
+    if (!saveInfo->terminated && saveInfo->err_code == C_OK && saveInfo->u.file.final_file) {
         if (rename(saveInfo->u.file.temp_file, saveInfo->u.file.final_file) != 0) {
             serverLog(LL_WARNING, "forkless-save: error moving temp file [%s] to destination [%s]: %s",
                       saveInfo->u.file.temp_file, saveInfo->u.file.final_file, strerror(errno));
@@ -640,7 +654,10 @@ static long long snapshotEndMonitorTimeProc(struct aeEventLoop *eventLoop, long 
     if (mutexQueuePop(saveInfo->foreground_queue, false) != NULL) {
         mutexQueueRelease(saveInfo->foreground_queue);
         saveInfo->foreground_queue = NULL;
-        cleanupSaveInfoAndEmitEndMetrics(saveInfo);
+        if (saveInfo->aof)
+            forklessAofBaseEnd(saveInfo);
+        else
+            cleanupSaveInfoAndEmitEndMetrics(saveInfo);
         return AE_NOMORE;
     }
     return SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS;
@@ -729,6 +746,7 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
         cleanupSaveInfoAndEmitEndMetrics(saveInfo);
     } else {
         /* For file based forkless save, we need to generate the RDB end marker. and complete the save */
+        if (saveInfo->aof && mmSnapFailed()) saveInfo->terminated = true;
         if (!saveInfo->terminated && saveInfo->err_code == C_OK) {
             saveInfo->err_code = rdbWriteFooter(&saveInfo->save_rio, REPLICA_REQ_NONE) == C_ERR ? C_ERR : C_OK;
         }
@@ -752,15 +770,18 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
 
     saveInfo->cur_db = -1;
 
-    serverLog(LL_NOTICE, "Using forkless save for next backup");
-    rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->write_target);
-    startSaving(RDBFLAGS_FORKLESS_SAVE);
+    if (!saveInfo->aof) {
+        serverLog(LL_NOTICE, "Using forkless save for next backup");
+        rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->write_target);
+    }
+    int rdbflags = saveInfo->aof ? RDBFLAGS_AOF_PREAMBLE : RDBFLAGS_NONE;
+    startSaving(RDBFLAGS_FORKLESS_SAVE | rdbflags);
 
     rdbSaveInfo rsi, *rsiptr = NULL;
     /* A socket save's offset is only known at the cut and is emitted in the RDB
      * tail. Don't emit a stale start offset here. */
     if (saveInfo->write_target == RDB_WRITE_TARGET_DISK) rsiptr = rdbPopulateSaveInfo(&rsi);
-    if (rdbWriteHeader(&saveInfo->save_rio, req, rdbver, RDBFLAGS_NONE, rsiptr) == C_ERR) return C_ERR;
+    if (rdbWriteHeader(&saveInfo->save_rio, req, rdbver, rdbflags, rsiptr) == C_ERR) return C_ERR;
 
     /* A data-excluded (functions-only) save has no keyspace, so skip the
      * per-db size hints that would otherwise scan it. */
@@ -900,6 +921,58 @@ werr:
     sdsfree(saveInfo->u.file.final_file);
     zfree(saveInfo);
     return C_ERR;
+}
+
+/* Write the RDB base of an AOF rewrite to the file tmpfile, with the data of now and the multi-master state. At the end
+ * it calls aofForklessRewriteDone(). The caller renames the file. After C_ERR there is no file. */
+int forklessSaveAofBase(const char *tmpfile) {
+    serverAssert(onServerMainThread());
+    serverAssert(currentForklessSave == NULL);
+
+    char cwd[MAXPATHLEN];
+    FILE *file = getcwd(cwd, sizeof(cwd)) ? fopen(tmpfile, "wb") : NULL;
+    if (file == NULL) {
+        serverLog(LL_WARNING, "forkless-save: failed to open temp file [%s] for the AOF rewrite: %s", tmpfile, strerror(errno));
+        return C_ERR;
+    }
+
+    forklessSaveInfo *saveInfo = zcalloc(sizeof(forklessSaveInfo));
+    saveInfo->aof = 1;
+    saveInfo->write_target = RDB_WRITE_TARGET_DISK;
+    saveInfo->u.file.temp_file = sdscatfmt(sdsempty(), "%s/%s", cwd, tmpfile);
+    int rc = forklessRenderMMHeader(saveInfo);
+    rioInitWithFile(&saveInfo->save_rio, file);
+    if (server.aof_rewrite_incremental_fsync) {
+        rioSetAutoSync(&saveInfo->save_rio, REDIS_AUTOSYNC_BYTES);
+        rioSetReclaimCache(&saveInfo->save_rio, 1);
+    }
+    if (server.rdb_checksum || server.aof_integrity_check || server.aof_rewrite_integrity)
+        saveInfo->save_rio.update_cksum = rioGenericUpdateChecksum;
+    if (rc == C_OK)
+        saveInfo->iterator = bgIteratorCreateFullScanIter(FORKLESS_SAVE_FILE_ITER_NAME, BGITERATOR_CONSISTENCY_START, NULL,
+                                                          forklessSaveComplete, saveInfo);
+    if (saveInfo->iterator == NULL) {
+        serverLog(LL_WARNING, "forkless-save: error starting the save for the AOF rewrite");
+        stopSaving(0);
+        fclose(file);
+        unlink(saveInfo->u.file.temp_file);
+        mmSnapWriterFree(saveInfo->mm);
+        sdsfree(saveInfo->u.file.temp_file);
+        zfree(saveInfo);
+        return C_ERR;
+    }
+    currentForklessSave = saveInfo;
+    mmSnapStart(saveInfo->iterator);
+    atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
+    atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
+    startBackgroundThread(saveInfo);
+    return C_OK;
+}
+
+/* Return 1 while the save for an AOF base runs, also after its cancel until its thread stopped. It is not a save in
+ * progress for isForklessSaveInProgress(), but it uses the only place of a forkless save. */
+int isForklessAofSaveActive(void) {
+    return currentForklessSave != NULL && currentForklessSave->aof;
 }
 
 /* Cancels the currently running forkless save, if one is in progress. */
