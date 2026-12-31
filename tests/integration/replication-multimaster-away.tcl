@@ -2379,6 +2379,65 @@ start_server [list overrides $mma_overrides] {
 }
 }
 
+# Both nodes run alone after REPLICAOF NO ONE. P writes a key, then A deletes it and restarts. The old peer can come back, so A
+# keeps the tombstone after the restart too (the peers line of mm-node.local), and the older write of P does not bring the key
+# back. A new node with a copy of the RDB of A had no peer: it removes the tombstone by age. MULTIMASTER FORGET of the last
+# old peer ends the hold, also after a restart.
+foreach restart {rdb aof} {
+set overrides [list active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} appendonly [expr {$restart eq {aof} ? {yes} : {no}}] mm-divergence-confirm-time 2]
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list overrides $overrides] {
+start_server {overrides {active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 2 save {}}} {
+    test "MM away: a node without peers keeps its tombstones after a restart, and an old peer does not bring the key back ($restart)" {
+        set P [srv -2 client]
+        set A [srv -1 client]
+        $P replicaof add [srv -1 host] [srv -1 port]
+        $A replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+        $A set gone old
+        $A set stay v
+        mma_wait_covered [list $A $P]
+        foreach n [list $A $P] {wait_for_condition 100 100 {[status $n mvcc_gc_progress_clock] > 0} else {fail "the safe clock does not move"}}
+        foreach n [list $A $P] {$n replicaof no one}
+        wait_for_condition 100 100 {[status $A connected_slaves] == 0 && [status $P connected_slaves] == 0} else {fail "a link is up"}
+        $P set gone late
+        after 10
+        $A del gone
+        if {$restart eq {rdb}} {
+            $A save
+            file copy -force [file join [lindex [$A config get dir] 1] dump.rdb] [file join [lindex [r config get dir] 1] dump.rdb]
+            restart_server 0 true false 1 nosave
+            assert_equal {1 1} [list [r dbsize] [s mvcc_tombstones]]
+        }
+        restart_server -1 true false 1 nosave
+        set A [srv -1 client]
+        assert_equal {1 1} [list [$A dbsize] [status $A mvcc_tombstones]]
+        after 5000
+        if {$restart eq {rdb}} {
+            wait_for_condition 100 100 {[s mvcc_tombstones] == 0} else {fail "a node that had no peer keeps a tombstone"}
+        }
+        assert_equal 1 [status $A mvcc_tombstones]
+        $P replicaof add [srv -1 host] [srv -1 port]
+        $A replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 300 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1 && [mma_equal [list $A $P]]} else {fail "no convergence"}
+        foreach n [list $A $P] {assert_equal {stay {}} [list [$n keys *] [$n get gone]]}
+        foreach n [list $A $P] {$n replicaof no one}
+        $A del stay
+        set pid [status $P mm_origin_id]
+        catch {$P shutdown nosave}
+        restart_server -1 true false 1 nosave
+        set A [srv -1 client]
+        after 5000
+        assert_equal 1 [expr {[status $A mvcc_tombstones] > 0}]
+        wait_for_condition 150 100 {![catch {$A multimaster forget $pid}]} else {fail "the old peer is not forgotten"}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "the hold does not end"}
+        assert_equal -1 [string first "peers" [exec cat [file join [lindex [$A config get dir] 1] mm-node.local]]]
+    }
+}
+}
+}
+}
+
 # Return the field of the origin id in INFO multimaster of node n, or 0.
 proc mma_origin_field {n id field} {
     if {![regexp -line [format {^mm_origin_[0-9]+:id=%s,.*[,]%s=([0-9]+)} $id $field] [$n info multimaster] -> value]} { return 0 }

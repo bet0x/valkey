@@ -202,6 +202,7 @@ static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
 static sds mm_node_lineage;  /* The lineage line of mm-node.local at its last read, NULL: none (mmLineageStartup()). */
 static int mm_node_lineage_copy;
+static sds mm_node_peers; /* The peers line of mm-node.local at its last read, NULL: none (mm_had_peers). */
 static sds mm_node_lost;  /* The lost line of mm-node.local at its last read, NULL: none (mm_lineage_lost). */
 #define MM_LINEAGE_MAX 16 /* Origin IDs in a lineage, and in the list of lost IDs. */
 static int mm_replid_dirty = 0; /* The state of the replication IDs in mm-node.local is not up to date (mmReplidNodeLines()). */
@@ -210,6 +211,13 @@ static sds mmReplidNodeLines(sds text);
 /* The origin ID and the gen of mm-node.local at a start with multi-master off (replicationMMNodeRead()). */
 static char mm_start_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_start_node_gen;
+static sds mm_start_node_peers;
+/* The origin IDs ("<id>,...", NULL: none) of the nodes that were in a closed mesh with this node, also in an earlier
+ * process of it (the peers line of mm-node.local). They can come back and lack its deletes, also after REPLICAOF NO ONE.
+ * An origin that is gone for good (MULTIMASTER FORGET, an old ID) leaves the list (mmHadPeersUpdate()). */
+static sds mm_had_peers;
+static int mm_had_peers_dirty;
+#define MM_HAD_PEERS_MAX 64
 static _Atomic unsigned long long mm_node_gen_synced; /* The last gen that is on the disk (INFO mm_data_gen_synced). */
 /* An origin ID that this process retires (mmOriginRetire()): it never sends a frame again. */
 typedef struct mmRetiredOrigin {
@@ -5114,8 +5122,33 @@ static sds mmNodeLoad(int fd) {
     return text;
 }
 
-/* Read the origin ID (first line), the gen ("gen <n>", second line), the lineage ("lineage <copy> <id>,...|-") and the lost
- * IDs ("lost <id>,...") and the state of the replication IDs (mmReplidNodeRead()) of mm-node.local from fd. A file without a valid origin ID gives none. */
+/* Add the valid origin ID id to the list mm_had_peers, if it is not there, not the ID of this node, and there is room.
+ * Return 1 if the list changed. */
+static int mmHadPeersAdd(sds id) {
+    if (!isValidReplicationUUID(id) || !strcasecmp(id, server.mm_origin_id)) return 0;
+    if (mm_had_peers && (mmLineageHas(mm_had_peers, id) || sdslen(mm_had_peers) >= MM_HAD_PEERS_MAX * (CONFIG_RUN_ID_SIZE + 1) - 1)) return 0;
+    if (mm_had_peers == NULL) mm_had_peers = sdsempty();
+    mm_had_peers = sdscatprintf(mm_had_peers, "%s%s", sdslen(mm_had_peers) ? "," : "", id);
+    return 1;
+}
+
+/* At startup, after the data is loaded and before mm-node.local is written: take mm_had_peers from the file, if this node
+ * keeps the origin ID or the data of its last process. The file belongs to the node: a new node that starts with a copy
+ * of the RDB of another node had no peer. */
+static void mmHadPeersStartup(sds peers) {
+    if (peers == NULL || mm_node_origin[0] == '\0') return;
+    if (strcasecmp(mm_node_origin, server.mm_origin_id) && strcasecmp(mm_rdb_origin, mm_node_origin)) return;
+    int count = 0;
+    sds *ids = sdssplitlen(peers, sdslen(peers), ",", 1, &count);
+    for (int i = 0; ids && i < count; i++) mmHadPeersAdd(ids[i]);
+    if (ids) sdsfreesplitres(ids, count);
+    if (mm_had_peers == NULL) return;
+    serverLog(LL_NOTICE, "MM GC: nodes that this node had as peers can come back: it keeps the deletes that they can lack. If a node is gone for good, run MULTIMASTER FORGET <origin-id>. Origin IDs: %s", mm_had_peers);
+}
+
+/* Read the origin ID (first line), the gen ("gen <n>", second line), the lineage ("lineage <copy> <id>,...|-"), the lost
+ * IDs ("lost <id>,..."), mm_had_peers ("peers <id>,...") and the state of the replication IDs (mmReplidNodeRead()) of
+ * mm-node.local from fd. A file without a valid origin ID gives none. */
 static void mmNodeParse(int fd) {
     sds buf = mmNodeLoad(fd);
     size_t n = sdslen(buf);
@@ -5126,6 +5159,8 @@ static void mmNodeParse(int fd) {
     mm_node_lineage_copy = 0;
     sdsfree(mm_node_lost);
     mm_node_lost = NULL;
+    sdsfree(mm_node_peers);
+    mm_node_peers = NULL;
     if (n < CONFIG_RUN_ID_SIZE) {
         sdsfree(buf);
         return;
@@ -5143,6 +5178,8 @@ static void mmNodeParse(int fd) {
             mm_node_lineage = mmLineageAdd(sdsempty(), list, NULL);
             sdsfree(list);
         }
+        line = strstr(buf + CONFIG_RUN_ID_SIZE, "\npeers ");
+        if (line) mm_node_peers = sdsnewlen(line + 7, strcspn(line + 7, "\n"));
         line = strstr(buf + CONFIG_RUN_ID_SIZE, "\nlost ");
         if (line) {
             sds list = sdsnewlen(line + 6, strcspn(line + 6, "\n"));
@@ -5209,6 +5246,8 @@ void replicationMMNodeRead(void) {
     close(fd);
     memcpy(mm_start_node_origin, mm_node_origin, sizeof(mm_start_node_origin));
     mm_start_node_gen = mm_node_gen;
+    sdsfree(mm_start_node_peers);
+    mm_start_node_peers = mm_node_peers ? sdsdup(mm_node_peers) : NULL;
 }
 
 /* multi-master is off now: release mm-node.local. The lineage goes: without multi-master, a sync does not update it. */
@@ -5249,6 +5288,7 @@ int replicationMMNodeMove(void) {
     mm_node_copied = 0;
     mm_peer_nodes_dirty = 1;
     mm_lineage_dirty = 1;
+    mm_had_peers_dirty = 1;
     mmOriginRetireMoved();
     replicationMMNodeSave();
     return C_OK;
@@ -5286,8 +5326,8 @@ static uint64_t mmNodeGen(void) {
 }
 
 /* The content of mm-node.local: the origin ID of this node, and the count of its processes (a second line "gen <n>",
- * the gen of the process tag, spec 007 D15 rule 13) when it is known, and its lineage and lost IDs
- * (mm_lineage) if it has them, and the state of the replication IDs. An older version ignores the lines that it does not know. */
+ * the gen of the process tag, spec 007 D15 rule 13) when it is known, its lineage and lost IDs (mm_lineage) if it has
+ * them, mm_had_peers, and the state of the replication IDs. An older version ignores the lines that it does not know. */
 static sds replicationMMNodeContent(void) {
     sds text = sdscatfmt(sdsempty(), "%s\n", server.mm_origin_id);
     uint64_t gen = mmNodeGen();
@@ -5295,10 +5335,11 @@ static sds replicationMMNodeContent(void) {
     if (mm_lineage_copy || (mm_lineage && sdslen(mm_lineage)))
         text = sdscatfmt(text, "lineage %i %s\n", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-");
     if (mm_lineage_lost) text = sdscatfmt(text, "lost %s\n", mm_lineage_lost);
+    if (mm_had_peers) text = sdscatfmt(text, "peers %s\n", mm_had_peers);
     return mmReplidNodeLines(text);
 }
 
-/* Write the origin ID and the gen to mm-node.local when one of them changed. The flush to the disk occurs in a
+/* Write the origin ID, the gen and mm_had_peers to mm-node.local when one of them changed. The flush to the disk occurs in a
  * background thread (replicationMMNodeSyncJob()): an fsync can take seconds on a busy disk, and the node writes the
  * file in commands (CONFIG SET dir, CONFIG SET multi-master yes again, a new origin ID). If the file can not be opened
  * again, the flush occurs here. The start-up write is replicationMMNodeSaveAtStart().
@@ -5307,7 +5348,7 @@ static sds replicationMMNodeContent(void) {
  * is on the disk since the start, and it is replaced atomically (mmNodeLoad()). */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty && !mm_had_peers_dirty))
         return;
     uint64_t gen = mmNodeGen();
     sds text = mmNodeSeal(replicationMMNodeContent());
@@ -5327,6 +5368,7 @@ void replicationMMNodeSave(void) {
     }
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = gen;
+    mm_had_peers_dirty = 0;
     mm_lineage_dirty = 0;
     mm_replid_dirty = 0;
 }
@@ -5372,7 +5414,7 @@ static int replicationMMNodeReplace(const char *buf, size_t len) {
  * writes flush in the background (replicationMMNodeSave()). */
 static void replicationMMNodeSaveAtStart(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (mm_node_copied && !strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
+        (mm_node_copied && !strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty && !mm_had_peers_dirty))
         return;
     uint64_t gen = mmNodeGen();
     sds text = mmNodeSeal(replicationMMNodeContent());
@@ -5391,6 +5433,7 @@ static void replicationMMNodeSaveAtStart(void) {
     atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)gen, memory_order_relaxed);
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = gen;
+    mm_had_peers_dirty = 0;
     mm_lineage_dirty = 0;
     mm_replid_dirty = 0;
 }
@@ -5561,6 +5604,7 @@ void replicationInitOrigin(void) {
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
     if (server.active_replica && server.multi_master) mmDataEpoch();
     mmLineageStartup();
+    mmHadPeersStartup(mm_node_peers);
     replicationMMNodeSaveAtStart();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
     if (server.active_replica && server.multi_master) mmLogStartSummary();
@@ -11147,6 +11191,7 @@ void replicationMMEnableAtRuntime(void) {
     server.mm_loaded_shutdown_save = 0;
     mmDataFromStartup();
     mmDataTagStartup();
+    mmHadPeersStartup(mm_start_node_peers);
     mmOriginRetireOld();
     memcpy(mm_node_origin, cur_origin, sizeof(mm_node_origin));
     mm_node_gen = cur_gen;
@@ -19523,15 +19568,48 @@ uint64_t replicationMMKeyClockWindowClock(sds mk) {
 
 static uint64_t mvccLimitCutoffNow(void);
 
+/* Return 1 if a peer can lack writes of this node: it has a peer, or it had one that can come back (mm_had_peers). */
+static int mvccPeerCanLack(void) {
+    return mm_had_peers || (server.upstream_runtime && listLength(server.upstream_runtime));
+}
+
+/* Each second: add the origins with progress to mm_had_peers when the mesh was closed one time (mvcc_ages.safe), and
+ * remove the origins that are gone for good. A node that was removed as dead can come back and stays. */
+static void mmHadPeersUpdate(void) {
+    int count = 0, changed = 0;
+    if (mm_had_peers) {
+        sds *ids = sdssplitlen(mm_had_peers, sdslen(mm_had_peers), ",", 1, &count);
+        sdsfree(mm_had_peers);
+        mm_had_peers = NULL;
+        for (int i = 0; i < count; i++) {
+            if ((mmLinkOriginIsRetired(ids[i]) && !mmLinkOriginIsDead(ids[i])) || !mmHadPeersAdd(ids[i])) changed = 1;
+        }
+        sdsfreesplitres(ids, count);
+        if (mm_had_peers == NULL) serverLog(LL_NOTICE, "MM GC: no earlier peer of this node can come back.");
+    }
+    if (mvcc_ages.safe) {
+        dictIterator *di = dictGetIterator(server.mm_origin_progress);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            if (!mmLinkOriginIsRetired(origin) || mmLinkOriginIsDead(origin)) changed |= mmHadPeersAdd(origin);
+        }
+        dictReleaseIterator(di);
+    }
+    if (!changed) return;
+    mm_had_peers_dirty = 1;
+    replicationMMNodeSave();
+}
+
 /* Return 1 if the GC by age (mvcc-tombstone-max-age) keeps the tombstone with the clock ts of the missing key mk, and its
  * element entry: a peer can lack the delete (its clock is newer than the progress of all nodes), so a write that is older
  * than the delete can still come, in a frame or in a merge. Without the tombstone it makes the key again. The tombstones
  * then use at most mvcc-tombstone-max-memory, or MVCC_AGES_MAX_BYTES. What the memory limit removes goes. A key that this
- * node removed without a delete has no tombstone. A node that had no peer since its start keeps none. After REPLICAOF NO ONE
- * the tombstones stay: the old peers can come back with a write that is older than the delete. */
+ * node removed without a delete has no tombstone. A node that never had a peer keeps none. After REPLICAOF NO ONE, also
+ * after a restart, the tombstones stay: the old peers can come back with a write that is older than the delete. */
 static int mvccGcHoldsTomb(sds mk, uint64_t ts) {
     if (!server.mm_hold_tombstones || ts <= mvcc_ages.safe || ts <= server.mvcc_gc_progress_clock || ts < mvccLimitCutoffNow()) return 0;
-    if (!mvcc_ages.safe && !(server.upstream_runtime && listLength(server.upstream_runtime))) return 0;
+    if (!mvccPeerCanLack()) return 0;
     unsigned long long tombs, elems = 0, ages = 0, count;
     replicationMVCCTombstones(&count, &tombs);
     if (server.mvcc_tombstone_max_memory) {
@@ -19698,7 +19776,7 @@ void replicationMMOpMark(sds mk, uint64_t ts) {
 int replicationMMOpMarkStays(uint64_t ts) {
     if (server.loading) return 1;
     if (!server.active_replica || !server.multi_master || ts <= mvcc_ages.safe || mvccAgesOver(0)) return 0;
-    return mvcc_ages.safe || mmDeadNodeHolds() || (server.upstream_runtime && listLength(server.upstream_runtime));
+    return mvccPeerCanLack() || mmDeadNodeHolds();
 }
 
 /* The GC mark ts of an existing key goes (mmoMarkGc()). */
@@ -20213,10 +20291,10 @@ static void mvccGcReset(void) {
 /* The cutoff of the logs of partial writes: the cutoff of the GC, but not above the last clock up to which all nodes had
  * all frames (mvcc_ages.safe). A partial write is a delta: a peer that did not get it and overwrites the value needs the
  * entry, not the sum. So the entries above that clock stay, in the limit of multi-master-ops-keep-memory (mmOpsGc()). A
- * node without peers keeps none. */
+ * node that never had a peer keeps none. */
 static uint64_t mvccOpsCutoff(void) {
     if (mvcc_gc.cutoff <= mvcc_ages.safe) return mvcc_gc.cutoff;
-    if (!mvcc_ages.safe && !mmDeadNodeHolds() && !(server.upstream_runtime && listLength(server.upstream_runtime))) return mvcc_gc.cutoff;
+    if (!mvccPeerCanLack() && !mmDeadNodeHolds()) return mvcc_gc.cutoff;
     return mvcc_ages.safe;
 }
 
@@ -20523,6 +20601,7 @@ void replicationMVCCTombstoneCron(void) {
     mm_cover.safe = mmClusterProto() ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > mvcc_ages.safe && !mmDeadNodeHolds()) mvcc_ages.safe = server.mvcc_gc_progress_clock;
+    mmHadPeersUpdate();
     uint64_t limit = mvccLimitCutoff(cutoff > server.mvcc_gc_progress_clock ? cutoff : server.mvcc_gc_progress_clock, now);
     if (limit > cutoff) cutoff = limit;
     uint64_t age_cutoff = cutoff;
@@ -52777,7 +52856,8 @@ static sds mmDeadNodeInfo(sds info) {
  * without a clock goes to all nodes with the link state (REPLCONF mm-links), and each node removes the progress of the
  * origin at once (mmOriginProgressCron()). The version of the record is the current time in microseconds, as the
  * records of a node, so it replaces each older record of the origin; if the origin runs again, its next record
- * replaces the retired one. Refused for a live origin (mmOriginLiveReason()). */
+ * replaces the retired one. An origin of mm_had_peers is known also after a restart. Refused for a live origin
+ * (mmOriginLiveReason()). */
 static void mmOriginForgetCommand(client *c) {
     const char *arg = objectGetVal(c->argv[2]);
     if (!server.active_replica || !server.multi_master) {
@@ -52794,7 +52874,8 @@ static void mmOriginForgetCommand(client *c) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
     mmLinkRecord *cur = mmLinkRecordGet(origin);
     const char *live = mmOriginLiveReason(origin, p);
-    if (live || (p == NULL && cur == NULL)) {
+    int had = mm_had_peers && !mmClusterProto() && mmLineageHas(mm_had_peers, origin);
+    if (live || (p == NULL && cur == NULL && !had)) {
         if (live)
             addReplyErrorFormat(c, "Origin %s is live: %s", origin, live);
         else
