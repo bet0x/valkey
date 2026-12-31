@@ -6727,9 +6727,35 @@ static uint64_t mmOriginProgressMembers(void) {
     return digest;
 }
 
+/* A lowest clock that this node tells its peers for their GC. */
+typedef struct mmAppliedMin {
+    uint64_t told;           /* All frames up to it applied. */
+    uint64_t wait;           /* The next value of told, when the frames up to need applied. */
+    unsigned long long need; /* mmOpsPendingSeq() at the time of wait, 0 if nothing waits. */
+} mmAppliedMin;
+
+/* The part of now that counts only applied frames. now is the lowest clock up to which this node got all frames: it can
+ * count frames that wait in the pending entries of their keys. If a peer removes the tombstone or the log entry of such
+ * a frame and this node then crashes, nothing shows this node the lost write. So a value waits until all frames that
+ * are pending at its time applied, as their ACKs do (mmOpsAckReady()), and the value before it counts until then. A node
+ * that always has pending frames so also moves on. */
+static uint64_t mmAppliedMinOf(mmAppliedMin *m, uint64_t now) {
+    if (m->told > now) m->told = now;
+    if (m->wait > now) m->wait = now;
+    if (m->need) {
+        if (!mmOpsAckReady(m->need)) return m->told;
+        m->told = m->wait;
+    }
+    m->need = mmOpsPendingSeq();
+    m->wait = now;
+    if (m->need == 0) m->told = now;
+    return m->told;
+}
+
 /* Lowest clock up to which this node applied all frames of each direct origin, and in cluster mode also of each relayed
- * origin (008 C14). 0 if there is no such origin. */
+ * origin (008 C14), without the frames that wait for their key (mmAppliedMinOf()). 0 if there is no such origin. */
 static uint64_t mmOriginProgressLocalMin(void) {
+    static mmAppliedMin applied;
     uint64_t min = 0;
     int found = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
@@ -6741,7 +6767,7 @@ static uint64_t mmOriginProgressLocalMin(void) {
         found = 1;
     }
     dictReleaseIterator(di);
-    return min;
+    return mmAppliedMinOf(&applied, min);
 }
 
 /* Return 1 if this node gets the frames of each origin that it knows on a direct link:
@@ -9818,8 +9844,10 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
     return ret;
 }
 
-/* Lowest cover of this node over the members of the LSDB, this node included. 0 if it is not known. */
+/* Lowest cover of this node over the members of the LSDB, this node included, without the frames that wait for their key
+ * (mmAppliedMinOf()). 0 if it is not known. */
 static uint64_t mmCoverOwnMin(void) {
+    static mmAppliedMin applied;
     if (!mmCoverCanClaim() || mm_lsdb_member_ids == NULL || mm_lsdb_members == 0) return 0;
     uint64_t min = mmCoverOwn();
     const char *id = mm_lsdb_member_ids;
@@ -9833,7 +9861,7 @@ static uint64_t mmCoverOwnMin(void) {
         }
         id += CONFIG_RUN_ID_SIZE + 1;
     }
-    return min;
+    return mmAppliedMinOf(&applied, min);
 }
 
 /* Clock up to which each node has all frames of each origin, also outside a closed mesh (GC by progress, 007 D8):

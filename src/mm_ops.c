@@ -4045,10 +4045,16 @@ unsigned long long mmOpsRewinds(void) {
     return mmo.rewinds;
 }
 
+/* The sequence number that all keys with pending frames of now have or are below (mmOpsAckReady()), 0 if none has. */
+unsigned long long mmOpsPendingSeq(void) {
+    return mmo.pending && listLength(mmo.pending) ? mmo.pseq : 0;
+}
+
 /* A copy of a frame (dropped because this node has it) can be a copy of a frame that waits: its ACK waits for all keys
  * that have pending frames now. */
 void mmOpsAckNeedPending(void) {
-    if (mmo.pending && listLength(mmo.pending)) mmo.ack_need = mmo.pseq;
+    unsigned long long seq = mmOpsPendingSeq();
+    if (seq) mmo.ack_need = seq;
 }
 
 /* Return 1 if the frames that noted need (mmOpsAckNeedTake()) applied: no key with pending frames has a sequence

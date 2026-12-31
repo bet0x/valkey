@@ -603,8 +603,8 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         set sleep 6
         set ca [valkey_deferring_client -1]
         set buf {}
-        for {set k 0} {$k < $nk} {incr k} {append buf [format_command setrange lk:$k 40 late$k]}
-        append buf [format_command debug sleep $sleep]
+        for {set k 0} {$k < $nk} {incr k} {append buf [formatCommand setrange lk:$k 40 late$k]}
+        append buf [formatCommand debug sleep $sleep]
         $ca write $buf
         $ca flush
         set start [clock milliseconds]
@@ -612,7 +612,7 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         set cb [valkey_deferring_client 0]
         set buf {}
         for {set i 0} {$i < $n} {incr i} {
-            for {set k 0} {$k < $nk} {incr k} {append buf [format_command append lk:$k x]}
+            for {set k 0} {$k < $nk} {incr k} {append buf [formatCommand append lk:$k x]}
         }
         $cb write $buf
         $cb flush
@@ -920,9 +920,9 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         set sleep 8
         set ca [valkey_deferring_client -1]
         set buf {}
-        for {set k 0} {$k < $nk} {incr k} {append buf [format_command setrange lk:$k 40 late$k]}
-        append buf [format_command debug sleep $sleep]
-        append buf [format_command waitaof 0 1 30000]
+        for {set k 0} {$k < $nk} {incr k} {append buf [formatCommand setrange lk:$k 40 late$k]}
+        append buf [formatCommand debug sleep $sleep]
+        append buf [formatCommand waitaof 0 1 30000]
         $ca write $buf
         $ca flush
         set start [clock milliseconds]
@@ -930,7 +930,7 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         set cb [valkey_deferring_client 0]
         set buf {}
         for {set i 0} {$i < $n} {incr i} {
-            for {set k 0} {$k < $nk} {incr k} {append buf [format_command append lk:$k x]}
+            for {set k 0} {$k < $nk} {incr k} {append buf [formatCommand append lk:$k x]}
         }
         $cb write $buf
         $cb flush
@@ -999,13 +999,13 @@ start_server {overrides {save {} appendonly yes appendfsync everysec aof-use-rdb
 
         set sleep 5
         set ca [valkey_deferring_client -1]
-        $ca write [string cat [format_command setrange lk 40 late] [format_command debug sleep $sleep] [format_command waitaof 0 1 3000]]
+        $ca write [string cat [formatCommand setrange lk 40 late] [formatCommand debug sleep $sleep] [formatCommand waitaof 0 1 3000]]
         $ca flush
         set start [clock milliseconds]
         after 200
         set cb [valkey_deferring_client 0]
         set buf {}
-        for {set i 0} {$i < $n} {incr i} {append buf [format_command append lk x]}
+        for {set i 0} {$i < $n} {incr i} {append buf [formatCommand append lk x]}
         $cb write $buf
         $cb flush
         wait_for_condition 200 50 {[$B strlen lk] == 32 + $n} else {fail "B did not apply its writes"}
@@ -1299,6 +1299,82 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $A set pc:end 1
         wait_for_condition 100 100 {[$P get pc:end] eq {1}} else {fail "no replication after the restart"}
         assert_equal {2 2 40} [list [$A get pc:cnt] [$P get pc:cnt] [llength [$P keys pc:pc:cnt:*]]]
+        wait_for_digest_match [list $A $P]
+    }
+
+    test {MM AOF: after a crash a key stays deleted, if the DEL of a peer waited for its key while the GC of the peer ran} {
+        $A config set rreplay-pending-max-entries 10000
+        $A set gd:k 5
+        mm_aof_mesh_ready [list $A $P] gd:ready
+        after 2500
+        mm_net_cut $net {0} {1} drop
+        $A del gd:k
+        set del_clock [clock microseconds]
+        after 20
+        $P incr gd:k
+        $A config set rreplay-pending-max-entries 10
+        $P debug mm-ops-hold 1
+        mm_net_heal $net
+        wait_for_condition 100 50 {[status $P mm_ops_pending_keys] == 1} else {fail "the late DEL does not wait"}
+        for {set i 0} {$i < 40} {incr i} {$A set gd:$i v}
+        after 3300
+        assert_equal 1 [status $P mm_ops_pending_keys]
+        set safe [list [status $A mvcc_gc_progress_clock] [status $A mm_cover_safe_clock] [status $P mm_cover_min]]
+        $P config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set P [srv 0 client]
+        wait_for_condition 300 100 {[status $P mm_restart_repair] == 0 && [status $P mm_repair_queue] == 0 && [status $P master_link_status] eq {up}} else {
+            fail "the restart repair did not complete"
+        }
+        $A set gd:end 1
+        wait_for_condition 100 100 {[$P get gd:end] eq {1}} else {fail "no replication after the restart"}
+        assert_equal {1 1} [list [$A get gd:k] [$P get gd:k]]
+        foreach clock $safe {assert_lessthan $clock $del_clock}
+        wait_for_digest_match [list $A $P]
+    }
+
+    test {MM AOF: a node that always has frames that wait for their key writes data cover records, and the GC of its peer goes on} {
+        $A config set rreplay-pending-max-entries 10000
+        mm_aof_mesh_ready [list $A $P] al:ready
+        $P debug mm-ops-hold 1
+        set busy [valkey_deferring_client 0]
+        set seconds 8
+        set records [status $P mm_data_cover_aof_records]
+        set low 1
+        set late 0
+        set waits {}
+        set start [clock microseconds]
+        for {set i 0} {[clock microseconds] - $start < $seconds * 1000000} {incr i} {
+            $busy write "[formatCommand eval {for i = 1, 2000000 do end return 1} 0][formatCommand incr al:$i]"
+            $busy flush
+            after 3
+            $A incr al:$i
+            $busy read
+            $busy read
+            for {set try 0} {$try < 20 && [status $P mm_ops_pending_keys] == [llength $waits]} {incr try} {after 5}
+            if {[status $P mm_ops_pending_keys] > [llength $waits]} {
+                lappend waits al:$i
+                incr late
+            }
+            if {[llength $waits] > 1} {
+                assert_equal 2 [$P get [lindex $waits 0]]
+                set waits [lrange $waits 1 end]
+            }
+            if {[llength $waits]} {set low [expr {min($low, [status $P mm_ops_pending_keys])}]}
+            after 50
+        }
+        $busy close
+        set records [expr {[status $P mm_data_cover_aof_records] - $records}]
+        set behind [expr {[clock microseconds] - [status $A mvcc_gc_progress_clock]}]
+        set result "$late late writes in $seconds s, at least $low waits, $records records, the GC clock of the peer is [expr {$behind / 1000}] ms behind"
+        if {$::verbose} {puts $result}
+        assert_equal 1 $low
+        assert_morethan $late 10
+        assert_morethan_equal $records 3
+        assert_lessthan $behind 6000000
+        $P debug mm-ops-hold 0
+        wait_for_condition 100 50 {[status $P mm_ops_pending_keys] == 0} else {fail "a frame waits after the hold"}
         wait_for_digest_match [list $A $P]
     }
 

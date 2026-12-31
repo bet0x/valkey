@@ -66,6 +66,7 @@ void mmOpsFrameBegin(void);
 unsigned long long mmOpsAckNeedTake(void);
 unsigned long long mmOpsRewinds(void);
 void mmOpsAckNeedPending(void);
+unsigned long long mmOpsPendingSeq(void);
 int mmOpsAckReady(unsigned long long need);
 void mmOpsFlushPendingClient(struct client *c);
 int mmOpsClientWaits(struct client *c);
