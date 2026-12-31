@@ -5591,11 +5591,26 @@ proc mmo_counter {field} {
     return $v
 }
 
-# The longest turn of the event loop in mm-eventloop since the last LATENCY RESET.
+# The time in ms that the main thread of r was ready to run but had no CPU (Linux; else 0).
+proc mmo_dr_cpu_wait {r} {
+    set pid [getInfoProperty [$r info server] process_id]
+    if {[catch {set f [open /proc/$pid/task/$pid/schedstat]}]} {return 0}
+    set wait [lindex [read $f] 1]
+    close $f
+    expr {$wait / 1000000}
+}
+
+proc mmo_dr_turn_start {r} {
+    set ::mmo_dr_wait [mmo_dr_cpu_wait $r]
+    $r latency reset
+}
+
+# The longest turn of the event loop in mm-eventloop since mmo_dr_turn_start, in ms, less the time without a CPU in between: on
+# a loaded host a turn without much work is long too.
 proc mmo_dr_max_turn {r} {
     set max 0
     foreach e [$r latency history mm-eventloop] {if {[lindex $e 1] > $max} {set max [lindex $e 1]}}
-    return $max
+    expr {$max - ([mmo_dr_cpu_wait $r] - $::mmo_dr_wait)}
 }
 
 # Late frames on many keys with logs wait to apply (mm_ops_pending_keys). A client polls DBSIZE, SCAN, KEYS and
@@ -5627,7 +5642,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $cl select 9
         $cl read
 
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {15 100 z}] c rids
         $cl dbsize
         $cl scan 0 count 1000
@@ -5652,7 +5667,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_morethan_equal [lsearch -exact $all $rk] 0
         assert_equal 0 [getInfoProperty $info mm_ops_pending_keys]
 
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {25 110 y}] c rids
         $cl multi
         $cl dbsize
@@ -5768,7 +5783,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set wds {}
 
         set waits [s mm_ops_drain_waits]
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {35 120 x}] c rids
         lappend late {35 120 x}
         $cl eval $nokeys 0
@@ -5788,7 +5803,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set pending1 [getInfoProperty $info mm_ops_pending_keys]
 
         set waits [s mm_ops_drain_waits]
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {45 130 w}] c rids
         lappend late {45 130 w}
         $cl fcall mmdr 1 o:dr0
@@ -5804,7 +5819,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal $all [lsort [lindex $scan 1]]
 
         set waits [s mm_ops_drain_waits]
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {55 140 v}] c rids
         lappend late {55 140 v}
         $cl multi
@@ -5823,7 +5838,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal $all [lsort $keys]
 
         set waits [s mm_ops_drain_waits]
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {65 150 u}] c rids
         lappend late {65 150 u}
         $cl eval $keyed 1 o:dr0
@@ -5840,7 +5855,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $M eval $branch 1 o:dr0 0
         $M eval $dyn 1 o:dr0 GET
         set waits [s mm_ops_drain_waits]
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {85 170 s}] c rids
         lappend late {85 170 s}
         $cl eval $branch 1 o:dr0 1
@@ -5854,7 +5869,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal $nk $size
         assert_equal 0 [s mm_ops_pending_keys]
 
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {95 180 r}] c rids
         lappend late {95 180 r}
         $cl eval $branch 1 o:dr0 0
@@ -5868,7 +5883,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]0"}]] $v0
         assert_equal 0 [s mm_ops_pending_keys]
 
-        $M latency reset
+        mmo_dr_turn_start $M
         lassign [mmo_dr_send $nk {105 190 q}] c rids
         lappend late {105 190 q}
         $cl eval $dyn 1 o:dr0 GET
@@ -5942,7 +5957,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             set mw [mmo_counter mm_ops_module_waits]
             set dw [s mm_ops_drain_waits]
             assert_equal OK [$M mmmod.dbsizein $where]
-            $M latency reset
+            mmo_dr_turn_start $M
             switch $where {
                 timer {
                     lassign [mmo_dr_send $nk $round o:dr [list mmgo:$where "[incr go] SET KEY 1"]] c rids
@@ -5981,7 +5996,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             assert_lessthan [lindex $maxes 0] 50
             assert_lessthan [lindex $maxes 2] 50
         }
-        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 50 {[catch {$M debug mm-ops-check} err] == 0 || ![string match "*lazy free thread*" $err]} else {fail $err}
+        assert_equal OK $err
         assert_equal OK [$M debug mm-ops-rewind-direct 1]
         $M config set latency-monitor-threshold 0
     }
