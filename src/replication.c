@@ -27154,7 +27154,8 @@ void resetReplicationBuffer(void) {
 
 int canFeedReplicaReplBuffer(client *replica) {
     /* Don't feed replicas that only want the RDB. */
-    if (replica->flag.repl_rdbonly || replica->repl_data->mm_sync_before_merge) return 0;
+    if (replica->flag.repl_rdbonly) return 0;
+    if (replica->repl_data->mm_sync_before_merge && replica->repl_data->repl_state != REPLICA_STATE_BG_RDB_LOAD) return 0;
 
     /* Don't feed replicas that are still waiting for BGSAVE to start. */
     if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START) return 0;
@@ -39806,6 +39807,10 @@ void replconfCommand(client *c) {
                 replicaStartCommandStream(c);
             }
             if (c->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD) {
+                if (c->repl_data->mm_sync_before_merge) {
+                    replicationMMSyncBeforeMergeDone(c);
+                    return;
+                }
                 if (!replicaPutOnline(c)) freeClientAsync(c);
             }
             /* Note: this command does not reply anything! */
@@ -46850,28 +46855,57 @@ static void mmMergePushPeers(void) {
     }
 }
 
+/* The other link of a dual channel sync that has both links: for the main link its RDB link, for the RDB link its main link.
+ * NULL if there is none. */
+static client *replicationDualChannelOtherLink(client *replica) {
+    ClientReplicationData *rd = replica->repl_data;
+    int main_link = rd->repl_state == REPLICA_STATE_BG_RDB_LOAD;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *other = listNodeValue(ln);
+        ClientReplicationData *od = other->repl_data;
+        if (main_link && other->id == rd->associated_rdb_client_id && (od->replica_req & REPLICA_REQ_RDB_CHANNEL)) return other;
+        if (!main_link && od->repl_state == REPLICA_STATE_BG_RDB_LOAD && od->associated_rdb_client_id == replica->id)
+            return other;
+    }
+    return NULL;
+}
+
 /* Return 1 if a merge with changes does not stop the full sync that this node gives to replica (spec 005 "Full syncs that
  * a node gives while it merges"). The RDB is the data of one point in time before the merge, with the proofs of that time,
- * so the receiver is then as after a sync that ended just before the merge. Only a multi-master peer:
+ * so the receiver is then as after a sync that ended just before the merge:
  * - a merge session: only if this node asks the peer for one more session after the merge (mmMergePushPeers()), so the
  *   peer must be an upstream of this node. Without that the peer would not get the merged writes
  * - a peer that has this node as its primary: it does a second full sync after the RDB (replicationMMSyncBeforeMergeDone()).
- *   Not after SYNC in place of PSYNC: that peer sends no ACK. Not while it waits for its RDB: it has nothing to lose, and its
- *   next PSYNC tells its data covers and the history that it has after the merge.
- * Not a plain replica and not a dual channel sync. Not a forkless save by socket: it is not the data of one point in time.
- * With reply blocking the replies wait for the AOF rewrite after the merge, which waits for the running save, so the
- * replies go first: a sync from a save that still runs stops. */
+ *   Not while it waits for its RDB: it has nothing to lose, and its next PSYNC tells its data covers and the history that it
+ *   has after the merge
+ * - a plain replica: the same, and also while it waits for its RDB, which then has the merged data. In a dual channel sync
+ *   the main link and the RDB link stay together. Not before the main link has its PSYNC: this node refuses it after the merge
+ * - a client that takes only the RDB (a backup): it needs nothing after it.
+ * Not after SYNC in place of PSYNC, if the replica needs the stream: it sends no ACK. Not a forkless save by socket: it is
+ * not the data of one point in time. With reply blocking the replies wait for the AOF rewrite after the merge, which waits
+ * for the running save, so the replies go first: a sync from a save that still runs stops. */
 static int replicationMMMergeKeepsSync(client *replica) {
     ClientReplicationData *rd = replica->repl_data;
-    if (!server.active_replica || !server.multi_master || replica->flag.close_asap || replica->flag.forkless_managed ||
-        (rd->replica_req & REPLICA_REQ_RDB_CHANNEL))
-        return 0;
+    if (!server.active_replica || !server.multi_master || replica->flag.close_asap || replica->flag.forkless_managed) return 0;
+    if (rd->repl_state == REPLICA_STATE_BG_RDB_LOAD) {
+        client *rdb = replicationDualChannelOtherLink(replica);
+        return rdb == NULL || rdb->repl_data->repl_state == REPLICA_STATE_RDB_TRANSMITTED || replicationMMMergeKeepsSync(rdb);
+    }
     if (rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_START && rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END &&
         rd->repl_state != REPLICA_STATE_SEND_BULK && !(rd->repl_state == REPLICA_STATE_ONLINE && rd->repl_start_cmd_stream_on_ack))
         return 0;
     if (server.aof_state != AOF_OFF && isPrimaryReplyBlockingEnabled() &&
         (rd->repl_state == REPLICA_STATE_WAIT_BGSAVE_END || (rd->mm_sync_file && isForklessSaveInProgress())))
         return 0;
+    if (mvccGcPlainReplica(replica) && !(rd->replica_req & REPLICA_REQ_MM_MERGE) && rd->mm_merge_origin == NULL && rd->mm_skip_boot == 0) {
+        if (rd->repl_state == REPLICA_STATE_WAIT_BGSAVE_START) return 1;
+        if (rd->replica_req & REPLICA_REQ_RDB_CHANNEL) return replicationDualChannelOtherLink(replica) != NULL;
+        return replica->flag.repl_rdbonly || !replica->flag.pre_psync;
+    }
+    if (rd->replica_req & REPLICA_REQ_RDB_CHANNEL) return 0;
     if (!replica->flag.repl_rdbonly)
         return rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_START && rd->replica_uuid != NULL && rd->mm_skip_boot != 0 && !replica->flag.pre_psync;
     if (rd->mm_merge_origin == NULL || server.multi_master_no_forward || server.upstream_runtime == NULL) return 0;
@@ -46900,19 +46934,22 @@ static int replicationMMRdbChildHasKeptSync(void) {
 
 /* A merge with changes keeps the full sync of replica (replicationMMMergeKeepsSync()). A merge session that waits for its
  * RDB gets the data after the merge, as each new one. Else its RDB belongs to the history that the merge ended: the
- * replica gets no stream after it, and its buffered stream goes. */
+ * replica gets no stream after it, and its buffered stream goes. The main link of a dual channel sync has a stream
+ * already: it goes on until the replica loaded the RDB, and the second full sync replaces all of it. */
 static void replicationMMKeepSync(client *replica) {
     ClientReplicationData *rd = replica->repl_data;
     if (rd->repl_state == REPLICA_STATE_WAIT_BGSAVE_START || rd->mm_sync_before_merge) return;
     rd->mm_sync_before_merge = 1;
-    freeReplicaReferencedReplBuffer(replica);
+    if (rd->repl_state == REPLICA_STATE_BG_RDB_LOAD) return;
+    if (!(rd->replica_req & REPLICA_REQ_RDB_CHANNEL)) freeReplicaReferencedReplBuffer(replica);
     server.mm_merge_kept_syncs++;
-    serverLog(LL_NOTICE, "MM merge: the full sync of %s continues with the data before the merge. It gets the merged data with its next sync.",
+    serverLog(LL_NOTICE, "MM merge: the full sync of %s continues with the data before the merge. The merged data comes with its next sync.",
               replicationGetReplicaName(replica));
 }
 
-/* The first ACK of a peer whose full sync a merge did not stop: it loaded the RDB. Close its link. Its PSYNC with the
- * replication ID before the merge is refused, and its second full sync has only the keys whose writes it lacks (MM-COVER).
+/* The first ACK of a node whose full sync a merge did not stop: it loaded the RDB. Close its link. Its PSYNC with the
+ * replication ID before the merge is refused, and it does a second full sync: a peer gets only the keys whose writes it lacks
+ * (MM-COVER), a plain replica gets all keys.
  * Not before the ACK: a close with unread input of the peer can lose the end of the RDB. */
 static void replicationMMSyncBeforeMergeDone(client *replica) {
     serverLog(LL_NOTICE, "Multi-master: %s loaded the data before the last merge. Its link closes, and it does a full sync for the merged data.",
@@ -46926,7 +46963,7 @@ static void replicationMMSyncBeforeMergeDone(client *replica) {
  * - disconnect the replicas, so they do a full sync and get the merged data. The primary that sent the data
  *   is not disconnected: it has all the values that the merge took from it. After a merge session (mm_merge) from
  *   another peer the primary is disconnected too: it does not have the data of the peer of the session. A merge
- *   session from the primary keeps it, as its full sync. A peer that gets a full sync now keeps its RDB
+ *   session from the primary keeps it, as its full sync. A replica that gets a full sync now keeps its RDB
  *   (replicationMMMergeKeepsSync()): else a sync that takes longer than the time between two merges never ends
  * - stop the replication offsets in the AOF until the next AOF rewrite: the AOF does not have the merged data, so a
  *   restart from it must not let the replicas continue with PSYNC

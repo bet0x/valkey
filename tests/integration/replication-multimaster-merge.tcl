@@ -2525,6 +2525,84 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The same for a plain replica R of S, which replaces its data at each full sync. With a dual channel sync the main link of R
+# already gets the stream of S. A client that takes only the RDB (a backup) ends too.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {}}} {
+    set S [srv -2 client]
+    set P [srv -1 client]
+    set R [srv 0 client]
+    set h [srv 0 host]
+    set sp [srv -2 port]
+    set pp [srv -1 port]
+
+    proc mm_merge_in_sync {S P h pp i} {
+        $P acl setuser default -psync -sync
+        $P client kill type replica
+        $P set gone:$i p
+        $P del gone:$i
+        $P set new:$i n
+        $P set fill [string repeat $i 100000]
+        $P debug change-repl-id
+        set before [status $S mm_merge_replid_changes]
+        $P acl setuser default +psync +sync
+        if {[status $S master_port] ne $pp} {$S replicaof $h $pp}
+        wait_for_condition 100 80 {[$S get new:$i] eq {n} && [status $S mm_merge_in_progress] == 0 && [status $S mm_merge_replid_changes] > $before} else {
+            fail "S did not merge from P"
+        }
+        assert_equal 0 [$S exists gone:$i]
+        assert_equal 0 [status $S mm_merge_dropped_syncs]
+        assert_equal 1 [status $S rdb_bgsave_in_progress]
+    }
+
+    test {MM merge: the full sync of a plain replica continues through two merges of the sender, then the replica gets the merged data} {
+        $S eval {for i=0,499 do server.call('set','old:'..i,'v'..i) end for i=0,3 do server.call('set','gone:'..i,'s') end} 0
+        $S config set rdb-key-save-delay 20000
+        $R replicaof $h $sp
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1} else {fail "S did not start the full sync"}
+        $P config set repl-backlog-size 16384
+        foreach i {0 1} {mm_merge_in_sync $S $P $h $pp $i}
+        assert_equal 1 [status $S mm_merge_kept_syncs]
+        $S config set rdb-key-save-delay 0
+        wait_for_log_messages -2 {"*loaded the data before the last merge*"} 0 300 100
+        wait_for_condition 300 100 {[$R dbsize] == 505 && [status $R master_link_status] eq {up}} else {fail "R did not get the merged data"}
+        wait_for_digest_match [list $S $P $R]
+    }
+
+    test {MM merge: the dual channel full sync of a plain replica continues through a merge of the sender} {
+        $R replicaof no one
+        foreach n [list $S $R] {$n config set dual-channel-replication-enabled yes}
+        $S config set rdb-key-save-delay 20000
+        $R replicaof $h $sp
+        wait_for_condition 100 50 {[string match "*state=bg_transfer*" [$S info replication]] && [status $S rdb_bgsave_in_progress] == 1} else {
+            fail "S did not start a dual channel sync"
+        }
+        set loaded [count_log_message -2 "loaded the data before the last merge"]
+        mm_merge_in_sync $S $P $h $pp 2
+        $S set during s
+        $S config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[count_log_message -2 "loaded the data before the last merge"] == $loaded + 1} else {fail "the first sync did not end"}
+        wait_for_condition 300 100 {[$R get new:2] eq {n} && [$R get during] eq {s} && [status $R master_link_status] eq {up}} else {
+            fail "R did not get the merged data"
+        }
+        wait_for_digest_match [list $S $P $R]
+    }
+
+    test {MM merge: a backup of the RDB by a client continues through a merge of the sender} {
+        set file [tmpfile backup.rdb]
+        $S config set rdb-key-save-delay 10000
+        set pid [exec src/valkey-cli {*}[valkeycli_tls_config "./tests"] -h $h -p $sp --rdb $file > /dev/null 2> /dev/null &]
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1} else {fail "the backup did not start"}
+        mm_merge_in_sync $S $P $h $pp 3
+        $S config set rdb-key-save-delay 0
+        wait_for_condition 100 100 {![process_is_alive $pid]} else {fail "the backup did not end"}
+        assert_match "*RDB looks OK*" [exec src/valkey-check-rdb $file]
+    }
+}
+}
+}
+
 # The RDB of the full sync to R goes to the disk of S, and S merges from P while the child writes it. C asks S for a full
 # sync then. It must not use that RDB: it would get the replication ID after the merge with the data before it. R and C
 # send no data covers, because the RDB for a node with covers never goes to the disk.

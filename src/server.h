@@ -2992,7 +2992,7 @@ struct valkeyServer {
     unsigned long long mm_sync_file_no_space;                    /* Full syncs that used fork because the disk had too little free space for the file. */
     unsigned long long mm_sync_file_failed;                      /* Full syncs without a fork that stopped with an error. */
     unsigned long long mm_sync_file_disk_full;                   /* Of mm_sync_file_failed: the disk became full. */
-    unsigned long long mm_merge_kept_syncs;                      /* Full syncs to multi-master peers that a merge with changes of this node did not stop. */
+    unsigned long long mm_merge_kept_syncs;                      /* Full syncs that a merge with changes of this node did not stop. */
     unsigned long long mm_merge_dropped_syncs;                   /* Replicas whose full sync a merge with changes of this node stopped. */
     int mm_sync_use_fork;                                        /* The next full sync uses fork: the last one without a fork failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
