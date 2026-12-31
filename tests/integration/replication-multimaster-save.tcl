@@ -140,7 +140,7 @@ start_server [list overrides $mms_overrides] {
         }
         $B config set latency-monitor-threshold 100
         $B latency reset
-        $B config set rdb-key-save-delay 100
+        $B config set rdb-key-save-delay 1000
         $B bgsave
         assert_equal forkless [status $B rdb_current_bgsave_type]
         $B replicaof add [srv -1 host] [srv -1 port]
@@ -217,7 +217,7 @@ mm_start_two_clusters_nodes 2 0 1 0 {0 {forkless-infrastructure-enabled yes fork
         set P [srv 0 client]
         $P config rewrite
         $P config set rdb-key-save-delay 1000
-        $P bgsave
+        wait_for_condition 100 100 {![catch {$P bgsave}]} else {fail "the full sync for the other cluster does not end"}
         assert_equal forkless [s 0 rdb_current_bgsave_type]
         set rounds 0
         while {[s 0 rdb_bgsave_in_progress] || $rounds < 20} {
