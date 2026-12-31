@@ -7199,6 +7199,36 @@ static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, const char 
     dictSetUnsignedIntegerVal(de, mmoMarkMake(idx, clocks, n));
 }
 
+/* The hold of the key mk since the clock ts ends (mmOpsMergeHeldMark()): its clock leaves the GC mark. It is no write, and in
+ * a later merge it looks like a write of this node that the peer never had. The entry of this node has the clock. On a plain
+ * replica it is the entry of its primary: the one entry with that clock. */
+void mmOpsDropHeldMark(sds mk, uint64_t ts) {
+    dictEntry *de = mmo.marks ? dictFind(mmo.marks, mk) : NULL;
+    int idx[MMO_MARK_ORIGINS + 1], drop = -1, same = 0;
+    uint64_t clocks[MMO_MARK_ORIGINS + 1];
+    int n = de ? mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, clocks) : 0;
+    for (int i = 0; i < n; i++) {
+        if (idx[i] == 0 || clocks[i] != ts) continue;
+        same++;
+        drop = i;
+        if (strcasecmp(mmo.mark_origins[idx[i] - 1], server.mm_origin_id)) continue;
+        same = 1;
+        break;
+    }
+    if (same != 1) return;
+    mmSnapBefore(MM_SNAP_MARKS, mk);
+    if (n == 1) {
+        dictDelete(mmo.marks, mk);
+        return;
+    }
+    for (int i = drop; i < n - 1; i++) {
+        idx[i] = idx[i + 1];
+        clocks[i] = clocks[i + 1];
+    }
+    mmoMarkListFree(dictGetUnsignedIntegerVal(de));
+    dictSetUnsignedIntegerVal(de, mmoMarkMake(idx, clocks, n - 1));
+}
+
 /* The end of a merge (mmOpsMergeEnd()): the GC marks of this node take the marks of the peer entries that
  * mmOpsMergePeerKey() dropped below the merge floor, as the merged values hold these writes. Not after a merge that
  * failed (floor 0). */

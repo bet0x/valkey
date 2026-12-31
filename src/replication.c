@@ -4500,16 +4500,24 @@ static void mvccAddObjectNames(dict *names, robj *o);
 static dict *mvcc_peer_marks = NULL;
 
 /* The holds of mvccPartialVerdict(): the keys or elements that the current merge holds, those whose newest write won, and
- * the first end of a hold; then the values for INFO, and the longest time of a hold in microseconds. */
+ * the first end of a hold; then the total for INFO, and the longest time of a hold in microseconds. now: the keys that are on
+ * hold (mvccHeldKeys()). merge: the keys that the current merge holds. seen: the keys of now that it compared. peer: the keys
+ * on hold of the peer (mvccIsHoldClock()). changed: the keys that went in or out of now with the same state. */
 static struct {
     unsigned long keys;
     unsigned long newest;
     uint64_t until;
-    unsigned long last;
     unsigned long long newest_total;
     uint64_t time;
+    dict *now;
+    dict *merge;
+    dict *seen;
+    dict *peer;
+    dict *changed;
 } mvcc_held = {.time = 3600000000ULL};
 
+static dict *mvccHeldKeys(void);
+static int mvccIsHoldClock(int in, sds mk, uint64_t ts);
 static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
 static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc);
 static long long mvccUnclockedTtlRank(long long expire);
@@ -12271,7 +12279,7 @@ sds replicationMMOriginProgressInfo(sds info) {
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
                         "mm_partial_held:%lu\r\nmm_partial_newest_wins:%llu\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_evicting_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
-                        mvcc_held.last, mvcc_held.newest_total, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
+                        dictSize(mvccHeldKeys()), mvcc_held.newest_total, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
                         server.mm_divergence_repairs, diverged, mmEvictingOrigins(), server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
     info = mmEpochInfo(info);
     info = sdscatprintf(info, "mm_epoch_compared:%llu\r\nmm_epoch_mismatches:%llu\r\n", mm_epoch_compared, mm_epoch_mismatches);
@@ -13860,6 +13868,8 @@ struct mvccClock;
 struct mvccKeyElems;
 static int mmPartialHad(int in, sds mk, const struct mvccKeyElems *e, sds name, uint64_t base, uint64_t held);
 static int mmPartialHeldPlain(int in, sds mk, uint64_t since);
+static int mmPartialHeldByMark(int in, sds mk, uint64_t since);
+static int mvccIsHoldEntry(int in, sds mk, const mmGcMarkOrigin *o);
 static void mvccMergeNoteOwnMark(sds mk);
 static int mmAwayWasDeleted(int in, sds mk, uint64_t ts, const char *tie_break);
 static int mmPartialThirdNode(void);
@@ -16003,14 +16013,46 @@ static uint64_t mvccPartialGet(sds mvcc_key) {
     return de ? dictGetUnsignedIntegerVal(de) : 0;
 }
 
+/* The keys of this node that are on hold now (mvccPartialVerdict()): a merge held the key, and no later merge or write gave it
+ * its value. The value is the clock of the hold that the GC mark of the key has (mmOpsMergeHeldMark()), or 0. A merge with a
+ * node that does not have the key does not end the hold. The keys go to the RDB (mm-held-N), to the AOF, to the replicas and
+ * to the target of a slot migration (MVCCSTATE HELD). */
+static dict *mvccHeldKeys(void) {
+    if (mvcc_held.now == NULL) mvcc_held.now = dictCreate(&mvccPartialDictType);
+    return mvcc_held.now;
+}
+
+/* Set the clock of the key mk in the set *d. */
+static void mvccHeldPut(dict **d, sds mk, uint64_t clock) {
+    if (*d == NULL) *d = dictCreate(&mvccPartialDictType);
+    dictEntry *de = dictFind(*d, mk);
+    if (de == NULL) {
+        dictAdd(*d, sdsdup(mk), NULL);
+        de = dictFind(*d, mk);
+    }
+    dictSetUnsignedIntegerVal(de, clock);
+}
+
+/* The hold of the key mk ends: its clock also leaves the GC mark. Return 0 if the key is not on hold. */
+static int mvccHeldDrop(sds mk) {
+    dictEntry *de = mvcc_held.now && dictSize(mvcc_held.now) ? dictFind(mvcc_held.now, mk) : NULL;
+    if (de == NULL) return 0;
+    uint64_t clock = dictGetUnsignedIntegerVal(de);
+    dictDelete(mvcc_held.now, mk);
+    if (clock) mmOpsDropHeldMark(mk, clock);
+    return 1;
+}
+
 /* mvccPartialGet() of a key of this node. */
 static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
     if (mvcc_partial == NULL || dictSize(mvcc_partial) == 0) return 0;
     return mvccPartialGet(mvccLookupKey(dbid, keyobj));
 }
 
-/* Set the clock since which a key has all writes (0: the key is complete). */
+/* Set the clock since which a key has all writes (0: the key is complete). A new clock ends the hold of the key. */
 static void mvccPartialSet(sds mvcc_key, uint64_t since) {
+    uint64_t was = mvccPartialGet(mvcc_key);
+    if (was != since) mvccHeldDrop(mvcc_key);
     if (since || (mvcc_partial && dictSize(mvcc_partial))) mmSnapBefore(MM_SNAP_PARTIAL, mvcc_key);
     if (since == 0) {
         if (mvcc_partial == NULL || dictDelete(mvcc_partial, mvcc_key) != DICT_OK) return;
@@ -16040,6 +16082,7 @@ static void mvccPartialClear(void) {
     mvcc_partial = NULL;
     mvcc_partial_cursor = 0;
     mvcc_removed_clock = 0;
+    if (mvcc_held.now) dictEmpty(mvcc_held.now, NULL);
 }
 
 dict *replicationMMPartialTable(void) {
@@ -16226,8 +16269,9 @@ void replicationMMKeyExpiredHere(int dbid, robj *key) {
 }
 
 /* A PARTIAL item (mvccstateCommand()). own: from the AOF or the primary of this node, not from a slot import. The key can
- * exist here still (a replica gets the item before the DEL). Return 0 if the item is not valid. */
-static int mvccPartialApply(sds mvcc_key, uint64_t since, int own) {
+ * exist here still (a replica gets the item before the DEL), not if the item is a part of the state of the key (after_key: it
+ * is after a KEY item). Return 0 if the item is not valid. */
+static int mvccPartialApply(sds mvcc_key, uint64_t since, int own, int after_key) {
     if (own && since > mvcc_removed_clock) mvcc_removed_clock = since;
     if (sdslen(mvcc_key) == 0) return 1;
     uint64_t dbid_be;
@@ -16237,7 +16281,7 @@ static int mvccPartialApply(sds mvcc_key, uint64_t since, int own) {
     if (dbid >= (uint64_t)server.dbnum) return 0;
     uint64_t old = mvccPartialGet(mvcc_key);
     mvccPartialSet(mvcc_key, since);
-    if (!own || old == since || server.loading) return 1;
+    if (!own || after_key || old == since || server.loading) return 1;
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj));
     if (o) mvccPartialForgetElems((int)dbid, keyobj, o);
@@ -16275,6 +16319,7 @@ static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots) 
                 if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
             }
             mmSnapBefore(MM_SNAP_PARTIAL, mk);
+            mvccHeldDrop(mk);
             dictDelete(mvcc_partial, mk);
         }
         dictReleaseIterator(di);
@@ -16323,8 +16368,15 @@ static void mvccPartialLoadOne(const char *mk, size_t len, uint64_t since) {
     sdsfree(k);
 }
 
+static void mvccHeldLoadOne(const char *mk, size_t len, uint64_t clock) {
+    sds k = sdsnewlen(mk, len);
+    if (mvccPartialGet(k)) mvccHeldPut(&mvcc_held.now, k, clock);
+    sdsfree(k);
+}
+
 /* Replace the state with the state of an RDB (NULL: none). The logs are loaded before it: a log with all partial writes since
- * the state stays again (mmOpsHoldLog()). */
+ * the state stays again (mmOpsHoldLog()). In an RDB of an older version only the GC mark tells that a key is on hold
+ * (mmPartialHeldByMark()). */
 static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     mvccPartialClear();
     if (rsi == NULL) return;
@@ -16343,6 +16395,15 @@ static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     dictEntry *de;
     while (di && (de = dictNext(di)) != NULL)
         if (mmOpsGcMark(dictGetKey(de), sdslen(dictGetKey(de))) <= dictGetUnsignedIntegerVal(de)) mmOpsHoldLog(dictGetKey(de), mvccPartialHoldEnd());
+    if (di) dictReleaseIterator(di);
+    if (rsi->mm_held_known) {
+        if (mvccGcMarksAuxDecode(rsi->mm_held_aux, mvccHeldLoadOne))
+            serverLog(LL_WARNING, "Multi-master: the RDB has fields mm-held that are not valid. Keys on hold can wait longer for their value.");
+        return;
+    }
+    di = mvcc_partial ? dictGetIterator(mvcc_partial) : NULL;
+    while (di && (de = dictNext(di)) != NULL)
+        if (mmPartialHeldByMark(0, dictGetKey(de), dictGetUnsignedIntegerVal(de))) mvccHeldPut(&mvcc_held.now, dictGetKey(de), dictGetUnsignedIntegerVal(de));
     if (di) dictReleaseIterator(di);
 }
 
@@ -16381,6 +16442,7 @@ static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi) 
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds mk = mvccComposeKey(db->id, &keyobj);
+    if (dictFind(mvccHeldKeys(), mk)) mvccHeldPut(&mvcc_held.seen, mk, 0);
     uint64_t local = mvccPartialGet(mk), peer = mvccPeerPartialGet(rsi, mk), since = local;
     if (local > peer)
         since = peer;
@@ -16469,6 +16531,10 @@ static void mvccMergePartialFree(void) {
     mvcc_merge_own_marks = NULL;
     mvcc_held.keys = mvcc_held.newest = 0;
     mvcc_held.until = 0;
+    if (mvcc_held.merge) dictRelease(mvcc_held.merge);
+    if (mvcc_held.seen) dictRelease(mvcc_held.seen);
+    if (mvcc_held.peer) dictRelease(mvcc_held.peer);
+    mvcc_held.merge = mvcc_held.seen = mvcc_held.peer = NULL;
     mvccPeerFlushFree();
     if (mvcc_merge_exact) dictRelease(mvcc_merge_exact);
     mvcc_merge_exact = NULL;
@@ -16515,8 +16581,9 @@ static void mvccMergePartialExact(sds mk) {
     dictSetUnsignedIntegerVal(dictFind(mvcc_merge_exact, mk), 1);
 }
 
-/* Count a key with the state since that this merge holds. */
-static void mvccMergeHeldNote(uint64_t since) {
+/* Count a value of the key mk with the state since that this merge holds. */
+static void mvccMergeHeldNote(sds mk, uint64_t since) {
+    if (mvcc_held.merge == NULL || dictFind(mvcc_held.merge, mk) == NULL) mvccHeldPut(&mvcc_held.merge, mk, 0);
     uint64_t end = since + mvcc_held.time;
     mvcc_held.keys++;
     if (mvcc_held.until == 0 || end < mvcc_held.until) mvcc_held.until = end;
@@ -16538,10 +16605,36 @@ static void mvccMergeHeldEnd(const char *peer) {
         serverLog(LL_WARNING,
                   "MM merge: node %s and this node have different values of %lu keys or elements, and no node has all their writes. The value with the newest write stays (see multi-master-ops-keep-memory).",
                   peer, mvcc_held.newest);
-    mvcc_held.last = mvcc_held.keys;
     mvcc_held.newest_total += mvcc_held.newest;
     mvcc_held.keys = mvcc_held.newest = 0;
     mvcc_held.until = 0;
+}
+
+/* The end of a merge, after the states of its keys are set: the keys that it held are on hold, and the keys that it compared
+ * and did not hold are not. If a write of a client gave a held key another state during the merge, the clock of the new hold
+ * leaves the GC mark. */
+static void mvccHeldMergeEnd(void) {
+    dictIterator *di = mvcc_held.seen ? dictGetIterator(mvcc_held.seen) : NULL;
+    dictEntry *de;
+    while (di && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        if (!(mvcc_held.merge && dictFind(mvcc_held.merge, mk)) && mvccHeldDrop(mk)) mvccHeldPut(&mvcc_held.changed, mk, 0);
+    }
+    if (di) dictReleaseIterator(di);
+    di = mvcc_held.merge ? dictGetIterator(mvcc_held.merge) : NULL;
+    while (di && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        uint64_t clock = dictGetUnsignedIntegerVal(de), since = mvccComposedKeyExists(mk) ? mvccPartialGet(mk) : 0;
+        if (clock && clock != since) {
+            mmOpsDropHeldMark(mk, clock);
+            clock = 0;
+        }
+        dictEntry *was = dictFind(mvccHeldKeys(), mk);
+        if (since == 0 || (was && clock == 0)) continue;
+        mvccHeldPut(&mvcc_held.now, mk, clock);
+        mvccHeldPut(&mvcc_held.changed, mk, 0);
+    }
+    if (di) dictReleaseIterator(di);
 }
 
 /* The time (seconds) up to which a log stays that can give a held value (mmOpsHoldLog()). */
@@ -16599,6 +16692,7 @@ static void mvccMergePartialEnd(void) {
             if (mvccPartialGet(dictGetKey(de))) mmOpsHoldLog(dictGetKey(de), mvccPartialHoldEnd());
         dictReleaseIterator(di);
     }
+    mvccHeldMergeEnd();
     mvccMergePartialFree();
 }
 
@@ -16628,7 +16722,10 @@ static int mvccPartialLogTo(sds mk, int local, uint64_t ts) {
  * partial write that is newer than its full write (lts), the GC mark gets start with the origin of this node: the value of
  * another node that has all later writes in its log can then become exact (mmPartialHeldPlain()). */
 static void mvccPartialHold(sds mk, uint64_t lts, uint64_t start) {
-    if (mmAwayOpsOf(&mm_away.out, mk) <= lts && mvccPartialLogTo(mk, 1, lts)) mmOpsMergeHeldMark(mk, start);
+    if (mmAwayOpsOf(&mm_away.out, mk) <= lts && mvccPartialLogTo(mk, 1, lts)) {
+        mmOpsMergeHeldMark(mk, start);
+        mvccHeldPut(&mvcc_held.merge, mk, start);
+    }
     mvccMergePartialKeep(mk, start);
 }
 
@@ -16695,7 +16792,7 @@ static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint6
         }
         uint64_t since = side < 0 && lsince < other_ts ? other_ts : lsince;
         if (mvccPartialWaits(other)) {
-            mvccMergeHeldNote(other);
+            mvccMergeHeldNote(mk, other);
             mvccMergePartialKeep(mk, since);
             return -1;
         }
@@ -16705,7 +16802,7 @@ static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint6
     }
     if (give) {
         if (equal || other_ts < give || !mvccPartialWaits(other)) return side;
-        mvccMergeHeldNote(other);
+        mvccMergeHeldNote(mk, other);
         mvccMergePartialKeep(mk, lsince);
         return -1;
     }
@@ -16724,7 +16821,7 @@ static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint6
         mvccMergePartialKeep(mk, other);
         return -side;
     }
-    mvccMergeHeldNote(start);
+    mvccMergeHeldNote(mk, start);
     if (side < 0)
         mvccPartialHold(mk, lts, start);
     else
@@ -20327,9 +20424,20 @@ static int mvccGcMarkOriginsAuxAdd(const char *mvcc_key, size_t len, uint64_t ts
     return mvccGcMarkAuxAdd(mvcc_key, len, ts, privdata);
 }
 
-/* Save the keys that can lack older writes (mvccPartialGet()) in mm-partial-N AUX fields, and the clock of the last
- * local remove in mm-removed-clock. */
+/* Save the keys that can lack older writes (mvccPartialGet()) in mm-partial-N AUX fields, the clock of the last
+ * local remove in mm-removed-clock, and the keys on hold (mvccHeldKeys()) in mm-held-N. The field mm-held-set tells that this
+ * version saves them. */
 static int mvccPartialSaveRdb(rio *rdb) {
+    if (mvcc_partial && dictSize(mvcc_partial)) {
+        if (rdbSaveAuxFieldStrInt(rdb, "mm-held-set", 1) == -1) return C_ERR;
+        mvccGcMarksAux held = {rdb, "mm-held-", 0, NULL, 0, NULL};
+        dictIterator *di = dictGetIterator(mvccHeldKeys());
+        dictEntry *de;
+        int ret = C_OK;
+        while (ret == C_OK && (de = dictNext(di)) != NULL) ret = mvccGcMarkAuxAdd(dictGetKey(de), sdslen(dictGetKey(de)), dictGetUnsignedIntegerVal(de), &held);
+        dictReleaseIterator(di);
+        if (ret != C_OK || mvccGcMarksAuxFlush(&held) != C_OK) return C_ERR;
+    }
     if (mvcc_removed_clock && rdbSaveAuxFieldStrInt(rdb, "mm-removed-clock", (long long)mvcc_removed_clock) == -1) return C_ERR;
     if (mmSnapSplit(rdb, MM_SNAP_PARTIAL)) return C_OK;
     mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0, NULL};
@@ -20830,6 +20938,15 @@ static void mvccStateRecordAddPartial(mvccStateRecord *r, sds mvcc_key, uint64_t
     mvccStateRecordAdd(r, createStringObject("PARTIAL", 7));
     mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)since));
+}
+
+/* Add a HELD item: the key, the clock of its hold in its GC mark (or 0), and 1 if the key is on hold (mvccHeldKeys()). */
+static void mvccStateRecordAddHeld(mvccStateRecord *r, sds mvcc_key) {
+    dictEntry *de = dictFind(mvccHeldKeys(), mvcc_key);
+    mvccStateRecordAdd(r, createStringObject("HELD", 4));
+    mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong(de ? (long long)dictGetUnsignedIntegerVal(de) : 0));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong(de != NULL));
 }
 
 static dictType mvccElemViewDictType = {
@@ -21348,6 +21465,41 @@ static void mvccAofOpsMark(const char *mvcc_key, size_t len) {
     zfree(r.argv);
 }
 
+/* A key went on hold or its hold ended, with the same state (the primary link, a slot import): write it to the AOF. */
+static void mvccAofHeld(sds mk) {
+    if (!mvccAofTracking()) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAddHeld(&r, mk);
+    mvccStateRecordWrite(&r, 1);
+    zfree(r.argv);
+}
+
+/* After a merge without a change of the data: the AOF and the plain replicas get the keys that went on hold, or whose hold
+ * ended, with the same state. After a merge with changes they get all state (an AOF rewrite, a full sync). */
+static void mvccHeldAnnounce(int merge_changed) {
+    if (mvcc_held.changed == NULL) return;
+    dictIterator *di = dictGetIterator(mvcc_held.changed);
+    dictEntry *de;
+    enterExecutionUnit(1, 0);
+    while (!merge_changed && (de = dictNext(di)) != NULL) {
+        mvccAofHeld(dictGetKey(de));
+        if (!mvcc_gc_feed) {
+            mvccGcNoteUnfed();
+            continue;
+        }
+        mvccStateRecord r = {0};
+        mvccStateRecordAddHeld(&r, dictGetKey(de));
+        alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+        mvccStateRecordReset(&r);
+        zfree(r.argv);
+    }
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    dictReleaseIterator(di);
+    dictRelease(mvcc_held.changed);
+    mvcc_held.changed = NULL;
+}
+
 /* The list state of a key changed outside of a LISTOP (full sync merge): write the full state to the AOF. */
 void replicationMMAofListState(const char *mvcc_key, size_t len) {
     if (!mvccAofTracking()) return;
@@ -21614,8 +21766,9 @@ static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed, in
 }
 
 /* Apply a KEY item (removed NULL) or an ELEMS item: the key gets exactly this state. A record that did not change
- * (mvccAgesEncode()) stays. Return C_ERR if the item is not valid. */
-static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry, sds removed, int import) {
+ * (mvccAgesEncode()) stays. partial: the next item is the PARTIAL item of the key, which sets its state. Return C_ERR if the
+ * item is not valid. */
+static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry, sds removed, int import, int partial) {
     uint64_t dbid_be;
     if (sdslen(mvcc_key) < sizeof(dbid_be) || ts < 0) return C_ERR;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
@@ -21656,11 +21809,17 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         }
     }
     mvccDropKeyElems((int)dbid, keyobj, server.lazyfree_lazy_server_del);
-    mvccPartialSet(mvcc_key, 0);
+    if (!partial) mvccPartialSet(mvcc_key, 0);
     if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
     decrRefCount(keyobj);
     mmListResolveKey(mvcc_key, sdslen(mvcc_key));
     return C_OK;
+}
+
+/* Return 1 if the item at pos is the PARTIAL item of the key in the argument key_pos. */
+static int mvccStateIsPartialOf(client *c, int pos, int key_pos) {
+    return pos + 2 < c->argc && sdsEncodedObject(c->argv[pos]) && !strcasecmp(objectGetVal(c->argv[pos]), "PARTIAL") &&
+           equalStringObjects(c->argv[pos + 1], c->argv[key_pos]);
 }
 
 /* GROUP item: set (ts > 0) or remove (ts 0) the clock of XGROUP CREATE of a consumer group of a stream. The key gets
@@ -21738,7 +21897,7 @@ void mvccstateCommand(client *c) {
     }
     replicationMMNoteFrameReceived(c, 0);
     if (c->id == CLIENT_ID_AOF) mm_frame_clock_needed = 1;
-    int j = 1;
+    int j = 1, partial_at = 0;
     while (j < c->argc) {
         const char *item = objectGetVal(c->argv[j]);
         long long ts, dbid, delete_keys;
@@ -21754,10 +21913,12 @@ void mvccstateCommand(client *c) {
             mm_frame_clock_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), NULL, 0) == C_OK) {
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), NULL, 0, mvccStateIsPartialOf(c, j + 5, j + 1)) == C_OK) {
+            partial_at = j + 5;
             j += 5;
         } else if (!strcasecmp(item, "ELEMS") && j + 5 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5]), c->slot_migration_job != NULL) == C_OK) {
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5]), c->slot_migration_job != NULL, mvccStateIsPartialOf(c, j + 6, j + 1)) == C_OK) {
+            partial_at = j + 6;
             if (c->flag.primary) mvccGcElemsKeyNote(objectGetVal(c->argv[j + 1]));
             j += 6;
         } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
@@ -21872,8 +22033,17 @@ void mvccstateCommand(client *c) {
             j += 3;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
-            if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary)) break;
+            if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary, partial_at == j)) break;
             j += 3;
+        } else if (!strcasecmp(item, "HELD") && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   mvccStateClock(c->argv[j + 2], &clk, 1) && getLongLongFromObject(c->argv[j + 3], &ts) == C_OK) {
+            sds mk = objectGetVal(c->argv[j + 1]);
+            if (ts == 0)
+                mvccHeldDrop(mk);
+            else if (mvccPartialGet(mk))
+                mvccHeldPut(&mvcc_held.now, mk, clk);
+            if (c->id != CLIENT_ID_AOF) mvccAofHeld(mk);
+            j += 4;
         } else if (!strcasecmp(item, "OPSGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
             replicationMMOpsGoneRaise(clk);
             if (c->id == CLIENT_ID_AOF) mm_ops_gone_known = 1;
@@ -22018,6 +22188,25 @@ static int mvccGcMarkRioWrite(const char *mvcc_key, size_t len, uint64_t ts, voi
     return C_OK;
 }
 
+/* Write the keys on hold as HELD items, after their state. With slots: only the keys of these slots. */
+static int mvccHeldRioWrite(rio *aof, const unsigned char *slots) {
+    mvccStateRecord r = {0};
+    int ret = C_OK;
+    dictIterator *di = dictGetIterator(mvccHeldKeys());
+    dictEntry *de;
+    while (ret == C_OK && (de = dictNext(di)) != NULL) {
+        int slot = slots ? mvccComposedKeySlot(dictGetKey(de)) : 0;
+        if (slots && !(slots[slot / 8] & (1 << (slot % 8)))) continue;
+        mvccStateRecordAddHeld(&r, dictGetKey(de));
+        if (++r.keys == MVCC_STATE_KEYS_PER_RECORD) ret = mvccStateRioWrite(aof, &r);
+    }
+    dictReleaseIterator(di);
+    if (ret == C_OK && r.argc) ret = mvccStateRioWrite(aof, &r);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    return ret;
+}
+
 /* Write a key that can lack older writes (mvccPartialForEach()) as KEY and PARTIAL items, if it has no key clock and no
  * element entry: the other keys have their PARTIAL item after their KEY item. With slots: only the keys of these slots. */
 static int mvccPartialRioWrite(const char *mvcc_key, size_t len, uint64_t since, void *privdata) {
@@ -22116,6 +22305,7 @@ int replicationMMRewriteAof(rio *aof) {
     }
     if (ret == C_OK && server.active_replica && server.multi_master) mvccStateRecordAddUnshown(&r);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    if (ret == C_OK) ret = mvccHeldRioWrite(aof, NULL);
     mvccStateRecordReset(&r);
     zfree(r.argv);
     return ret;
@@ -22178,6 +22368,7 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
     if (ret == C_OK) ret = mvccPartialForEach(mvccPartialRioWrite, &lr);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    if (ret == C_OK) ret = mvccHeldRioWrite(aof, slots);
     mvccStateRecordReset(&r);
     zfree(r.argv);
     return ret;
@@ -23359,7 +23550,8 @@ static void mvccMergeKeyFloors(sds mk, uint64_t *local, uint64_t *peer) {
  *   it (replicationMMOpNeverHad()), the side with the write gives the value. A node that came back after a removal has
  *   such writes, older than the floor of each node, and a third node must get them. If each side lacks a write of the
  *   other side, no value has both: the floors decide, and *both is 1. The caller counts the loss (mmOpsMergeBothLack())
- *   if the floors give the value: a newer write of the full key loses nothing.
+ *   if the floors give the value: a newer write of the full key loses nothing. The clock of a hold (mvccIsHoldEntry())
+ *   is no write.
  * - The GC floors of the logs (mvccMergeKeyFloors()), if a side has a log of the key, or a GC mark that is newer than the
  *   floor of the other side. The side with the higher floor got all writes that are older than its floor, so its values
  *   hold the partial writes that the other side can miss (mmOpsMergeEnd()). A key without a log and such a mark (data
@@ -23380,7 +23572,7 @@ static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *both) {
         mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
         const mmGcMarkOrigin *o;
         int n = mmPartialMark(in, mk, buf, &o);
-        for (int i = 0; i < n && !lacks[in]; i++) lacks[in] = replicationMMOpNeverHad(mk, in, o[i].ts, o[i].origin) > 0;
+        for (int i = 0; i < n && !lacks[in]; i++) lacks[in] = !mvccIsHoldEntry(in, mk, &o[i]) && replicationMMOpNeverHad(mk, in, o[i].ts, o[i].origin) > 0;
     }
     sdsfree(mk);
     *both = lacks[0] && lacks[1];
@@ -43841,11 +44033,13 @@ static uint64_t mmPsyncDataTagCap(client *c, const char *origin, uint64_t cover)
  * values are data covers: an older version sends the covers of D8 (not a bound of the data), and an older primary
  * ignores the entry. NULL if:
  * - the covers are not true now (mmCoverCanClaim(): a restart repair, a start without the data)
+ * - this node has keys on hold (mvccHeldKeys()): the covers show writes that their values do not have, and only a merge can
+ *   give these values
  * - there is no cached primary (a sync that must be a full sync: a repair, the first sync)
  * - the cached primary has an ID of this node: this node had no primary (REPLICAOF NO ONE, a start without the position
  *   in the stream of its primary), so it is not a primary switch. */
 sds replicationMMSwitchProgress(void) {
-    if (!mmCoverCanClaim() || server.cached_primary == NULL || server.failover_state != NO_FAILOVER) return NULL;
+    if (!mmCoverCanClaim() || dictSize(mvccHeldKeys()) || server.cached_primary == NULL || server.failover_state != NO_FAILOVER) return NULL;
     const char *cached = server.cached_primary->repl_data->replid;
     if (!strcasecmp(cached, server.replid) || !strcasecmp(cached, server.replid2)) return NULL;
     sds v = sdsnew("+D,");
@@ -45021,7 +45215,7 @@ static int mmAwayMarkOpen(const mmAwaySide *side, sds mk, uint64_t after) {
     const mmGcMarkOrigin *o;
     int n = mmPartialMark(side == &mm_away.in, mk, buf, &o);
     for (int i = 0; i < n; i++)
-        if (o[i].ts > after && mmAwayNeverHad(side, o[i].ts, o[i].origin)) return 1;
+        if (o[i].ts > after && !mvccIsHoldEntry(side == &mm_away.in, mk, &o[i]) && mmAwayNeverHad(side, o[i].ts, o[i].origin)) return 1;
     return 0;
 }
 
@@ -45071,9 +45265,10 @@ int replicationMMOpInOrder(int dbid, robj *keyobj, sds mk, int in, uint64_t ts) 
     return replicationMMOpNeverHad(mk, in, full, tie_break) > 0;
 }
 
-/* Return 1 if the key mk is on hold since the clock since on the peer (in) or on this node, and its value had no partial
- * write that is newer than its full write then (mvccPartialHold()). */
-static int mmPartialHeldPlain(int in, sds mk, uint64_t since) {
+/* The rule of an RDB without the keys on hold (an older version): the key mk with the state since is on hold on the peer (in)
+ * or on this node if its GC mark has that clock with the origin of the node. The clock of a partial write that made the key
+ * looks the same. */
+static int mmPartialHeldByMark(int in, sds mk, uint64_t since) {
     if (since == 0 || (in && mm_merge_rsi == NULL)) return 0;
     const char *node = in ? mm_merge_rsi->mm_origin_id : server.mm_origin_id;
     mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
@@ -45082,6 +45277,40 @@ static int mmPartialHeldPlain(int in, sds mk, uint64_t since) {
     for (int i = 0; i < n; i++)
         if (o[i].ts == since && o[i].origin && !strcasecmp(o[i].origin, node)) return 1;
     return 0;
+}
+
+static void mvccHeldPeerAdd(const char *mk, size_t len, uint64_t clock) {
+    sds k = sdsnewlen(mk, len);
+    mvccHeldPut(&mvcc_held.peer, k, clock);
+    sdsfree(k);
+}
+
+/* Return 1 if ts is the clock of a hold of the key mk in its GC mark (mmOpsMergeHeldMark()), on the peer of the current merge
+ * (in) or on this node, also of a hold that this merge starts. */
+static int mvccIsHoldClock(int in, sds mk, uint64_t ts) {
+    if (ts == 0 || (in && mm_merge_rsi == NULL)) return 0;
+    if (in && !mm_merge_rsi->mm_held_known) return mvccPeerPartialGet(mm_merge_rsi, mk) == ts && mmPartialHeldByMark(1, mk, ts);
+    if (in && mvcc_held.peer == NULL) {
+        mvcc_held.peer = dictCreate(&mvccPartialDictType);
+        mvccGcMarksAuxDecode(mm_merge_rsi->mm_held_aux, mvccHeldPeerAdd);
+    }
+    dict *sets[2] = {in ? mvcc_held.peer : mvcc_held.now, in ? NULL : mvcc_held.merge};
+    for (int i = 0; i < 2; i++) {
+        dictEntry *de = sets[i] ? dictFind(sets[i], mk) : NULL;
+        if (de && dictGetUnsignedIntegerVal(de) == ts) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if the entry o of the GC mark of the key mk is the clock of a hold of the node: it is no write. */
+static int mvccIsHoldEntry(int in, sds mk, const mmGcMarkOrigin *o) {
+    return mvccIsHoldClock(in, mk, o->ts) && o->origin && !strcasecmp(o->origin, in ? mm_merge_rsi->mm_origin_id : server.mm_origin_id);
+}
+
+/* Return 1 if the key mk is on hold since the clock since on the peer (in) or on this node, and its value had no partial
+ * write that is newer than its full write then (mvccPartialHold()). */
+static int mmPartialHeldPlain(int in, sds mk, uint64_t since) {
+    return mvccIsHoldClock(in, mk, since);
 }
 
 /* The key mk has partial writes on one node of the merge (in: on the peer) that no log has any more. Return 1 if the
@@ -47107,6 +47336,7 @@ static void replicationMMSyncBeforeMergeDone(client *replica) {
  * A merge only takes newer values (LWW), so the syncs stop when all nodes have the same data. */
 static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
+    mvccHeldAnnounce(mm_merge_changes != 0);
     if (mm_merge_changes == 0) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
         return;

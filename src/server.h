@@ -2153,6 +2153,8 @@ typedef struct rdbSaveInfo {
     list *mm_gcorigins_aux;                        /* mm-gcorigins-N AUX values (sds): the origins of the GC marks. */
     list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
     list *mm_partial_aux;                          /* mm-partial-N AUX values (sds): the keys that can lack older writes (mvccPartialGet()). */
+    list *mm_held_aux;                             /* mm-held-N AUX values (sds): the keys on hold, each with the clock of its hold in its GC mark, or 0 (mvccHeldKeys()). */
+    int mm_held_known;                             /* There is an mm-held-set AUX value: a key that no mm-held-N has is not on hold. */
     int mm_away_elems;                             /* There is an mm-away-elems AUX value (replicationMMAwayElemsAux()). */
     int mm_away_ages;                              /* There is an mm-away-ages AUX value: the node uses the records of a forced GC (mvccAges). */
     uint64_t mm_away_ops_gone;                     /* Its clock: the newest partial write whose GC mark is gone. */

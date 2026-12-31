@@ -1589,6 +1589,12 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mm_partial_aux);
         rsi->mm_partial_aux = NULL;
     }
+    if (rsi->mm_held_aux) {
+        listSetFreeMethod(rsi->mm_held_aux, sdsfreeVoid);
+        listRelease(rsi->mm_held_aux);
+        rsi->mm_held_aux = NULL;
+    }
+    rsi->mm_held_known = 0;
     rsi->mm_removed_clock = 0;
     rsi->mm_away_elems = 0;
     rsi->mm_away_ages = 0;
@@ -4788,6 +4794,13 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             if (rsi->mm_partial_aux == NULL) rsi->mm_partial_aux = listCreate();
             listAddNodeTail(rsi->mm_partial_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-held-set")) {
+        if (rsi) rsi->mm_held_known = 1;
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-held-", 8)) {
+        if (rsi) {
+            if (rsi->mm_held_aux == NULL) rsi->mm_held_aux = listCreate();
+            listAddNodeTail(rsi->mm_held_aux, sdsdup(objectGetVal(auxval)));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-away-elems")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_away_list_sets) != C_OK) return -1;

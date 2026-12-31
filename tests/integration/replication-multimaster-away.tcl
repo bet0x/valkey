@@ -1450,6 +1450,133 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 }
 
+# A evicted a key before, so a partial write that makes a key gives it a state with the clock of the write. That clock is a
+# write and no hold: it stays in the GC mark when the key gets another state (here from a second eviction).
+mma_mesh 2 {mm-divergence-repair no} {
+    test "MM away: the clock of a partial write that made a key stays in the GC mark when the state of the key changes" {
+        lassign $nodes A P
+        $A set gone v
+        wait_for_condition 100 100 {[$P exists gone]} else {fail "P did not get the key"}
+        $A config set maxmemory-policy allkeys-random maxmemory 1
+        wait_for_condition 100 100 {[$A dbsize] == 0} else {fail "no eviction"}
+        $A config set maxmemory 0
+        $A incrby cnt 7
+        $A hincrby hcnt f 7
+        wait_for_condition 100 100 {[$P get cnt] == 7 && [$P hget hcnt f] == 7} else {fail "P did not get the writes"}
+        mm_net_cut $net {0} {1} reject
+        foreach n $nodes {$n config set multi-master-ops-keep-memory 0 mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $A mm_ops_entries] == 0} else {fail "[status $A mm_ops_entries] entries"}
+        $A config set mvcc-tombstone-max-age 86400
+        foreach k {cnt hcnt} {
+            set clock($k) [dict get [$A multimaster keyinfo $k] partial_clock]
+            assert_match "*$clock($k)*" [$A debug mm-gc-mark $k]
+        }
+        assert_equal 0 [status $A mm_partial_held]
+        $A config set maxmemory 1
+        wait_for_condition 100 100 {[$A dbsize] == 0} else {fail "no second eviction"}
+        foreach k {cnt hcnt} {
+            assert_morethan [dict get [$A multimaster keyinfo $k] partial_clock] $clock($k)
+            assert_match "*$clock($k)*" [$A debug mm-gc-mark $k]
+        }
+    }
+}
+
+# C and P are together, and P relays the overwrites of A to C, so C has the exact value. A puts the keys on hold in its merge
+# with P, and P never gets the clock of that hold (no heartbeats of A). A gets RDBs with all keys (mm-merge-cover-off).
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: the end of the hold of a key leaves no clock that looks like a write" {
+        lassign $nodes A P C
+        $A debug mm-merge-cover-off 1
+        $A set hs 1
+        $A hset hh f 1
+        $A hset srch f 100
+        $C incrby hs 2
+        $C hincrby hh f 2
+        mma_wait_settled $nodes
+        mm_net_cut $net {0} {1 2} reject
+        wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+        $A config set rreplay-pending-max-entries 10000 repl-backlog-size 10mb
+        $A set hs 100
+        $A copy srch hh replace
+        after 50
+        $C incrby hs 5
+        $C hincrby hh f 5
+        wait_for_condition 100 100 {[$P get hs] == 8 && [$P hget hh f] == 8} else {fail "P did not get the writes of C"}
+        foreach n [list $A $P] {$n config set multi-master-ops-keep-memory 0 mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries"}
+        $P config set mvcc-tombstone-max-age 86400
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $C set padc $pad
+            $P set padp $pad
+        }
+        wait_for_condition 100 100 {[$P exists padc]} else {fail "P did not get the last write of C"}
+        $A debug mm-heartbeat-off 1
+        $A config set mm-divergence-repair yes
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 3000 10 {[status $A mm_partial_held] == 2} else {fail "no hold"}
+        mm_net_cut $net {0} {1 2} reject
+        # The keys stay on hold in an RDB, in an AOF with and without a preamble, on a plain replica, and in a merge with a node
+        # that does not have them.
+        set marks [list [$A debug mm-gc-mark hs] [$A debug mm-gc-mark hh]]
+        $A debug reload
+        assert_equal [list 2 $marks] [list [status $A mm_partial_held] [list [$A debug mm-gc-mark hs] [$A debug mm-gc-mark hh]]]
+        foreach preamble {yes no} {
+            $A config set aof-use-rdb-preamble $preamble appendonly yes
+            waitForBgrewriteaof $A
+            $A debug loadaof
+            assert_equal [list 2 $marks] [list [status $A mm_partial_held] [list [$A debug mm-gc-mark hs] [$A debug mm-gc-mark hh]]]
+            $A config set appendonly no
+        }
+        start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+            set D [srv 0 client]
+            $A replicaof add [srv 0 host] [srv 0 port]
+            wait_for_condition 200 100 {[regexp {sync_full:([0-9]+)} [$D info stats] -> n] && $n > 0 && [status $A master_link_status] eq {up}} else {fail "A did not merge from the empty node"}
+            assert_equal 2 [status $A mm_partial_held]
+            $A replicaof remove [srv 0 host] [srv 0 port]
+        }
+        start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+            set R [srv 0 client]
+            $R replicaof [srv -3 host] [srv -3 port]
+            wait_for_condition 200 100 {[status $R master_link_status] eq {up}} else {fail "no sync of the plain replica"}
+            assert_equal [list 2 $marks] [list [status $R mm_partial_held] [list [$R debug mm-gc-mark hs] [$R debug mm-gc-mark hh]]]
+        }
+        # P and C merge, then A and C.
+        foreach n [list $P $C] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[$P get hs] == 105 && [$P hget hh f] == 105} else {fail "P did not get the value of C"}
+        # A continues the stream of C only after a merge (C asks A for no merge here).
+        mm_net_cut $net {1} {2} reject
+        $C debug mm-repair-request-off 1
+        set switch "replica [join [mm_net_addr $net 0] :] after its primary switch"
+        set switches [count_log_message 0 $switch]
+        $A debug mm-heartbeat-off 0
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 2] src]"
+        mm_net_control [lindex $net 2] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 300 100 {[$A get hs] == 105 && [$A hget hh f] == 105} else {fail "A did not get the value of C"}
+        assert_equal $switches [count_log_message 0 $switch]
+        $C debug mm-repair-request-off 0
+        assert_no_match "*[status $A mm_origin_id]*" [$A debug mm-gc-mark hs]
+        assert_no_match "*[status $A mm_origin_id]*" [$A debug mm-gc-mark hh]
+        # P never had the clock of the hold. Its new writes leave its log.
+        $P incrby hs 7
+        $P hincrby hh f 7
+        $P config set mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries"}
+        for {set i 0} {$i < 60} {incr i} {$P set padp $i}
+        $A debug mm-heartbeat-off 1
+        mm_net_cut $net {0} {2} reject
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 200 100 {[$P get hs] == [$A get hs] && [$P hget hh f] == [$A hget hh f] && [$A get hs] != 105} else {fail "no convergence of A and P"}
+        $A debug mm-heartbeat-off 0
+        mm_net_heal $net
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {list [$n get hs] [$n hget hh f]}]] eq {{112 112}}} else {fail "lost"}
+        assert_equal {0 0 0} [lmap n $nodes {status $n mm_ops_late_lost}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
 # P loses the DEL and its own newer partial write in a crash: it saved its RDB before the DEL came. The partial write made
 # the key again on A, and the GC of A removed the tombstone, so the key has no clock there. The old value of P must not win.
 foreach first {P A} {
