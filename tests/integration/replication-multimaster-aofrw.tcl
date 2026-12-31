@@ -240,8 +240,6 @@ start_server [list overrides $mmw_overrides] {
         r flushall
         mmw_fill r 20
         wait_for_condition 100 100 {[s mm_aof_forkless_rewrites] == $rewrites + 2} else {fail "the rewrite does not start again"}
-        r debug mm-snapshot resume
-        r debug mm-snapshot pause ops 0
         r flushall
         mmw_fill r 20
         wait_for_condition 100 100 {[s total_forks] == $forks + 1} else {fail "no fork"}

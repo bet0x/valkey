@@ -239,8 +239,9 @@ start_server [list tags {"repl external:skip"} overrides $mmfl_options] {
         r config set rdb-key-save-delay 0
         $peer close
         r set after 1
-        r bgsave
+        catch {r bgsave}
         mmfl_save_end r
+        assert_equal ok [status r rdb_last_bgsave_status]
     }
 
     test {MM forkless: a late write during a save makes no record for a receiver that does not exist} {
