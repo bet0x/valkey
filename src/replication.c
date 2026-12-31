@@ -4413,6 +4413,9 @@ static void mmFuncGc(uint64_t cutoff);
 static void mvccResetSlotFlushClocks(void);
 static int mvccTieBreakEqual(const char *a, const char *b);
 static void replicationMMBeforeMerge(void);
+static void mmMergeUnshownNote(void);
+static void mmOldReplidAdd(void);
+static int mmReplicaLacksMerge(client *c);
 static void replicationMMAfterMerge(void);
 static void replicationMMReplicaFollows(client *replica);
 static int replicationMMKeptReplicaMatch(client *c, const char *replid, long long psync_offset);
@@ -42956,6 +42959,7 @@ static void replicationMMBeforeMerge(void) {
     mvccMergeDiscardPending();
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
+    mmMergeUnshownNote();
     mm_merge_sender[0] = '\0';
     mvcc_merge_peer_floor = 0;
     server.mm_merging++;
@@ -43488,10 +43492,11 @@ sds replicationMMMergeCover(const char *host, int port) {
 }
 
 /* Note the data covers of a replica that sent PSYNC ... MM-COVER <progress> and needs a full sync. Only with the EOF
- * capa: a filtered RDB goes only to a socket, never to the RDB file of this node. */
+ * capa: a filtered RDB goes only to a socket, never to the RDB file of this node. Not after a merge that changed data which
+ * the frames do not show (mmReplicaLacksMerge()): the covers do not show that the replica lacks it. */
 void replicationMMNoteMergeCover(client *c) {
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
-    if (!(c->repl_data->replica_capa & REPLICA_CAPA_EOF)) return;
+    if (!(c->repl_data->replica_capa & REPLICA_CAPA_EOF) || mmReplicaLacksMerge(c)) return;
     for (int j = 3; j + 1 < c->argc; j++) {
         if (strcasecmp(objectGetVal(c->argv[j]), "mm-cover")) continue;
         sdsfree(c->repl_data->mm_merge_cover);
@@ -46090,6 +46095,39 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
     return 0;
 }
 
+/* The last replication IDs of this node before a merge changed them. stale: after the time of the ID, a merge changed data
+ * that the frames do not show (mm_merge_unshown). */
+#define MM_OLD_REPLIDS 16
+static struct {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    int stale;
+} mm_old_replids[MM_OLD_REPLIDS];
+static int mm_old_replids_next = 0;
+static int mm_merge_unshown = 0;
+
+/* A merge starts. Its changes can be more than lost frames if this node has a divergence with an origin, or a key that can
+ * lack older writes (a write in doubt). */
+static void mmMergeUnshownNote(void) {
+    mm_merge_unshown = replicationMMDivergedOrigins() || (mvcc_partial && dictSize(mvcc_partial));
+}
+
+/* A merge changed the data, and this node gets a new replication ID in place of server.replid. */
+static void mmOldReplidAdd(void) {
+    memcpy(mm_old_replids[mm_old_replids_next].id, server.replid, sizeof(mm_old_replids[0].id));
+    mm_old_replids[mm_old_replids_next].stale = 0;
+    mm_old_replids_next = (mm_old_replids_next + 1) % MM_OLD_REPLIDS;
+    for (int i = 0; i < MM_OLD_REPLIDS && mm_merge_unshown; i++) mm_old_replids[i].stale = 1;
+}
+
+/* Return 1 if the replica c asks to continue the stream of this node from before a merge that changed data which the frames
+ * do not show: the replica can have each frame and still have the old data. It needs a full sync with all keys. */
+static int mmReplicaLacksMerge(client *c) {
+    if (c->argc < 2) return 0;
+    for (int i = 0; i < MM_OLD_REPLIDS; i++)
+        if (mm_old_replids[i].stale && !strcasecmp(objectGetVal(c->argv[1]), mm_old_replids[i].id)) return 1;
+    return 0;
+}
+
 /* PSYNC of replica c that this node cannot continue (another replication ID, or an offset that the backlog does not
  * have), with MM-SWITCH <progress>: the replica made this node its new primary. Find the last position of the stream
  * (mmSwitchPoint) for which the replica has all frames of each origin that are in the data of this node before it.
@@ -46102,6 +46140,7 @@ static int replicationMMSwitchFind(client *c, long long *offset, int *db) {
     mmPsyncDataTags(c);
     if (((char *)objectGetVal(c->argv[1]))[0] == '?') return 0;
     const char *why = mmSwitchBlocked();
+    if (why == NULL && mmReplicaLacksMerge(c)) why = "a merge repaired data of this node after the replica followed it, and the frames do not show these changes";
     int count = 0;
     sds *entries = NULL;
     mmSwitchPoint *found = NULL;
@@ -46350,6 +46389,7 @@ static void replicationMMAfterMerge(void) {
     mmUpstreamRemovedMerged(mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host,
                             mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port, mm_merge_sender);
     mmMergePushPeers();
+    mmOldReplidAdd();
     changeReplicationId();
     clearReplicationId2();
     aofMarkReplOffsetDiverged();

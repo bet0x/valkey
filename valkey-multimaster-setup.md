@@ -2322,6 +2322,8 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     - the new primary merges or runs its restart repair
     - `multi-master-no-forward yes`
     - a repair sync
+    - a merge changed the data of the new primary after the node followed it, and that primary had a divergence or a write in
+      doubt: the frames do not show these changes, so this sync has all keys (no filter by the data cover)
     - a restart repair of the node
     - a node that had no primary (`REPLICAOF NO ONE`, then `REPLICAOF`)
     - cluster mode

@@ -995,6 +995,8 @@ proc mma_doubt_add {n type k} {
 # deletes and the overwrites of the other node come after it, and they are older. The GC of the other node removed their
 # clocks, so after the heal only the returning node could have the clock of a delete. multi-master-ops-keep-memory 0: the GC
 # keeps no partial write for the peer, as above the limit.
+# Only P asks for the repairs. R has P as its only upstream, and it has all frames and the same doubts: it must get the
+# repaired data of P with a full sync after the merge of P, not only from one more repair.
 if {[mm_net_supported]} {
 start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes}} {
 mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
@@ -1042,6 +1044,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
         $A set last a
         $P set lastp p
+        $A config set mm-divergence-repair no
         mm_net_heal $net
         wait_for_condition 300 100 {[$P get last] eq {a} && [$A get lastp] eq {p}} else {fail "no frames after the cut"}
         foreach type {str hash zset} {assert_equal 0 [$P exists seen:$type]}
@@ -1069,6 +1072,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         set repairs [lmap n $nodes {status $n mm_divergence_repairs}]
         set doubts [status $P mm_ops_in_doubt]
         wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "the replica has other data than its primary"}
+        assert_equal 0 [count_log_message [expr {-$size}] "for the repair of a divergence starts"]
         after 6000
         assert_equal $repairs [lmap n $nodes {status $n mm_divergence_repairs}]
         assert_equal $doubts [status $P mm_ops_in_doubt]
