@@ -3804,3 +3804,74 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         close $reader
     }
 }
+
+# C has the primary A, and gets the data of B with a merge session. A background thread of C receives the RDB of the
+# session to a temporary file. In each case the session ends while the thread runs: the file goes away, the event loop
+# of C does not wait for the thread, and a later session merges the data. Cases:
+# - full: the disk is full (DEBUG MM-SESSION-DISK)
+# - off: multi-master goes off. REPLICAOF REMOVE before it does not stop the session: B still has a link to C
+# - stuck: multi-master goes off while a write to the disk does not end
+# - timeout: B sends no more data for repl-timeout
+foreach {case error} {
+    full "cannot write the RDB: No space left on device"
+    off "multi-master is not active on this node now"
+    stuck "multi-master is not active on this node now"
+    timeout "timeout"
+} {
+set overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rdbcompression no repl-ping-replica-period 1}
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list overrides $overrides] {
+start_server [list overrides $overrides] {
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set pattern [file join [lindex [$C config get dir] 1] temp-mm-merge-*.rdb]
+
+    test "MM merge: a merge session that ends while a background thread writes its RDB leaves no file and does not stop the node ($case)" {
+        $C replicaof [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $C master_link_status] eq {up}} else {fail "C did not sync with A"}
+        $B debug populate 3000 peer 1000
+        if {$case in {off timeout}} {$B config set rdb-key-save-delay 5000}
+        if {$case eq {full}} {assert_equal OK [$C debug mm-session-disk 1000000 0]}
+        if {$case eq {stuck}} {assert_equal OK [$C debug mm-session-disk 1000000 8000]}
+        if {$case eq {timeout}} {$C config set repl-timeout 3}
+        $C replicaof add [srv -1 host] [srv -1 port]
+        $B replicaof add [srv 0 host] [srv 0 port]
+        if {$case ne {full}} {
+            wait_for_condition 400 25 {
+                [llength [set files [glob -nocomplain $pattern]]] == 1 && ![catch {file size [lindex $files 0]} size] && $size > 0
+            } else {
+                fail "C does not write the RDB of a session: [$C info multimaster]"
+            }
+        }
+        if {$case eq {off}} {
+            $C replicaof remove [srv -1 host] [srv -1 port]
+            after 1500
+            assert_equal {1 0 0} [lmap text {"receiving the RDB" "failed (transfer)" "MM merge from peer .*: received"} {count_log_message 0 $text}]
+            assert_equal $files [glob -nocomplain $pattern]
+        }
+        if {$case eq {timeout}} {pause_process [srv -1 pid]}
+        set start [clock milliseconds]
+        if {$case in {off stuck}} {$C config set multi-master no}
+        wait_for_log_messages 0 [list "*MM merge from peer*failed (transfer): $error*"] 0 200 50
+        assert_equal {} [glob -nocomplain $pattern]
+        assert_equal PONG [$C ping]
+        if {$case eq {stuck}} {assert_lessthan [expr {[clock milliseconds] - $start}] 5000}
+
+        if {$case eq {timeout}} {
+            $C config set repl-timeout 60
+            resume_process [srv -1 pid]
+        }
+        $B config set rdb-key-save-delay 0
+        if {$case in {off stuck}} {$C config set multi-master yes}
+        wait_for_condition 400 100 {
+            [$C dbsize] == 3000 && [glob -nocomplain $pattern] eq {} && [status $C mm_repair_queue] == 0
+        } else {
+            fail "a later session did not merge the data of B: [$C dbsize] [glob -nocomplain $pattern] [$C info multimaster]"
+        }
+        assert_equal [srv -2 port] [status $C master_port]
+        assert_equal 1 [count_log_message 0 "failed (transfer)"]
+    }
+}
+}
+}
+}

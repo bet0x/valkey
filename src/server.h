@@ -3234,6 +3234,8 @@ struct valkeyServer {
     int debug_mm_merged_lose;
     /* Multi-master debug config: this many merge sessions of this node fail when the RDB transfer starts. */
     int debug_mm_session_fail;
+    long long debug_mm_session_disk_bytes; /* DEBUG MM-SESSION-DISK: the next merge session cannot write more to its file. */
+    int debug_mm_session_disk_ms;          /* The time of the write that fails. */
     /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF and no merge session on
      * a two-way link, and refuse REPLCONF mm-repair-request as an unknown option. 2: also refuse REPLCONF mm-first-contact. */
     int debug_mm_repair_request_off;
@@ -4664,6 +4666,8 @@ ssize_t replDecodeToQueryBuf(client *primary, const void *wire_buf, size_t wire_
 bool replStreamHasPendingDecode(void);
 void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, compressionAlgo target_algo);
 void replicationMMRdbCheckRun(void *check);
+void replicationMMReceiveRun(void *receive);
+void replicationMMReceiveCron(void);
 sds replicationSendAuth(connection *conn, const char *user, size_t user_len, const char *pass, size_t pass_len);
 sds receiveSynchronousResponse(connection *conn);
 ConnectionType *connTypeOfReplication(void);

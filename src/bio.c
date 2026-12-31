@@ -85,12 +85,14 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_TLS_RELOAD] = 4, /* only used when BUILD_TLS=yes */
     [BIO_CLUSTER_SAVE] = 5,
     [BIO_MM_RDB_CHECK] = 4,
+    [BIO_MM_RECEIVE] = 6, /* on_demand: the thread starts with the first job. */
 };
 
 typedef struct {
     const char *const bio_worker_title;
     pthread_t bio_thread_id;
     mutexQueue *bio_jobs;
+    int on_demand; /* bioInit() does not start the thread: a node without multi-master has no thread for it. */
 } bio_worker_data;
 
 static bio_worker_data bio_workers[] = {
@@ -100,6 +102,7 @@ static bio_worker_data bio_workers[] = {
     {"bio_rdb_save"},
     {"bio_tls_reload"}, /* only used when BUILD_TLS=yes */
     {"bio_cluster_config_save"},
+    {.bio_worker_title = "bio_mm_receive", .on_demand = 1},
 };
 static const bio_worker_data *const bio_worker_end = bio_workers + (sizeof bio_workers / sizeof *bio_workers);
 
@@ -167,6 +170,11 @@ typedef union bio_job {
         int type;
         void *check; /* The check, see replicationMMRdbCheckRun(). */
     } mm_rdb_check_args;
+
+    struct {
+        int type;
+        void *receive; /* The transfer, see replicationMMReceiveRun(). */
+    } mm_receive_args;
 } bio_job;
 
 void *bioProcessBackgroundJobs(void *arg);
@@ -194,6 +202,7 @@ void bioInit(void) {
      * function accepts in order to pass a pointer to the data that the
      * thread is responsible for. */
     for (bio_worker_data *bwd = bio_workers; bwd != bio_worker_end; ++bwd) {
+        if (bwd->on_demand) continue;
         int err = pthread_create(&bwd->bio_thread_id, &attr, bioProcessBackgroundJobs, (void *)bwd);
         if (err) {
             serverLog(LL_WARNING, "Fatal: Can't initialize Background Jobs. Error message: %s", strerror(err));
@@ -340,6 +349,27 @@ void bioCreateMMRdbCheckJob(void *check) {
     bioSubmitJob(BIO_MM_RDB_CHECK, job);
 }
 
+/* The transfer has its own worker, because it can take minutes: the full sync from the primary (BIO_RDB_SAVE) and the
+ * other jobs do not wait for it. The first job starts the thread. Return 0, or the error number if the thread cannot
+ * start. */
+int bioCreateMMReceiveJob(void *receive) {
+    bio_worker_data *bwd = &bio_workers[bio_job_to_worker[BIO_MM_RECEIVE]];
+    if (!bwd->bio_thread_id) {
+        pthread_attr_t attr;
+        serverInitThreadAttribute(&attr);
+        int err = pthread_create(&bwd->bio_thread_id, &attr, bioProcessBackgroundJobs, bwd);
+        pthread_attr_destroy(&attr);
+        if (err) {
+            bwd->bio_thread_id = 0;
+            return err;
+        }
+    }
+    bio_job *job = allocBioJob(0);
+    job->mm_receive_args.receive = receive;
+    bioSubmitJob(BIO_MM_RECEIVE, job);
+    return 0;
+}
+
 #define CONFIG_SAVE_LOG_ERROR_RATE 30 /* Seconds between errors logging. */
 void *bioProcessBackgroundJobs(void *arg) {
     bio_worker_data *const bwd = arg;
@@ -421,6 +451,8 @@ void *bioProcessBackgroundJobs(void *arg) {
 #endif
         } else if (job_type == BIO_MM_RDB_CHECK) {
             replicationMMRdbCheckRun(job->mm_rdb_check_args.check);
+        } else if (job_type == BIO_MM_RECEIVE) {
+            replicationMMReceiveRun(job->mm_receive_args.receive);
         } else if (job_type == BIO_CLUSTER_SAVE) {
             static time_t last_save_error_log = 0;
             if (clusterSaveConfigFromBio(job->cluster_save_args.content, job->cluster_save_args.do_fsync) == C_ERR) {

@@ -557,6 +557,12 @@ The log of A shows "has this node as upstream and lost frames for this node. A m
 text has " on a one-way link" when A does not have B as upstream. It has "asks for a merge after a restart" in step 2.
 The log of A also shows "MM merge from peer ... completed: its lost frames are repaired".
 
+A background thread writes the RDB of a merge session to the file `temp-mm-merge-<pid>.<ms>.rdb` in `dir`. So a slow disk
+does not stop the clients of the node in the transfer. The node removes the file after the merge, and at once when the
+session fails. With a full disk, the log shows "failed (transfer): cannot write the RDB: No space left on device". The
+node keeps its data and starts a new session. `CONFIG SET multi-master no` stops a running session. `REPLICAOF REMOVE`
+does not stop it: the merge completes.
+
 The data covers of A filter the session RDB, as they filtered the full sync with merge of the repair request. The
 session RDB also carries the replay ids that B processed (`mm-seen`). Thus A does not apply a frame of B two times if
 that frame comes on the forward link after the merge. The frames of B after the snapshot come on the forward link. If A

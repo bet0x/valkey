@@ -37075,9 +37075,34 @@ void replicationMMRdbCheckRun(void *arg) {
         mmRdbCheckFree(check);
 }
 
+/* The transfer of the RDB of a merge session in a background thread (replicationMMReceiveRun()). The main thread fills it
+ * and gives the connection to the thread. The connection comes back when done is 1, and only the main thread closes it and
+ * frees the transfer. A session that ends before sets stop and does not wait for the thread, which can be in a write to a
+ * slow disk: the transfer goes to mm_receives_left until done is 1 (mmReceiveStop(), mmReceiveReap()). */
+typedef struct mmReceive {
+    connection *conn;
+    _Atomic int sock; /* The socket, or -1. The first thread that changes it to -1 can use it, as replica_bio_save_fd. */
+    int fd;           /* The temporary file. The thread closes it. */
+    sds head;         /* The payload bytes that came with the length of the RDB. */
+    long long size;   /* The length of the RDB, or 0 with eofmark. */
+    int usemark;
+    char eofmark[RDB_EOF_MARK_SIZE];
+    _Atomic int stop;
+    _Atomic int done;
+    _Atomic time_t lastio;
+    _Atomic long long received; /* Bytes from the socket. */
+    _Atomic long long written;  /* Bytes in the file. */
+    long long counted;          /* The part of received in the statistics (main thread). */
+    long long debug_disk_bytes; /* DEBUG MM-SESSION-DISK: the write after these bytes fails, 0 = off. */
+    int debug_disk_ms;          /* The time of that write. */
+    char err[256];              /* The error, or an empty string if the file is complete. */
+} mmReceive;
+
+static list *mm_receives_left = NULL;
+
 /* A merge session from a peer node: an rdb-only replica connection (REPLCONF mm-merge, then SYNC) that writes the RDB of
- * the peer to a temporary file. The cron merges the file into the local data with LWW, with only the keys of the slots
- * of this node. One session at a time, for the first request of the repair queue. */
+ * the peer to a temporary file, in a background thread (mmReceive). The cron merges the file into the local data with LWW,
+ * with only the keys of the slots of this node. One session at a time, for the first request of the repair queue. */
 typedef struct mmMergeSession {
     sds host;
     int port;
@@ -37095,7 +37120,7 @@ typedef struct mmMergeSession {
     long long done;
     int usemark;
     char eofmark[RDB_EOF_MARK_SIZE];
-    char lastbytes[RDB_EOF_MARK_SIZE];
+    mmReceive *receive; /* The transfer in the background thread, or NULL. It has conn and fd then. */
     time_t lastio;
     long long connect_ms; /* Monotonic ms when the connect started. */
     unsigned long long dlost_seq; /* mm_dlost_seq when the session sent the data covers of this node (mmDataLostMerged()). */
@@ -37124,10 +37149,51 @@ static int mmMergeSessionRunsFor(const char *host, int port) {
     return mm_merge != NULL && mm_merge->port == port && !strcasecmp(mm_merge->host, host);
 }
 
+static void mmReceiveCount(mmReceive *r) {
+    long long received = atomic_load_explicit(&r->received, memory_order_relaxed);
+    server.stat_net_repl_input_bytes += received - r->counted;
+    r->counted = received;
+}
+
+/* Free a transfer that the thread gave back (done is 1). */
+static void mmReceiveFree(mmReceive *r) {
+    mmReceiveCount(r);
+    connClose(r->conn);
+    sdsfree(r->head);
+    zfree(r);
+}
+
+/* Free the transfers of ended sessions that the thread gave back. */
+static void mmReceiveReap(void) {
+    if (mm_receives_left == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_receives_left, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmReceive *r = listNodeValue(ln);
+        if (!atomic_load_explicit(&r->done, memory_order_acquire)) continue;
+        mmReceiveFree(r);
+        listDelNode(mm_receives_left, ln);
+    }
+}
+
+/* The session of the transfer ended. A blocked read of the thread stops at once, because its socket is shut down. */
+static void mmReceiveStop(mmReceive *r) {
+    atomic_store_explicit(&r->stop, 1, memory_order_release);
+    int sock = atomic_exchange_explicit(&r->sock, -1, memory_order_acq_rel);
+    if (sock != -1) shutdown(sock, SHUT_RDWR);
+    if (mm_receives_left == NULL) mm_receives_left = listCreate();
+    listAddNodeTail(mm_receives_left, r);
+    mmReceiveReap();
+}
+
+/* The temporary file goes away at once, also when the background thread still writes it: the disk space is free when the
+ * thread closes it. */
 static void mmMergeSessionFree(void) {
     mmMergeSession *s = mm_merge;
     if (s == NULL) return;
     mm_merge = NULL;
+    if (s->receive) mmReceiveStop(s->receive);
     if (s->check && atomic_exchange_explicit(&s->check->state, MM_RDB_CHECK_LEFT, memory_order_acq_rel) != MM_RDB_CHECK_RUNS)
         mmRdbCheckFree(s->check);
     if (s->conn) connClose(s->conn);
@@ -37220,32 +37286,6 @@ static void mmMergeSessionDone(const char *host, int port) {
     }
 }
 
-/* Write payload bytes to the temporary file. Return 1 when the RDB is complete, 0 if more bytes are necessary, -1 on
- * error (the session is freed). */
-static int mmMergeSessionPayload(const char *buf, size_t len) {
-    mmMergeSession *s = mm_merge;
-    if (!s->usemark && s->done + (long long)len > s->size) len = (size_t)(s->size - s->done);
-    if (len > 0 && write(s->fd, buf, len) != (ssize_t)len) {
-        mmMergeSessionFail(strerror(errno));
-        return -1;
-    }
-    s->done += len;
-    if (!s->usemark) return s->done == s->size;
-    if (len >= RDB_EOF_MARK_SIZE) {
-        memcpy(s->lastbytes, buf + len - RDB_EOF_MARK_SIZE, RDB_EOF_MARK_SIZE);
-    } else {
-        memmove(s->lastbytes, s->lastbytes + len, RDB_EOF_MARK_SIZE - len);
-        memcpy(s->lastbytes + RDB_EOF_MARK_SIZE - len, buf, len);
-    }
-    if (s->done < RDB_EOF_MARK_SIZE || memcmp(s->lastbytes, s->eofmark, RDB_EOF_MARK_SIZE)) return 0;
-    if (ftruncate(s->fd, s->done - RDB_EOF_MARK_SIZE) == -1) {
-        mmMergeSessionFail(strerror(errno));
-        return -1;
-    }
-    s->done -= RDB_EOF_MARK_SIZE;
-    return 1;
-}
-
 /* One reply line before the RDB: a status reply for AUTH and REPLCONF (then send SYNC: the peer refuses SYNC while a reply
  * waits in its output buffer), then empty lines (keepalive) and the length of the RDB ("$<length>" or "$EOF:<mark>").
  * Return C_ERR if the session failed. */
@@ -37284,7 +37324,6 @@ static int mmMergeSessionLine(const char *line, size_t len) {
     if (len >= 5 + RDB_EOF_MARK_SIZE && !strncmp(line + 1, "EOF:", 4)) {
         s->usemark = 1;
         memcpy(s->eofmark, line + 5, RDB_EOF_MARK_SIZE);
-        memset(s->lastbytes, 0, RDB_EOF_MARK_SIZE);
         s->size = 0;
     } else if (!string2ll(line + 1, len - 1, &s->size) || s->size <= 0) {
         mmMergeSessionFail("the length of the RDB is not valid");
@@ -37301,8 +37340,10 @@ static int mmMergeSessionLine(const char *line, size_t len) {
     return C_OK;
 }
 
-/* Read the replies and the RDB of the peer. The complete file gets no fsync: the merge reads it and then removes it, and
- * an fsync of a large file in the event loop can take seconds. */
+/* Read the replies of the peer. After the length of the RDB, the connection has no read handler: the next
+ * replicationMMReceiveCron() gives it to the background thread. Not here, because the event handler of the connection
+ * uses it after this function (TLS). The buffer holds a complete TLS record, so no data of the RDB waits in the TLS layer
+ * of the main thread. */
 static void mmMergeSessionReadHandler(connection *conn) {
     UNUSED(conn);
     mmMergeSession *s = mm_merge;
@@ -37315,31 +37356,70 @@ static void mmMergeSessionReadHandler(connection *conn) {
     }
     s->lastio = server.unixtime;
     server.stat_net_repl_input_bytes += nread;
-    int complete = 0;
-    if (s->state == MM_MERGE_TRANSFER) {
-        complete = mmMergeSessionPayload(buf, nread);
-    } else {
-        s->rbuf = sdscatlen(s->rbuf, buf, nread);
-        char *nl;
-        while (s->state != MM_MERGE_TRANSFER && (nl = memchr(s->rbuf, '\n', sdslen(s->rbuf))) != NULL) {
-            size_t consumed = nl - s->rbuf + 1;
-            size_t len = nl - s->rbuf;
-            if (len > 0 && s->rbuf[len - 1] == '\r') len--;
-            if (mmMergeSessionLine(s->rbuf, len) != C_OK) return;
-            sdsrange(s->rbuf, consumed, -1);
-        }
-        if (s->state != MM_MERGE_TRANSFER && sdslen(s->rbuf) > PROTO_INLINE_MAX_SIZE) {
-            mmMergeSessionFail("the reply is too long");
-            return;
-        }
-        if (s->state == MM_MERGE_TRANSFER && sdslen(s->rbuf) > 0) complete = mmMergeSessionPayload(s->rbuf, sdslen(s->rbuf));
-        if (mm_merge) sdsclear(s->rbuf);
+    s->rbuf = sdscatlen(s->rbuf, buf, nread);
+    char *nl;
+    while (s->state != MM_MERGE_TRANSFER && (nl = memchr(s->rbuf, '\n', sdslen(s->rbuf))) != NULL) {
+        size_t consumed = nl - s->rbuf + 1;
+        size_t len = nl - s->rbuf;
+        if (len > 0 && s->rbuf[len - 1] == '\r') len--;
+        if (mmMergeSessionLine(s->rbuf, len) != C_OK) return;
+        sdsrange(s->rbuf, consumed, -1);
     }
-    if (complete <= 0) return;
-    connClose(s->conn);
+    if (s->state == MM_MERGE_TRANSFER)
+        connSetReadHandler(s->conn, NULL);
+    else if (sdslen(s->rbuf) > PROTO_INLINE_MAX_SIZE)
+        mmMergeSessionFail("the reply is too long");
+}
+
+/* Give the connection, the file and the first bytes of the RDB to the background thread. */
+static void mmMergeSessionReceive(mmMergeSession *s) {
+    mmReceive *r = zcalloc(sizeof(*r));
+    r->conn = s->conn;
+    r->fd = s->fd;
+    r->head = s->rbuf;
+    r->size = s->size;
+    r->usemark = s->usemark;
+    memcpy(r->eofmark, s->eofmark, RDB_EOF_MARK_SIZE);
+    r->debug_disk_bytes = server.debug_mm_session_disk_bytes;
+    r->debug_disk_ms = server.debug_mm_session_disk_ms;
+    server.debug_mm_session_disk_bytes = 0;
+    atomic_init(&r->sock, s->conn->fd);
+    atomic_init(&r->lastio, server.unixtime);
+    int err = bioCreateMMReceiveJob(r);
+    if (err) {
+        zfree(r);
+        mmMergeSessionFail(strerror(err));
+        return;
+    }
+    s->receive = r;
     s->conn = NULL;
-    close(s->fd);
     s->fd = -1;
+    s->rbuf = sdsempty();
+}
+
+/* Each serverCron(): start the transfer of the RDB of the merge session in the background thread, and take its progress
+ * and its end. mmRepairCron() then loads the complete file. Also free the transfers of ended sessions, on a node that
+ * is not multi-master now too. */
+void replicationMMReceiveCron(void) {
+    mmReceiveReap();
+    mmMergeSession *s = mm_merge;
+    if (s == NULL || s->state != MM_MERGE_TRANSFER) return;
+    if (s->receive == NULL) {
+        mmMergeSessionReceive(s);
+        return;
+    }
+    mmReceive *r = s->receive;
+    int done = atomic_load_explicit(&r->done, memory_order_acquire);
+    s->done = atomic_load_explicit(&r->written, memory_order_relaxed);
+    s->lastio = atomic_load_explicit(&r->lastio, memory_order_relaxed);
+    mmReceiveCount(r);
+    if (!done) return;
+    if (r->err[0]) {
+        mmMergeSessionFail(r->err);
+        return;
+    }
+    s->receive = NULL;
+    mmReceiveFree(r);
     s->state = MM_MERGE_LOADING;
     serverLog(LL_NOTICE, "MM merge from peer %s:%d: received %lld bytes.", s->host, s->port, s->done);
 }
@@ -49467,6 +49547,35 @@ static int replicaRDBDiskWrite(void *ctx, const uint8_t *data, size_t len) {
     return C_OK;
 }
 
+static int replicaRDBTranscode(void *ctx, const uint8_t *data, size_t len) {
+    return rdbTranscoderWrite(ctx, data, len);
+}
+
+/* Persist received bytes of an RDB with an EOF mark. Hold back the trailing
+ * RDB_EOF_MARK_SIZE bytes so the $EOF mark is never persisted: write only the
+ * bytes that scroll out of the trailing window and keep the newest
+ * RDB_EOF_MARK_SIZE in lastbytes, which doubles as the EOF detection window.
+ * A partial window can't be the mark. Returns 1 when the window is the mark.
+ * Write errors are sticky in ctx. */
+static int replicaRDBWriteBeforeMark(const char *buf, size_t nread, const char *eofmark, char *lastbytes, size_t *lastbytes_len, streamWriterWriteFn write_cb, void *ctx) {
+    size_t total = *lastbytes_len + nread;
+    if (total <= RDB_EOF_MARK_SIZE) {
+        memcpy(lastbytes + *lastbytes_len, buf, nread);
+        *lastbytes_len = total;
+    } else {
+        size_t emit = total - RDB_EOF_MARK_SIZE;
+        size_t from_win = emit < *lastbytes_len ? emit : *lastbytes_len;
+        size_t from_buf = emit - from_win;
+        if (from_win) write_cb(ctx, (const uint8_t *)lastbytes, from_win);
+        if (from_buf) write_cb(ctx, (const uint8_t *)buf, from_buf);
+        size_t rem = *lastbytes_len - from_win;
+        if (rem) memmove(lastbytes, lastbytes + from_win, rem);
+        memcpy(lastbytes + rem, buf + from_buf, nread - from_buf);
+        *lastbytes_len = RDB_EOF_MARK_SIZE;
+    }
+    return *lastbytes_len == RDB_EOF_MARK_SIZE && memcmp(lastbytes, eofmark, RDB_EOF_MARK_SIZE) == 0;
+}
+
 /* Receive the full-sync RDB payload from the primary and write it to the
  * temporary RDB file, used when the replica loads via disk rather than diskless
  * load. This always runs in a BIO thread with the connection in blocking mode;
@@ -49583,31 +49692,12 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
         server.repl_transfer_lastio = server.unixtime;
         server.bio_repl_transfer_read += nread;
 
-        /* Persist the received body through the transcoder. When a mark is used,
-         * hold back the trailing RDB_EOF_MARK_SIZE bytes so the $EOF mark is never
-         * persisted: feed only the bytes that scroll out of the trailing window and
-         * keep the newest RDB_EOF_MARK_SIZE in lastbytes, which doubles as the EOF
-         * detection window. Size-framed transfers carry no mark, so everything is fed. */
+        /* Persist the received body through the transcoder. Size-framed transfers
+         * carry no mark, so everything is fed. */
         if (!usemark) {
             rdbTranscoderWrite(&transcoder, buf, nread);
         } else {
-            size_t total = lastbytes_len + (size_t)nread;
-            if (total <= RDB_EOF_MARK_SIZE) {
-                memcpy(lastbytes + lastbytes_len, buf, nread);
-                lastbytes_len = total;
-            } else {
-                size_t emit = total - RDB_EOF_MARK_SIZE;
-                size_t from_win = emit < lastbytes_len ? emit : lastbytes_len;
-                size_t from_buf = emit - from_win;
-                if (from_win) rdbTranscoderWrite(&transcoder, lastbytes, from_win);
-                if (from_buf) rdbTranscoderWrite(&transcoder, buf, from_buf);
-                size_t rem = lastbytes_len - from_win;
-                if (rem) memmove(lastbytes, lastbytes + from_win, rem);
-                memcpy(lastbytes + rem, buf + from_buf, (size_t)nread - from_buf);
-                lastbytes_len = RDB_EOF_MARK_SIZE;
-            }
-            /* A partial window can't be the mark, so gate on a full window. */
-            eof_reached = lastbytes_len == RDB_EOF_MARK_SIZE && memcmp(lastbytes, eofmark, RDB_EOF_MARK_SIZE) == 0;
+            eof_reached = replicaRDBWriteBeforeMark(buf, nread, eofmark, lastbytes, &lastbytes_len, replicaRDBTranscode, &transcoder);
         }
         /* Transcoder errors are sticky, so one check after the feed suffices. */
         if (transcoder.failed) {
@@ -49669,6 +49759,86 @@ done:
         replicaBioSaveServerLog(LL_NOTICE, "Done downloading RDB");
         atomic_store_explicit(&server.replica_bio_disk_save_state, REPL_BIO_DISK_SAVE_STATE_FINISHED, memory_order_release);
     }
+}
+
+/* The file of a merge session. A write error stays in err, and no write follows it. */
+typedef struct {
+    replicaRDBDiskWriteCtx disk;
+    int err;
+    mmReceive *receive;
+} mmReceiveFile;
+
+static int mmReceiveWrite(void *ctx, const uint8_t *data, size_t len) {
+    mmReceiveFile *file = ctx;
+    mmReceive *r = file->receive;
+    if (file->err) return C_ERR;
+    if (r->debug_disk_bytes && file->disk.written + (long long)len > r->debug_disk_bytes) {
+        usleep(r->debug_disk_ms * 1000);
+        file->err = ENOSPC;
+        return C_ERR;
+    }
+    errno = 0;
+    if (replicaRDBDiskWrite(&file->disk, data, len) == C_OK) return C_OK;
+    file->err = errno ? errno : ENOSPC;
+    return C_ERR;
+}
+
+/* The job of the background thread (BIO_MM_RECEIVE): receive the RDB of a merge session to its file, as
+ * replicaReceiveRDBFromPrimaryToDisk() does for a full sync, but with the bytes of the peer as they are: the file has one
+ * use, and the check before the load needs the checksum of the peer. The file gets a sync for each
+ * REPL_MAX_WRITTEN_BEFORE_FSYNC bytes, so the writes of the main thread (log, AOF) do not wait for a large amount of
+ * dirty pages, but no fsync at the end: the merge reads the file and removes it. */
+void replicationMMReceiveRun(void *arg) {
+    mmReceive *r = arg;
+    char buf[PROTO_IOBUF_LEN];
+    char lastbytes[RDB_EOF_MARK_SIZE];
+    size_t lastbytes_len = 0;
+    mmReceiveFile file = {.disk = {.fd = r->fd, .written = 0}, .err = 0, .receive = r};
+    off_t synced = 0;
+    long long payload = 0;
+    const char *data = r->head;
+    size_t len = sdslen(r->head);
+    int complete = 0;
+    connBlock(r->conn);
+    connRecvTimeout(r->conn, server.repl_syncio_timeout * 1000);
+    while (!atomic_load_explicit(&r->stop, memory_order_acquire)) {
+        if (!r->usemark && (long long)len > r->size - payload) len = (size_t)(r->size - payload);
+        if (len > 0) {
+            payload += len;
+            if (r->usemark)
+                complete = replicaRDBWriteBeforeMark(data, len, r->eofmark, lastbytes, &lastbytes_len, mmReceiveWrite, &file);
+            else
+                complete = mmReceiveWrite(&file, (const uint8_t *)data, len) == C_OK && payload == r->size;
+            if (file.err) {
+                snprintf(r->err, sizeof(r->err), "cannot write the RDB: %s", strerror(file.err));
+                break;
+            }
+            atomic_store_explicit(&r->written, (long long)file.disk.written, memory_order_relaxed);
+            if (complete) break;
+            if (file.disk.written >= synced + REPL_MAX_WRITTEN_BEFORE_FSYNC) {
+                rdb_fsync_range(r->fd, synced, file.disk.written - synced);
+                synced = file.disk.written;
+            }
+        }
+        len = 0;
+        errno = 0;
+        int nread = connRead(r->conn, buf, sizeof(buf));
+        if (nread <= 0) {
+            if (nread < 0 && connGetState(r->conn) == CONN_STATE_CONNECTED) continue;
+            snprintf(r->err, sizeof(r->err), "%s", nread == 0 ? "connection closed" : connGetLastError(r->conn));
+            break;
+        }
+        data = buf;
+        len = nread;
+        atomic_store_explicit(&r->lastio, server.unixtime, memory_order_relaxed);
+        atomic_fetch_add_explicit(&r->received, nread, memory_order_relaxed);
+    }
+    if (!complete && !r->err[0]) snprintf(r->err, sizeof(r->err), "stopped");
+    close(r->fd);
+    atomic_store_explicit(&r->sock, -1, memory_order_release);
+    connNonBlock(r->conn);
+    connRecvTimeout(r->conn, 0);
+    atomic_store_explicit(&r->done, 1, memory_order_release);
 }
 
 sds receiveSynchronousResponse(connection *conn) {

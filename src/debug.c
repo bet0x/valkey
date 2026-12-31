@@ -618,6 +618,9 @@ void debugCommand(client *c) {
             "    the link closes, as on a half-open link to a process that stopped. 0: off.",
             "MM-SESSION-FAIL <count>",
             "    Multi-master: the next <count> merge sessions of this node fail when the transfer of the RDB starts. 0: off.",
+            "MM-SESSION-DISK <bytes> <milliseconds>",
+            "    Multi-master: the next merge session of this node cannot write more than <bytes> to its file (a full disk). The",
+            "    write that fails takes <milliseconds> (a disk that does not answer). 0 bytes: off.",
             "MM-STREAM-DROP <count>",
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
             "    does not bring them), as a lost frame: from the first dropped frame on, the stream of the primary raises no data",
@@ -958,6 +961,17 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_mm_session_fail = (int)count;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-session-disk") && c->argc == 4) {
+        long long bytes, ms;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &bytes, NULL) != C_OK) return;
+        if (getLongLongFromObjectOrReply(c, c->argv[3], &ms, NULL) != C_OK) return;
+        if (bytes < 0 || ms < 0 || ms > 60000) {
+            addReplyError(c, "The bytes must be 0 or more, and the time from 0 to 60000 ms");
+            return;
+        }
+        server.debug_mm_session_disk_bytes = bytes;
+        server.debug_mm_session_disk_ms = (int)ms;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-cover-off") && c->argc == 3) {
         server.debug_mm_merge_cover_off = atoi(objectGetVal(c->argv[2])) != 0;

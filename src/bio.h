@@ -46,6 +46,7 @@ void bioCreateTlsReloadJob(void);
 void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff);
 void bioCreateClusterConfigSaveJob(sds content, bool do_fsync);
 void bioCreateMMRdbCheckJob(void *check);
+int bioCreateMMReceiveJob(void *receive);
 int inBioThread(void);
 
 /* Background job opcodes */
@@ -58,6 +59,7 @@ enum {
     BIO_TLS_RELOAD,     /* Deferred TLS reload. */
     BIO_CLUSTER_SAVE,   /* Deferred cluster config file save and fsync. */
     BIO_MM_RDB_CHECK,   /* Multi-master: check of the RDB file of a merge session. */
+    BIO_MM_RECEIVE,     /* Multi-master: receive of the RDB of a merge session to disk. */
     BIO_NUM_OPS
 };
 
