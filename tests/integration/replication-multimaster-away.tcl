@@ -2039,6 +2039,12 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0 && [status $B mm_ops_entries] == 0 && [status $C mm_ops_entries] == 0} else {
             fail "the GC did not run: [status $B mm_ops_entries] and [status $C mm_ops_entries] entries"
         }
+        # The progress of A goes by age: B and C are then a closed mesh without A, and their safe clock passes the cut.
+        set cut [clock microseconds]
+        foreach n [list $B $C] {
+            wait_for_condition 100 100 {[status $n mm_mesh_closed] == 1 && [status $n mvcc_gc_progress_clock] > $cut} else {fail "the safe clock did not pass the cut"}
+        }
+        after 1500
         # Only the links between A and B come back.
         mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
         mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"

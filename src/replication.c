@@ -4463,6 +4463,8 @@ static void mvccPartialClear(void);
 static void mvccPartialLoadRdb(const rdbSaveInfo *rsi);
 static void replicationMMOpsGoneRaise(uint64_t ts);
 static int mmDeadNodeHolds(void);
+static int mmAgedHas(sds origin);
+static sds upstreamRuntimeFlowPeer(valkeyUpstreamRuntime *rt);
 static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi);
 static void mvccMergePartialEnd(void);
 static void mvccMergePartialFree(void);
@@ -8272,7 +8274,8 @@ static void mmLinkStateRefreshOwn(void) {
 
 /* Remove the records of nodes that are not members for one hour (removed nodes). A retired record stays for
  * mvcc-tombstone-max-age if that is longer: a node that was away for a long time can still send the old record. The
- * record of a node that is not retired stays while this node has its progress (mmDeadNodeCron() needs the record). The
+ * record of a node that is not retired stays while this node has its progress (mmDeadNodeCron() needs the record), or
+ * while the node can come back after its progress went by age (mm_aged). The
  * record of a removed dead node stays until the node comes back or MULTIMASTER FORGET (mmDeadHoldsUpdate()). A peer that
  * removes the record later still sends it: this node keeps a note and does not take it again (mmLinkOldRefuses()). */
 static void mmLinkStatePrune(void) {
@@ -8284,7 +8287,7 @@ static void mmLinkStatePrune(void) {
     while ((de = dictNext(di)) != NULL) {
         mmLinkRecord *r = dictGetVal(de);
         if (mmLinkMemberIndex(members, count, dictGetKey(de)) >= 0 || (mmLinkRecordIsRetired(r) && r->seen == MM_LINK_DEAD) ||
-            (!mmLinkRecordIsRetired(r) && mmOriginProgressLookup(dictGetKey(de), 0))) {
+            (!mmLinkRecordIsRetired(r) && (mmOriginProgressLookup(dictGetKey(de), 0) || mmAgedHas(dictGetKey(de))))) {
             r->updated = server.unixtime;
             continue;
         }
@@ -11130,9 +11133,83 @@ static int mmOriginRetiredCovered(const char *origin, const mmOriginProgress *p)
     return r->progress_gone || p->cover >= r->seen;
 }
 
-/* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node), and of a
- * retired origin that is not a member (mmLinkStateRetire(), MULTIMASTER FORGET) when this node has its frames up to the
- * clock of the retired record (mmOriginRetiredCovered()). */
+/* The origins that sent nothing for mvcc-tombstone-max-age seconds and whose progress this node removed for that: origin ->
+ * the clock of the removal. The other nodes then look like a complete mesh, but such a node can come back, and it lacks
+ * the writes that came after its last frame. So it holds mvcc_ages.safe as a node that the mesh removed as dead does
+ * (mmDeadNodeHolds()). */
+static dictType mmAgedDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
+static dict *mm_aged = NULL;
+
+static int mmAgedHas(sds origin) {
+    return mm_aged != NULL && dictFind(mm_aged, origin) != NULL;
+}
+
+static int mmAgedAny(void) {
+    return mm_aged != NULL && dictSize(mm_aged) != 0;
+}
+
+static void mmAgedAdd(sds origin) {
+    if (mmAgedHas(origin)) return;
+    if (mm_aged == NULL) mm_aged = dictCreate(&mmAgedDictType);
+    uint64_t *clock = zmalloc(sizeof(*clock));
+    *clock = (uint64_t)ustime();
+    dictAdd(mm_aged, sdsdup(origin), clock);
+    serverLog(LL_NOTICE, "MM GC: origin %s can come back without the last writes. Until then the logs of partial writes and the element clocks go only by age.", origin);
+}
+
+/* Return 1 if a configured link can be a link to origin. unknown: also a link whose peer did not tell its origin ID yet. */
+static int mmAgedHasLink(sds origin, int unknown) {
+    if (server.upstream_runtime == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds peer = upstreamRuntimeFlowPeer(listNodeValue(ln));
+        if (peer ? !strcasecmp(peer, origin) : unknown) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if origin can come back after its progress went by age. Outside cluster mode: it has a link-state record that
+ * is not retired. In cluster mode: it is the peer of a link (a node that is removed as dead has its own hold). */
+static int mmAgedCanReturn(sds origin) {
+    if (mmClusterProto()) return mmAgedHasLink(origin, 0);
+    return mmLinkRecordGet(origin) != NULL && (!mmLinkOriginIsRetired(origin) || mmLinkOriginIsDead(origin));
+}
+
+/* Each second, before the GC cutoffs: after a restart, take the nodes that the RDB has as forgotten (mm-forgotten) and that
+ * have no progress, if a configured link can be a link to them. End the hold of a node that is back and whose writes are
+ * here (no gap, a cover or in cluster mode a clock from after the start of the hold), or that is gone for good. */
+static void mmAgedUpdate(void) {
+    dictEntry *de;
+    if (mm_forgotten && !mmClusterProto()) {
+        dictIterator *di = dictGetIterator(mm_forgotten);
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            if (!mmAgedHas(origin) && mmOriginProgressLookup(origin, 0) == NULL && mmAgedCanReturn(origin) && mmAgedHasLink(origin, 1)) mmAgedAdd(origin);
+        }
+        dictReleaseIterator(di);
+    }
+    if (!mmAgedAny()) return;
+    dictIterator *di = dictGetSafeIterator(mm_aged);
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+        uint64_t since = *(uint64_t *)dictGetVal(de);
+        int back = p && !p->gap && (mmClusterProto() ? p->clock >= since && mmClusterSyncedHas(origin) : p->cover >= since);
+        if (back || !mmAgedCanReturn(origin)) dictDelete(mm_aged, origin);
+    }
+    dictReleaseIterator(di);
+}
+
+/* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node, or a node that
+ * can come back: mm_aged), and of a retired origin that is not a member (mmLinkStateRetire(), MULTIMASTER FORGET) when
+ * this node has its frames up to the clock of the retired record (mmOriginRetiredCovered()). */
 static void mmOriginProgressCron(void) {
     mmLinkStatePrune();
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
@@ -11145,6 +11222,7 @@ static void mmOriginProgressCron(void) {
             mmLinkRecordGet(dictGetKey(de))->progress_gone = 1;
             serverLog(LL_NOTICE, "MM link state: origin %s is retired: its progress is removed.", (char *)dictGetKey(de));
         }
+        if (old && !retired && !mmRelayedOrigin(p) && mmAgedCanReturn(dictGetKey(de))) mmAgedAdd(dictGetKey(de));
         if (old || retired) {
             mmCoverForget(dictGetKey(de), p);
             mmOriginProgressRemove(dictGetKey(de));
@@ -19313,9 +19391,11 @@ void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
         mm_cluster_unknown = 0;
+        if (mm_aged) dictEmpty(mm_aged, NULL);
         mvccGcReset();
         return;
     }
+    mmAgedUpdate();
     mvccSlotStateCron();
     long long now = ustime();
     uint64_t cutoff = 0;
@@ -49799,9 +49879,10 @@ static int mmDeadHoldsAny(void) {
 }
 
 /* Return 1 while a node can come back with writes that this node does not have, and no progress shows it: a node that the
- * mesh removed as dead, or in cluster mode a peer node that this process did not reach yet (mm_cluster_unknown). */
+ * mesh removed as dead, a node whose progress went by age (mm_aged), or in cluster mode a peer node that this process did
+ * not reach yet (mm_cluster_unknown). */
 static int mmDeadNodeHolds(void) {
-    return mm_cluster_unknown || mmDeadHoldsAny();
+    return mm_cluster_unknown || mmDeadHoldsAny() || mmAgedAny();
 }
 
 /* Keep the removed nodes that can come back. A hold starts with the retired record of a dead node. It ends when the node
