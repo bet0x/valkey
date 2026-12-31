@@ -1411,6 +1411,19 @@ A key that only partial writes made (`INCR`, `INCRBYFLOAT`, `APPEND`, `SETRANGE`
 delete if the nodes had equal data before the outage, and the peer has all writes that no clock shows. If one of the
 two nodes has no such proof, all these keys stay.
 
+**What a silent node holds.** A node that is silent for longer than `mvcc-tombstone-max-age` can come back, and it lacks the
+writes after its last frame. So the other nodes keep these for it, also before `mm-dead-node-timeout` removes it, and in a
+mesh of 2 nodes:
+
+- The logs of partial writes that the age passed, up to `multi-master-ops-keep-memory` (default 64 MB).
+- The records of the elements of hashes, sets, sorted sets and streams, up to half of `mvcc-tombstone-max-memory`, or 64 MB
+  if it is 0.
+
+With the default values this is at most about 128 MB on each node. Above a limit, the oldest state goes, and the cases "In
+doubt" below apply. The tombstones of deleted keys do not wait for this node. The log has `MM GC: origin ... can come
+back`. The hold ends when the node is back and its writes are here. If the node is gone for good, run
+`MULTIMASTER FORGET <origin-id>` on one node. In cluster mode the hold ends when no link goes to the node.
+
 - The peer does not add such a key (`mm_away_keys_refused`) or element (`mm_away_elements_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
   `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,

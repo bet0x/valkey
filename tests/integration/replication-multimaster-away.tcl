@@ -943,6 +943,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
     }
 
     test "MM away: the repair of the writes in doubt runs one time, and a plain replica and the AOF have the same data" {
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {status $n mm_diverged_origins}]] eq 0} else {fail "a repair does not end"}
         set repairs [lmap n $nodes {status $n mm_divergence_repairs}]
         set doubts [status $P mm_ops_in_doubt]
         wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "the replica has other data than its primary"}
