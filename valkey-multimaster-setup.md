@@ -2057,13 +2057,19 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     (`RREPLAY <origin> <dbid> <replay-id> <clock> MMREF <origin of P>`). X sends them in this form while its own link
     to P is up and P is not stalled (note 21). The peer waits for the stream of P as above. Such frames can have no
     ACK yet when the link of X to P stops, or when P is stalled. Then X closes the link to the peer and sends these
-    frames again in full. The primaries of the peers can make a loop that does not hold X (for example A and B
+    frames again in full. P can also have a stream without the writes of X: after `CONFIG SET multi-master-no-forward yes`
+    or `CONFIG SET multi-master no` on P. P tells this at once on the forward link of X (`+MMREFSTREAM 0`), and on each
+    new link while `multi-master-no-forward` is on. X then closes the links with such frames and sends full writes to the
+    peer. After `CONFIG SET multi-master-no-forward no` (`+MMREFSTREAM 1`) X uses P again. Before this version, the
+    writes of X waited on the peer for up to `repl-timeout`, without data loss. P and X need this version for this.
+    The primaries of the peers can make a loop that does not hold X (for example A and B
     replicate from each other). In that case one node of the loop (the lowest origin ID) gets the payload from X.
     Else no node of the loop would process the write. That node also gets the write back in the stream of its
     primary, and drops it as a copy (this copy stays). Only nodes of this version use it (`REPLCONF capa mm-ref-via`
     on the forward link). `INFO multimaster` has these fields:
     - `mm_ref_via_sent` (own writes sent as a reference frame through a via node)
-    - `mm_ref_via_drops` (links closed because their via node stopped or is stalled)
+    - `mm_ref_via_drops` (links closed because their via node stopped, is stalled, or has a stream without
+      these writes)
     - `mm_rx_echo_frames` (own frames that came back on the stream of the primary).
 
     No own writes back on the stream. The stream of the primary of a node does not send the own writes of the node

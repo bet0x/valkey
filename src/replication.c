@@ -2142,8 +2142,8 @@ static int upstreamRuntimeRefLinkUp(const valkeyUpstreamRuntime *runtime) {
  * +MMREFVIA that the stream of its primary V brings the frames of this node, and V is an upstream of this node with a
  * link up, so V processes the frame and puts it into its stream; the peer gets a reference frame that names V.
  * MM_REF_FULL: the payload. A via node that the flow control finds stalled (no sign on any link for 2 s) is not used, and
- * a via node on which multi-master is not active (mm_inactive_refused): its stream is only a copy of the stream of its
- * primary, so it does not bring the frames of this node.
+ * a via node whose stream does not bring the frames of this node now (mm_ref_stream_off): multi-master-no-forward is on
+ * there, or multi-master is not active there.
  * A chain of via nodes must end at a node that gets the payload from this node (MM_REF_FULL or
  * MM_REF_SELF): in a cycle of via nodes (the primaries of the peers make a loop that does not hold this node) the node
  * with the lowest origin ID gets the payload, else no node of the cycle would process the frame. */
@@ -2166,7 +2166,7 @@ static void mmRefPlan(void) {
         if (rt[i]->mm_ref_mode != MM_REF_FULL || rt[i]->mm_ref_via[0] == '\0' || !upstreamRuntimeRefLinkUp(rt[i])) continue;
         for (int j = 0; j < n; j++) {
             if (j != i && rt[j]->peer_origin_id && !strcasecmp(rt[j]->peer_origin_id, rt[i]->mm_ref_via) &&
-                upstreamRuntimeRefLinkUp(rt[j]) && !rt[j]->mm_inactive_refused && !mmFlowPeerStalled(rt[j]->peer_origin_id)) {
+                upstreamRuntimeRefLinkUp(rt[j]) && !rt[j]->mm_ref_stream_off && !mmFlowPeerStalled(rt[j]->peer_origin_id)) {
                 via[i] = j;
                 state[i] = 0;
                 break;
@@ -2209,8 +2209,9 @@ static void upstreamRuntimeSendViaRefNow(valkeyUpstreamRuntime *runtime, rreplay
 }
 
 /* The via node with origin ID via may not bring the frames of this node to its replicas: its link stopped, it is
- * stalled, or multi-master is not active on it. A forward link that has a reference frame without ACK through it closes (mmRefViaDrop()), so this node
- * sends its frames without ACK again in full, and the peer does not wait for a stream that may not bring them. */
+ * stalled, or its stream does not have the frames of other nodes (upstreamRuntimeRefStreamOff()). A forward link that has
+ * a reference frame without ACK through it closes (mmRefViaDrop()), so this node sends its frames without ACK again in
+ * full, and the peer does not wait for a stream that may not bring them. */
 static void mmRefViaLost(const char *via) {
     if (via == NULL || server.upstream_runtime == NULL) return;
     listIter li;
@@ -2239,9 +2240,19 @@ static void mmRefViaLinkLost(valkeyUpstreamRuntime *runtime) {
     mmRefViaLost(runtime->peer_origin_id);
 }
 
+/* The stream of the upstream does not have the frames of this node from now on: it told "+MMREFSTREAM 0"
+ * (replicationMMRefStreamTell()), or it refused a multi-master option (upstreamRuntimeRefusalInactive()). This node does
+ * not use it as a via node (mmRefPlan()) until it tells "+MMREFSTREAM 1" or until the next link to it, and the links with
+ * reference frames through it close (mmRefViaLost()). */
+static void upstreamRuntimeRefStreamOff(valkeyUpstreamRuntime *runtime) {
+    if (runtime->mm_ref_stream_off) return;
+    runtime->mm_ref_stream_off = 1;
+    mmRefViaLost(runtime->peer_origin_id);
+}
+
 static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int async_free);
 
-/* Close the forward links marked by mmRefViaLinkLost(). Called before each sleep of the event loop. */
+/* Close the forward links marked by mmRefViaLost(). Called before each sleep of the event loop. */
 static void mmRefViaDrop(void) {
     while (mm_ref_drop_pending && server.upstream_runtime) {
         mm_ref_drop_pending = 0;
@@ -2254,7 +2265,7 @@ static void mmRefViaDrop(void) {
             r->mm_ref_drop = 0;
             if (r->link_client == NULL) continue;
             mm_ref_via_drops++;
-            serverLog(LL_NOTICE, "The via node of upstream %s:%d can not bring its reference frames without ACK (its link stopped, it is stalled, or multi-master is not active on it). The link closes; this node sends the frames again in full.",
+            serverLog(LL_NOTICE, "The via node of upstream %s:%d can not bring its reference frames without ACK (its link stopped, it is stalled, or its stream does not have the frames of other nodes). The link closes; this node sends the frames again in full.",
                       r->host ? r->host : "?", r->port);
             disconnectUpstreamForwardingLink(r, 1);
         }
@@ -2466,6 +2477,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
     runtime->mm_inactive_refused = 0;
+    runtime->mm_ref_stream_off = 0;
     runtime->mm_repair_request_unsupported = 0;
     runtime->mm_ask_reason_unsupported = 0;
     runtime->mm_restart_cover_unsupported = 0;
@@ -3157,16 +3169,15 @@ static void mmClusterUnlinkPeerReply(valkeyUpstreamRuntime *runtime, const char 
  * option" instead. The link takes the option as not supported until its next link, as for an older version, but it keeps
  * its merge requests: they go again on the next link. The upstream closes the forward links of its peers when
  * multi-master gets active on it again (mmPeerLinksActiveAgain()), so each link connects again and sends its handshake,
- * heartbeats and requests to it. Its stream does not bring the frames of this node any more, so the links with reference
- * frames through it close (mmRefViaLost()). Not the refusal of a writer link, which has its own rules (mmWriterRefused()). */
+ * heartbeats and requests to it. Its stream does not bring the frames of this node any more
+ * (upstreamRuntimeRefStreamOff()). Not the refusal of a writer link, which has its own rules (mmWriterRefused()). */
 static int upstreamRuntimeRefusalInactive(valkeyUpstreamRuntime *runtime, const char *line) {
     if (strstr(line, " is valid only on a multi-master ") == NULL || strstr(line, "mm-writer")) return 0;
-    if (!runtime->mm_inactive_refused) {
+    if (!runtime->mm_inactive_refused)
         serverLog(LL_NOTICE, "Upstream %s:%d is not multi-master active now (%s). The link connects again when multi-master gets active on the upstream.",
                   runtime->host ? runtime->host : "?", runtime->port, line);
-        mmRefViaLost(runtime->peer_origin_id);
-    }
     runtime->mm_inactive_refused = 1;
+    upstreamRuntimeRefStreamOff(runtime);
     return 1;
 }
 
@@ -3253,6 +3264,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMREFVIA ", 10)) {
                     memcpy(runtime->mm_ref_via, runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     runtime->mm_ref_via[CONFIG_RUN_ID_SIZE] = '\0';
+                } else if (line_len == 14 && !strncmp(runtime->replybuf, "+MMREFSTREAM ", 13)) {
+                    if (runtime->replybuf[13] == '0')
+                        upstreamRuntimeRefStreamOff(runtime);
+                    else
+                        runtime->mm_ref_stream_off = 0;
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMRELAYDATA ", 13)) {
                     mmDataRelayBoot(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMDATAFRESH ", 13)) {
@@ -3637,6 +3653,7 @@ static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connect
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
     runtime->mm_inactive_refused = 0;
+    runtime->mm_ref_stream_off = 0;
     runtime->mm_repair_request_unsupported = 0;
     runtime->mm_ask_reason_unsupported = 0;
     runtime->mm_restart_cover_unsupported = 0;
@@ -37504,7 +37521,26 @@ static int mmSetConflictRefuse(client *c) {
     return 1;
 }
 
-/* Set the multi-master capa of a replica or a peer link from REPLCONF capa. Other names are ignored. */
+/* Tell the peer link c "+MMREFSTREAM <0|1>": 1 if the stream of this node brings the frames of other origins to its
+ * multi-master replicas, 0 if not (multi-master-no-forward yes, or multi-master is not active). The peer uses this node as
+ * a via node of its reference frames only with 1, the state of a link without this line (upstreamRuntimeRefStreamOff()). */
+static void mmRefStreamTellLink(client *c) {
+    if (!clientIsRReplayPeerLink(c) || c->flag.close_asap || !(c->repl_data->replica_capa & REPLICA_CAPA_MM_REF_VIA)) return;
+    addReplyStatusFormat(c, "MMREFSTREAM %d", server.active_replica && server.multi_master && !server.multi_master_no_forward);
+}
+
+/* multi-master-no-forward changed, or multi-master is not active any more: tell each peer link at once if the stream of
+ * this node brings the frames of other origins (mmRefStreamTellLink()). Reference frames are not used in cluster mode. */
+void replicationMMRefStreamTell(void) {
+    if (mmClusterProto()) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) mmRefStreamTellLink(listNodeValue(ln));
+}
+
+/* Set the multi-master capa of a replica or a peer link from REPLCONF capa. Other names are ignored. A link that sends
+ * reference frames through via nodes gets +MMREFSTREAM 0 when multi-master-no-forward is on. */
 static void replconfMMCapa(client *c, const char *capa) {
     if (!strcasecmp(capa, REPLICA_CAPA_RREPLAY_PEER_STR)) {
         c->repl_data->replica_capa |= REPLICA_CAPA_RREPLAY_PEER;
@@ -37517,9 +37553,11 @@ static void replconfMMCapa(client *c, const char *capa) {
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_STALL;
     else if (!strcasecmp(capa, REPLICA_CAPA_MM_REF_STR))
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF;
-    else if (!strcasecmp(capa, REPLICA_CAPA_MM_REF_VIA_STR))
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_REF_VIA_STR)) {
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
-    else if (!strcasecmp(capa, REPLICA_CAPA_MM_GETACK_STR))
+        if (server.active_replica && server.multi_master && server.multi_master_no_forward && !mmClusterProto())
+            mmRefStreamTellLink(c);
+    } else if (!strcasecmp(capa, REPLICA_CAPA_MM_GETACK_STR))
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
     else if (!strcasecmp(capa, REPLICA_CAPA_MM_KC_STR))
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_KC;
@@ -45208,6 +45246,7 @@ void replicationMMUpdateActive(void) {
     if (active) mmRepairDroppedRelink();
     if (active) mmPeerLinksActiveAgain();
     if (!active) mmWriterDemoted();
+    if (!active) replicationMMRefStreamTell();
     if (mmClusterProto() && mm_cluster_started) mmProofReset();
     replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);

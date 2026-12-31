@@ -2101,6 +2101,7 @@ typedef struct valkeyUpstreamRuntime {
     long long mm_ahead_log_ms;                   /* Monotonic time (ms) of the last log line of +MMCLOCKAHEAD. */
     int mm_ref_mode;                             /* Send plan of the current own frame (mmRefPlan()): MM_REF_FULL, MM_REF_SELF or MM_REF_VIA. */
     int mm_ref_drop;                             /* 1 if the link must close: the link of its via node stopped with reference frames without ACK. */
+    int mm_ref_stream_off;                       /* 1 if the stream of this upstream does not bring the frames of this node (+MMREFSTREAM 0, or mm_inactive_refused): it is not a via node. Reset on each new link. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -4598,6 +4599,7 @@ sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataEpochNew(void);
+void replicationMMRefStreamTell(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);
 void createReplicationBacklog(void);

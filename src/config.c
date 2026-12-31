@@ -2766,6 +2766,7 @@ static int updateMultiMasterNoForward(const char **err) {
     UNUSED(err);
     replicationMMSwitchReset();
     replicationMMDataEpochNew();
+    replicationMMRefStreamTell();
     return 1;
 }
 

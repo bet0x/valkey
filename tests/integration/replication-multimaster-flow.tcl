@@ -2036,6 +2036,28 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_digest_match $nodes
     }
 
+    test {MM ref via: with multi-master-no-forward yes on the via node the writes go to the other nodes in full and do not wait} {
+        set w [mmf_writes -1 2000 {incr r:nofwd}]
+        after 10
+        $A config set multi-master-no-forward yes
+        assert_equal 2000 [mmf_read_all $w 2000]
+        assert_equal 2001 [$B incr r:nofwd]
+        wait_for_condition 100 50 {[$C get r:nofwd] == 2001 && [status $B mm_pending_frames] == 0} else {
+            fail "the node behind the via node did not get the writes: [$C get r:nofwd] of 2001, [status $B mm_pending_frames] frames of B without ACK"
+        }
+        assert_equal {0 20} [mmf_via_burst $nodes [list $A $C] $B -1 20 r:nofwd1]
+        $A client kill type normal skipme yes
+        $C client kill type normal skipme yes
+        mmf_ref_ready $nodes r:nofwdready
+        assert_equal {0 20} [mmf_via_burst $nodes [list $A $C] $B -1 20 r:nofwd2]
+        assert_equal 0 [mmf_count $C mm_ref_waiting]
+        assert_equal 0 [mmf_count $C mm_ref_fallbacks]
+        $A config set multi-master-no-forward no
+        mmf_via_ready $nodes 2 r:nofwdwarm
+        assert_equal {0 0} [mmf_via_burst $nodes [list $A $C] $B -1 20 r:nofwd3]
+        wait_for_digest_match $nodes
+    }
+
     test {MM: a primary link that closes while its frame is postponed does a partial resync} {
         mmf_ref_ready $nodes r:ready3
         set full 0
