@@ -3931,6 +3931,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("rreplay-pending-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.rreplay_pending_max_entries, CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("rreplay-pending-max-memory", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.rreplay_pending_max_memory, 0, MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("multi-master-ops-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mm_ops_max_entries, CONFIG_DEFAULT_MM_OPS_MAX_ENTRIES, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("multi-master-ops-key-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mm_ops_key_max_entries, CONFIG_DEFAULT_MM_OPS_KEY_MAX_ENTRIES, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("multi-master-ops-keep-memory", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mm_ops_keep_memory, CONFIG_DEFAULT_MM_OPS_KEEP_MEMORY, MEMORY_CONFIG, NULL, NULL),

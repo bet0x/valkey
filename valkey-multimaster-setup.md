@@ -19,6 +19,7 @@ This document explains how to configure, run and operate Multi-Master replicatio
 - [7) Quick checks](#7-quick-checks)
 - [8) Useful ops](#8-useful-ops)
    - [Load an RDB of a node in isolation](#load-an-rdb-of-a-node-in-isolation)
+   - [Memory of a node with maxmemory](#memory-of-a-node-with-maxmemory)
    - [Old origin IDs](#old-origin-ids)
 - [9) Notes](#9-notes)
 - [10) Multi-master between clusters (cluster mode)](#10-multi-master-between-clusters-cluster-mode)
@@ -280,6 +281,8 @@ Optional settings. The values are the defaults (see `valkey.conf` "Multi-master"
 ```conf
 # Frames without ACK that a node keeps for each upstream. When the queue of the primary is full, writes get MMQUEUEFULL.
 rreplay-pending-max-entries 50000
+# The same limit in bytes for each queue. 0: 256mb if maxmemory is set, else no limit in bytes (see "Memory of a node with maxmemory").
+rreplay-pending-max-memory 0
 # Hold the client writes (they wait, no error) while a link to a peer lags, also on the other nodes (see note 21).
 multi-master-flow-control yes
 # Hold the client writes also while a peer did not apply a write for this time in ms (0: no time limit, see note 21).
@@ -702,6 +705,9 @@ The section starts with a summary for a quick check (for example a health check 
 
   On a cluster replica, the value is 1 when the link to its primary is up and in sync. On a writer replica, each
   forward link must also be up and in sync.
+- `mm_queue_memory`: bytes that the frames for all peers use now. `mm_queue_memory_max`: the sum of the limits
+  (`rreplay-pending-max-memory`) of these queues, 0 if there is no limit in bytes. `mm_epoch_memory`: bytes of the keys
+  of `mm_epoch_keys`. See "Memory of a node with maxmemory".
 - `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
   upstreams), `mm_origin_id`. Only a multi-master node keeps frames until an ACK. On these nodes,
   `mm_pending_frames` and the `replay_pending_frames` of each `master_<n>` line are always 0:
@@ -1598,6 +1604,37 @@ If this node restarts while a peer node is down, it does not know which writes o
 node is up, or the node is removed, the element clocks, the list state and the logs of partial writes go only by
 `mvcc-tombstone-max-age`. A cluster of `multi-master-peers` whose slot map was not read since the start of the process does
 the same, so remove a cluster that is gone from `multi-master-peers`.
+
+### Memory of a node with maxmemory
+
+Two parts of the multi-master memory do not count for `maxmemory`, as the output buffers of the replicas. An eviction
+cannot free them, so a node must not remove keys for them:
+
+- The frames that wait for the peers (`mm_queue_memory`). Each upstream has one queue. A queue is full at
+  `rreplay-pending-max-entries` frames or at `rreplay-pending-max-memory` bytes, the lower of the two.
+- The keys of the open epochs of the convergence check (`mm_epoch_memory`). While a peer is down, no epoch closes for up
+  to 30 seconds, and each epoch keeps the keys that were written. There are at most 4 epochs with 1000000 keys each. An
+  entry uses about 80 bytes with a short key name.
+
+Plan the memory of the host with this sum:
+
+`maxmemory` + number of upstreams x `rreplay-pending-max-memory` + `mm_epoch_memory` + output buffers of the replicas
+
+`mm_queue_memory_max` shows the second part for the current upstreams. An upstream that gets the frames of a removed
+upstream can use the limit two times, and in cluster mode each peer cluster has one more queue. `mm_queue_memory_max`
+includes these. Each queue always keeps its last frame, also if this frame alone is larger than the limit.
+
+A frame uses the size of the command plus about 100 to 400 bytes. For a value of 1000 bytes, this is about 1400 bytes.
+So 50000 frames of 1000 bytes use about 70 MB, and the limit of 256 MB applies first only for values of more than about
+5 KB. Without `maxmemory`, the automatic limit in bytes is off.
+
+At each of the two limits the same occurs: the node drops the queue of a peer that is down, `replay_fullsync_required` is
+1, and the peer gets the data with a merge when it is back. If the peer is the primary of this node and does not have
+this node as upstream, the node keeps the queue and rejects client writes with `MMQUEUEFULL`.
+
+The clocks of deleted and evicted keys (tombstones) count for `maxmemory`. They stay until all peers are in sync or until
+`mvcc-tombstone-max-age`. So in a long outage of a peer they slowly take the place of keys: about 110 bytes for each
+evicted key with a short name. `mvcc-tombstone-max-memory` limits them.
 
 ### Old origin IDs
 
@@ -3303,7 +3340,7 @@ The recommendations:
 
 | Workload | Commands or type | Two nodes write at the same time | Recommendation |
 |---|---|---|---|
-| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`, but a node that has a primary (each node of a mesh) does this only with `replica-ignore-maxmemory no`: with the default `yes` it ignores `maxmemory`, and its memory grows. An eviction does not go to the other multi-master nodes. The replay queues and the clocks of deleted keys count in `maxmemory`: while a peer is down, they take the place of keys, and a write can get OOM. | Fits. Set `replica-ignore-maxmemory no`, and keep free memory for a full queue (`rreplay-pending-max-entries`) |
+| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`, but a node that has a primary (each node of a mesh) does this only with `replica-ignore-maxmemory no`: with the default `yes` it ignores `maxmemory`, and its memory grows. An eviction does not go to the other multi-master nodes. The replay queues do not count in `maxmemory`, the clocks of deleted and evicted keys do (see "Memory of a node with maxmemory"). | Fits. Set `replica-ignore-maxmemory no`, and keep free memory for a full queue of each upstream (`rreplay-pending-max-memory`) |
 | Sessions | One string, or a hash | String: the newer `SET` replaces the full session. Hash: writes of different fields stay. If a `DEL` (logout) is older than an `HSET` on another node, the hash comes back with only the fields of that `HSET`, and without its TTL. | With care: send a user to one node. Treat a session without its user field as deleted. Set the TTL again after each write |
 | User profile | Hash fields (`HSET`, `HDEL`) | Different fields: both stay. The same field: the newer write wins. | Fits. Do not keep the profile in one string: then one of the two changes is lost |
 | Counters | `INCR`, `INCRBY`, `HINCRBY`, `ZINCRBY` | All increments count (note 12). Two nodes can give the same reply. An `INCR` that is older than a `SET`, `DEL` or `GETDEL` of the counter is lost, also if `GETDEL` did not return it. | Fits for totals. Does not fit for unique numbers (note 17). Do not reset a counter: use a new key for each period |

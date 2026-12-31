@@ -31,6 +31,7 @@
  */
 
 #include "server.h"
+#include "mm_epoch.h"
 #include "bio.h"
 #include "script.h"
 #include "cluster_migrateslots.h"
@@ -234,6 +235,8 @@ size_t freeMemoryGetNotCountedMemory(void) {
     }
     /* An AOF buffer handed to an offloaded write, until the write completes. */
     overhead += server.aof_bio_flush_buf_alloc;
+
+    overhead += replicationMMQueueMemory() + mmEpochMemory();
 
     if (clusterIsAnySlotExporting()) {
         overhead += clusterGetTotalSlotExportBufferMemory();

@@ -179,6 +179,7 @@ static struct {
     unsigned long long probes;
     uint64_t unit_ts;
     mmeEpoch ep[MME_TRACK];
+    size_t chunk_mem;
     int nep;
     long long next_j;
     mmeResult res[MME_RESULTS];
@@ -555,6 +556,7 @@ static void *mmeChunkAlloc(mmeChunk **chunks, size_t size) {
         c->size = cs;
         c->next = *chunks;
         *chunks = c;
+        mme.chunk_mem += sizeof(*c) + cs;
     }
     void *p = c->data + c->used;
     c->used += size;
@@ -566,8 +568,19 @@ static void mmeChunksFree(mmeChunk **chunks) {
     while (*chunks) {
         mmeChunk *c = *chunks;
         *chunks = c->next;
+        mme.chunk_mem -= sizeof(*c) + c->size;
         zfree(c);
     }
+}
+
+/* The memory of the keys of the open epochs. While a peer is down no epoch closes, so each written key is here up to
+ * MME_OPEN_MAX seconds. It does not count for maxmemory (freeMemoryGetNotCountedMemory()): an eviction cannot free it,
+ * and adds the evicted keys to it. MME_KEYS_MAX is its limit. */
+size_t mmEpochMemory(void) {
+    size_t mem = mme.chunk_mem;
+    for (int i = 0; i < mme.nep; i++)
+        if (mme.ep[i].keys) mem += hashtableMemUsage(mme.ep[i].keys);
+    return mem;
 }
 
 /* A new entry of size size that starts with an mmeName, with a copy of the key n (hashed) after it, from the memory
@@ -2027,12 +2040,12 @@ char *mmEpochInfo(char *info) {
     mmeApplyPending();
     return sdscatprintf(info,
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
-                        "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
+                        "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_memory:%zu\r\nmm_epoch_windows:%d\r\n"
                         "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_rebuilding:%d\r\n"
                         "mm_epoch_rebuild_slices:%llu\r\nmm_epoch_rebuild_restarts:%llu\r\nmm_epoch_flushes:%llu\r\n"
                         "mm_epoch_close_keys:%llu\r\nmm_epoch_cron_settled_keys:%llu\r\nmm_epoch_probes:%llu\r\n"
                         "mm_convergence_busy:%d\r\n",
-                        last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
+                        last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys, mmEpochMemory(),
                         mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.slicing, mme.slices,
                         mme.restarts, mme.flushes, mme.close_keys, mme.cron_settled, mme.probes,
                         replicationMMConvergenceBusy());

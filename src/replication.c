@@ -694,17 +694,79 @@ static int upstreamEndpointIsSelf(const char *host, int port) {
 
 static int mm_upstreams_state_io_in_progress = 0;
 
+static size_t mm_queue_mem = 0; /* Memory of all queue entries (rreplayPendingFrameCreate()). */
+
 /* A new queue entry for frame (the entry owns it). All other fields are 0: the entry was not sent, moved or applied. */
 static rreplayPendingFrame *rreplayPendingFrameCreate(sds frame, unsigned long long replay_id) {
     rreplayPendingFrame *entry = zcalloc(sizeof(*entry));
     entry->replay_id = replay_id;
     entry->frame = frame;
+    entry->mem = sizeof(*entry) + sizeof(listNode) + sdsAllocSize(frame);
+    mm_queue_mem += entry->mem;
     return entry;
+}
+
+/* The entry goes into the list with the memory count owner (NULL: it is in no list now). Each list of frames that wait
+ * for a peer has its own count for rreplay-pending-max-memory (rreplayQueueOver()). */
+static void rreplayPendingFrameOwner(rreplayPendingFrame *entry, size_t *owner) {
+    if (entry->owner_mem) *entry->owner_mem -= entry->mem;
+    entry->owner_mem = owner;
+    if (owner) *owner += entry->mem;
+}
+
+/* Take the node ln with its entry out of the list l. The caller keeps the entry. */
+static void rreplayPendingListUnlink(list *l, listNode *ln) {
+    rreplayPendingFrameOwner(listNodeValue(ln), NULL);
+    listUnlinkNode(l, ln);
+}
+
+/* The limit in bytes of each list of frames that wait for a peer, 0: none. With rreplay-pending-max-memory 0 (automatic)
+ * a node without maxmemory has only the limit in frames, and a node with maxmemory has RREPLAY_PENDING_AUTO_MAX_MEMORY:
+ * the queues do not count for maxmemory (freeMemoryGetNotCountedMemory()), so they need a limit in bytes. */
+static unsigned long long rreplayQueueMaxMemory(void) {
+    if (server.rreplay_pending_max_memory) return server.rreplay_pending_max_memory;
+    return server.maxmemory ? RREPLAY_PENDING_AUTO_MAX_MEMORY : 0;
+}
+
+/* Return 1 if a list of len frames with mem bytes is above rreplay-pending-max-entries or rreplay-pending-max-memory: its
+ * oldest frame must go. The last frame stays also if it alone is above the memory limit. */
+static int rreplayQueueOver(unsigned long len, size_t mem) {
+    return (server.rreplay_pending_max_entries > 0 && (long long)len > server.rreplay_pending_max_entries) ||
+           (rreplayQueueMaxMemory() > 0 && len > 1 && mem > rreplayQueueMaxMemory());
+}
+
+/* The limit in frames of a list of len frames with mem bytes, 0 if it has no limit: rreplay-pending-max-entries, or the
+ * number of frames of the current mean size that rreplay-pending-max-memory can have, if it is lower. So each mark of the
+ * limit (the holds of the flow control, MMQUEUEFULL) is at the same part of both limits. At least 4: the marks are at a
+ * half and at 3/4. */
+#define MM_QUEUE_LIMIT_MIN 4
+static long long rreplayQueueLimit(unsigned long len, size_t mem) {
+    long long limit = server.rreplay_pending_max_entries;
+    if (rreplayQueueMaxMemory() == 0 || len == 0) return limit;
+    size_t mean = mem / len;
+    if (mean == 0) return limit;
+    unsigned long long frames = rreplayQueueMaxMemory() / mean;
+    if (frames < MM_QUEUE_LIMIT_MIN) frames = MM_QUEUE_LIMIT_MIN;
+    return limit > 0 && (unsigned long long)limit <= frames ? limit : (long long)frames;
+}
+
+static long long upstreamRuntimeQueueLimit(const valkeyUpstreamRuntime *runtime) {
+    return runtime->replay_pending_frames ? rreplayQueueLimit(listLength(runtime->replay_pending_frames), runtime->replay_pending_mem)
+                                          : server.rreplay_pending_max_entries;
+}
+
+/* The memory of all frames that wait for a peer (the replay queues). It does not count for maxmemory, as the output
+ * buffers of the replicas (freeMemoryGetNotCountedMemory()): else a node evicts its keys to keep the frames of a peer that
+ * is down. */
+size_t replicationMMQueueMemory(void) {
+    return mm_queue_mem;
 }
 
 static void freeRReplayPendingFrame(void *ptr) {
     rreplayPendingFrame *entry = ptr;
     if (entry == NULL) return;
+    rreplayPendingFrameOwner(entry, NULL);
+    mm_queue_mem -= entry->mem;
     if (entry->frame) sdsfree(entry->frame);
     zfree(entry);
 }
@@ -1398,13 +1460,13 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     rreplayPendingFrame *entry = rreplayPendingFrameCreate(copy, replay_id);
     entry->clock = mmClusterProto() ? mmFrameClock(frame) : 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
+    rreplayPendingFrameOwner(entry, &runtime->replay_pending_mem);
     runtime->replay_queued_frames++;
     if (!mmFrameIsOtherOrigin(frame)) runtime->replay_queued_own++;
 
-    if (server.rreplay_pending_max_entries > 0) {
-        unsigned long long max_entries = (unsigned long long)server.rreplay_pending_max_entries;
+    if (server.rreplay_pending_max_entries > 0 || rreplayQueueMaxMemory() > 0) {
         unsigned long dropped = 0;
-        while ((unsigned long long)listLength(runtime->replay_pending_frames) > max_entries) {
+        while (rreplayQueueOver(listLength(runtime->replay_pending_frames), runtime->replay_pending_mem)) {
             listNode *first = listFirst(runtime->replay_pending_frames);
             if (first == NULL) break;
             rreplayPendingFrame *head = listNodeValue(first);
@@ -1423,13 +1485,14 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             upstreamRuntimeEndCoverRuns(runtime);
             dropped++;
         }
-        if (!runtime->relay_hold && (unsigned long long)listLength(runtime->replay_pending_frames) >= max_entries / 4 * 3)
+        if (!runtime->relay_hold && (long long)listLength(runtime->replay_pending_frames) >= upstreamRuntimeQueueLimit(runtime) / 4 * 3)
             upstreamRuntimeRelayHoldUpdate(runtime);
         if (dropped > 0) {
             serverLog(LL_WARNING,
-                      "Dropped %lu pending replay frames for upstream %s:%d due to rreplay-pending-max-entries=%lld. "
+                      "Dropped %lu pending replay frames for upstream %s:%d due to rreplay-pending-max-entries=%lld or rreplay-pending-max-memory=%llu. "
                       "Peer full sync request is now required.",
-                      dropped, runtime->host ? runtime->host : "?", runtime->port, server.rreplay_pending_max_entries);
+                      dropped, runtime->host ? runtime->host : "?", runtime->port, server.rreplay_pending_max_entries,
+                      rreplayQueueMaxMemory());
             if (!upstreamRuntimeLinkIsUp(runtime)) {
                 if (took) {
                     *take = entry->frame;
@@ -1808,10 +1871,10 @@ static int upstreamRuntimeHasUsAsUpstream(valkeyUpstreamRuntime *runtime) {
  * writes, so a reject only stops the writes until the request (seconds while this node does a full sync itself). */
 int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
-    if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
     if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replay_fullsync_required) return 0;
-    if ((unsigned long long)upstreamRuntimeUnapplied(runtime) < (unsigned long long)server.rreplay_pending_max_entries) return 0;
+    long long limit = upstreamRuntimeQueueLimit(runtime);
+    if (limit <= 0 || (long long)upstreamRuntimeUnapplied(runtime) < limit) return 0;
     return !upstreamRuntimeHasUsAsUpstream(runtime);
 }
 
@@ -26877,8 +26940,8 @@ static int upstreamRuntimeQueueDrains(valkeyUpstreamRuntime *runtime, long long 
         runtime->relay_done = done;
         runtime->relay_ack_ms = now;
     }
-    if (server.rreplay_pending_max_entries <= 0 || runtime->relay_progress_ms == 0 ||
-        (unsigned long long)len < (unsigned long long)(server.rreplay_pending_max_entries / 2))
+    long long limit = upstreamRuntimeQueueLimit(runtime);
+    if (limit <= 0 || runtime->relay_progress_ms == 0 || (long long)len < limit / 2)
         runtime->relay_progress_ms = now;
     if (runtime->replay_fullsync_required || runtime->replay_pending_frames == NULL) return 0;
     if (runtime->mm_flow.load_until > now) return 1;
@@ -26900,7 +26963,7 @@ static int mmNodeRelays(void) {
  * mode (spec 008 C14, C15) the relay rule of each frame decides, so the hold is on while the protocol of the peer
  * clusters is active. */
 static int mmRelayHoldOn(void) {
-    if (!server.active_replica || !server.multi_master || !server.mm_flow_control || server.rreplay_pending_max_entries <= 0) return 0;
+    if (!server.active_replica || !server.multi_master || !server.mm_flow_control || (server.rreplay_pending_max_entries <= 0 && rreplayQueueMaxMemory() == 0)) return 0;
     return mmNodeRelays();
 }
 
@@ -26935,10 +26998,10 @@ static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime) {
  * its limit holds nothing. */
 static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime) {
     long long now = mmFlowNow();
-    long long limit = server.rreplay_pending_max_entries;
+    long long limit = upstreamRuntimeQueueLimit(runtime);
     size_t len = runtime->replay_pending_frames ? listLength(runtime->replay_pending_frames) : 0;
     int drains = upstreamRuntimeQueueDrains(runtime, now);
-    if ((unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
+    if (limit <= 0 || (unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
         if (runtime->relay_hold)
             serverLog(LL_NOTICE, "MM flow control: the queue of upstream %s:%d %s (%zu frames). The links that relay frames go on.",
                       runtime->host ? runtime->host : "?", runtime->port, drains ? "is below half of its limit" : "makes no progress", len);
@@ -26949,7 +27012,7 @@ static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime) {
     runtime->relay_hold = 1;
     server.mm_flow_relay_holding++;
     server.mm_flow_relay_holds++;
-    serverLog(LL_NOTICE, "MM flow control: the queue of upstream %s:%d is near rreplay-pending-max-entries (%zu frames). The links that relay frames wait.",
+    serverLog(LL_NOTICE, "MM flow control: the queue of upstream %s:%d is near rreplay-pending-max-entries or rreplay-pending-max-memory (%zu frames). The links that relay frames wait.",
               runtime->host ? runtime->host : "?", runtime->port, len);
 }
 
@@ -27359,7 +27422,6 @@ static int mmFlowLocalLag(long long now, int refresh) {
     listNode *ln;
     size_t rhigh = mmFlowReplicaHigh();
     size_t rlimit = mmFlowReplicaLimit();
-    size_t fhigh = server.rreplay_pending_max_entries > 0 ? (size_t)(server.rreplay_pending_max_entries / 2) : 0;
     if (refresh) mmFlowSampleOffset(now);
     server.mm_flow_catchup_links = 0;
     listRewind(server.replicas, &li);
@@ -27422,7 +27484,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (rt->replay_pending_frames == NULL || mmClockAheadPeerHolds(rt)) continue;
-            size_t flimit = server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0;
+            size_t flimit = (size_t)upstreamRuntimeQueueLimit(rt);
             if (!upstreamRuntimeLinkIsUp(rt)) {
                 size_t value = upstreamRuntimeUnapplied(rt);
                 int guard = mmFlowGuard(&rt->mm_flow, value, flimit, upstreamRuntimeQueueDrains(rt, now));
@@ -27437,7 +27499,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             long long plag = mmFlowPeerLag(peer, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
             rt->mm_flow.own = (long long)rt->replay_queued_own;
-            int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames),
+            int res = mmFlowSourceLags(&rt->mm_flow, value, flimit / 2, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames),
                                        (long long)rt->replay_queued_frames, (long long)value, now, rt->mm_flow.load_until > now,
                                        mmFlowPeerStalled(peer));
             if (rt->mm_flow.cu_state == 1) server.mm_flow_catchup_links++;
@@ -27863,7 +27925,7 @@ static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data) {
  * writes of the writer clients. A link that is down holds nothing: the replica is not ready, and its writer clients get
  * MOVED. */
 static int mmWriterFlowLag(long long now) {
-    if (!server.mm_flow_control || server.rreplay_pending_max_entries <= 0 || !replicationMMClusterWriter()) return 0;
+    if (!server.mm_flow_control || (server.rreplay_pending_max_entries <= 0 && rreplayQueueMaxMemory() == 0) || !replicationMMClusterWriter()) return 0;
     valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
     if (rt == NULL || !rt->mm_writer) return 0;
     if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL || rt->replay_fullsync_required) {
@@ -27875,7 +27937,7 @@ static int mmWriterFlowLag(long long now) {
     long long head = e && e->sent_once ? e->sent_us / 1000 : 0;
     rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)value, head, now);
     rt->mm_flow.own = (long long)rt->replay_queued_own;
-    int res = mmFlowSourceLags(&rt->mm_flow, value, (size_t)(server.rreplay_pending_max_entries / 2), rt->mm_flow.lag_ms,
+    int res = mmFlowSourceLags(&rt->mm_flow, value, (size_t)(upstreamRuntimeQueueLimit(rt) / 2), rt->mm_flow.lag_ms,
                                (long long)(rt->replay_ack_frames + rt->replay_applied_frames), (long long)rt->replay_queued_frames,
                                (long long)value, now, 0, 0);
     if (res == 0) return 0;
@@ -27931,7 +27993,7 @@ static sds encodeRespCommandFromArgv(robj **argv, int argc) {
         size_t objlen = stringObjectLen(argv[j]);
         total += 1 + sdigits10((long long)objlen) + 2 + objlen + 2;
     }
-    sds out = sdsMakeRoomFor(sdsempty(), total);
+    sds out = sdsMakeRoomForNonGreedy(sdsempty(), total);
     char aux[LONG_STR_SIZE + 3];
 
     aux[0] = '*';
@@ -28227,13 +28289,14 @@ static void upstreamRuntimeRelayWaitAdd(valkeyUpstreamRuntime *runtime, const sd
         runtime->relay_wait = listCreate();
         runtime->relay_wait->free = freeRReplayPendingFrame;
     }
-    if (server.rreplay_pending_max_entries > 0 &&
-        (unsigned long long)listLength(runtime->relay_wait) >= (unsigned long long)server.rreplay_pending_max_entries) {
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(sdsdup(frame), replay_id);
+    if (rreplayQueueOver(listLength(runtime->relay_wait) + 1, runtime->relay_wait_mem + entry->mem)) {
         serverLog(LL_WARNING,
-                  "Dropped %lu frames of a removed upstream that waited for upstream %s:%d (rreplay-pending-max-entries=%lld). "
+                  "Dropped %lu frames of a removed upstream that waited for upstream %s:%d (rreplay-pending-max-entries=%lld, rreplay-pending-max-memory=%llu). "
                   "Peer full sync request is now required.",
                   listLength(runtime->relay_wait) + 1, runtime->host ? runtime->host : "?", runtime->port,
-                  server.rreplay_pending_max_entries);
+                  server.rreplay_pending_max_entries, rreplayQueueMaxMemory());
+        freeRReplayPendingFrame(entry);
         runtime->replay_pending_dropped += listLength(runtime->relay_wait) + 1;
         runtime->replay_fullsync_required = 1;
         runtime->relay_lost = 1;
@@ -28242,7 +28305,8 @@ static void upstreamRuntimeRelayWaitAdd(valkeyUpstreamRuntime *runtime, const sd
         runtime->relay_wait = NULL;
         return;
     }
-    listAddNodeTail(runtime->relay_wait, rreplayPendingFrameCreate(sdsdup(frame), replay_id));
+    listAddNodeTail(runtime->relay_wait, entry);
+    rreplayPendingFrameOwner(entry, &runtime->relay_wait_mem);
     server.mm_relay_waited++;
 }
 
@@ -28257,9 +28321,9 @@ static void upstreamRuntimeRelayWaitMove(valkeyUpstreamRuntime *runtime) {
         runtime->relay_wait = NULL;
         return;
     }
-    long long limit = server.rreplay_pending_max_entries;
     listNode *ln;
     while ((ln = listFirst(runtime->relay_wait)) != NULL) {
+        long long limit = upstreamRuntimeQueueLimit(runtime);
         if (limit > 0 && runtime->replay_pending_frames &&
             (unsigned long long)listLength(runtime->replay_pending_frames) >= (unsigned long long)(limit / 4 * 3))
             break;
@@ -28445,6 +28509,7 @@ typedef struct mmPeerCluster {
     int refresh;
     int repair;
     list *moved;
+    size_t moved_mem; /* Memory of the frames in moved. */
     int relay_hold;
     long long relay_progress_ms;
     mmFlowSource mm_flow;
@@ -31172,8 +31237,8 @@ static void mmClusterSendWaiting(int force) {
  * that does not come in that time (a peer cluster that does not answer, a slot that stays without an owner) ends the
  * hold, and then the cap of the list and the repair of C6 apply as before. */
 static int mmPeerClusterMovedDrains(mmPeerCluster *pc, long long now) {
-    if (server.rreplay_pending_max_entries <= 0 || pc->relay_progress_ms == 0 ||
-        (unsigned long long)listLength(pc->moved) < (unsigned long long)(server.rreplay_pending_max_entries / 2))
+    long long limit = rreplayQueueLimit(listLength(pc->moved), pc->moved_mem);
+    if (limit <= 0 || pc->relay_progress_ms == 0 || (long long)listLength(pc->moved) < limit / 2)
         pc->relay_progress_ms = now;
     return mmClusterActive() && now - pc->relay_progress_ms <= MM_FLOW_RECONNECT_MS;
 }
@@ -31194,10 +31259,10 @@ static void mmPeerClusterRelayHoldEnd(mmPeerCluster *pc) {
  * check of the mesh (mmRelayHoldOn()) comes after the cheap checks. */
 static void mmPeerClusterRelayHoldUpdate(mmPeerCluster *pc) {
     long long now = mmFlowNow();
-    long long limit = server.rreplay_pending_max_entries;
     unsigned long len = listLength(pc->moved);
+    long long limit = rreplayQueueLimit(len, pc->moved_mem);
     int drains = mmPeerClusterMovedDrains(pc, now);
-    if ((unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
+    if (limit <= 0 || (unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
         if (pc->relay_hold)
             serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d %s (%lu frames). The links that relay frames go on.",
                       pc->seed_host, pc->seed_port, drains ? "are below half of their limit" : "get no owner", len);
@@ -31208,14 +31273,14 @@ static void mmPeerClusterRelayHoldUpdate(mmPeerCluster *pc) {
     pc->relay_hold = 1;
     server.mm_flow_relay_holding++;
     server.mm_flow_relay_holds++;
-    serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d are near rreplay-pending-max-entries (%lu frames). The links that relay frames wait.",
+    serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d are near rreplay-pending-max-entries or rreplay-pending-max-memory (%lu frames). The links that relay frames wait.",
               pc->seed_host, pc->seed_port, len);
 }
 
 /* Check the relay hold of pc after frames went into pc->moved. */
 static void mmPeerClusterMovedAdded(mmPeerCluster *pc) {
-    if (!pc->relay_hold && server.rreplay_pending_max_entries > 0 &&
-        (unsigned long long)listLength(pc->moved) >= (unsigned long long)(server.rreplay_pending_max_entries / 4 * 3))
+    long long limit = rreplayQueueLimit(listLength(pc->moved), pc->moved_mem);
+    if (!pc->relay_hold && limit > 0 && (long long)listLength(pc->moved) >= limit / 4 * 3)
         mmPeerClusterRelayHoldUpdate(pc);
 }
 
@@ -31248,7 +31313,6 @@ static int mmPeerClusterRelayHolds(mmPeerCluster *from) {
  * result of the other links (mmFlowLocalLag()); return it with the result of these guards. */
 static int mmPeerClusterFlowGuard(long long now, int lag) {
     if (!mmClusterActive() || server.mm_peer_clusters == NULL) return lag;
-    size_t limit = server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0;
     char name[NET_HOST_PORT_STR_LEN];
     listIter li;
     listNode *ln;
@@ -31256,7 +31320,7 @@ static int mmPeerClusterFlowGuard(long long now, int lag) {
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
         size_t value = listLength(pc->moved);
-        int guard = mmFlowGuard(&pc->mm_flow, value, limit, mmPeerClusterMovedDrains(pc, now));
+        int guard = mmFlowGuard(&pc->mm_flow, value, (size_t)rreplayQueueLimit(value, pc->moved_mem), mmPeerClusterMovedDrains(pc, now));
         if (!guard) continue;
         snprintf(name, sizeof(name), "%s:%d", pc->seed_host, pc->seed_port);
         lag |= mmFlowNote(guard, lag, "peer cluster", name, value, &pc->mm_flow, 0);
@@ -31269,16 +31333,15 @@ static int mmPeerClusterFlowGuard(long long now, int lag) {
 static void mmPeerClusterMovedCap(mmPeerCluster *pc) {
     pc->refresh = 1;
     mm_cluster_waiting_dirty = 1;
-    if (server.rreplay_pending_max_entries <= 0) return;
     unsigned long dropped = 0;
-    while ((long long)listLength(pc->moved) > server.rreplay_pending_max_entries) {
+    while (rreplayQueueOver(listLength(pc->moved), pc->moved_mem)) {
         listDelNode(pc->moved, listFirst(pc->moved));
         dropped++;
     }
     mmPeerClusterMovedAdded(pc);
     if (dropped == 0) return;
     if (!pc->repair)
-        serverLog(LL_WARNING, "Peer cluster %s:%d: frames without a known owner dropped by rreplay-pending-max-entries. "
+        serverLog(LL_WARNING, "Peer cluster %s:%d: frames without a known owner dropped by rreplay-pending-max-entries or rreplay-pending-max-memory. "
                               "The owners of the slots of this node will merge from this node.",
                   pc->seed_host, pc->seed_port);
     mmClusterNoteLost(pc, dropped);
@@ -31289,6 +31352,7 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
     entry->moved = 1;
     entry->clock = mmFrameClock(frame);
     listAddNodeTail(pc->moved, entry);
+    rreplayPendingFrameOwner(entry, &pc->moved_mem);
     mmPeerClusterMovedCap(pc);
 }
 
@@ -31437,6 +31501,7 @@ typedef struct mmWriterOrigin {
 #define MM_WRITER_REFUSED_LOG_SECS 60
 
 static list *mm_writer_parked = NULL;
+static size_t mm_writer_echo_mem = 0; /* Memory of the frames in mm_writer_echo. */
 static list *mm_writer_echo = NULL;
 static char mm_writer_primary[CLUSTER_NAMELEN + 1];
 static uint64_t mm_writer_claim = 0;
@@ -31541,9 +31606,9 @@ int replicationMMClusterWriterKeyless(client *c) {
  * (replicationMMClusterWriterHolds()). */
 int replicationMMClusterWriterQueueFull(void) {
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
-    if (server.rreplay_pending_max_entries <= 0 || runtime == NULL || !runtime->mm_writer || runtime->replay_pending_frames == NULL)
-        return 0;
-    return (unsigned long long)upstreamRuntimeUnapplied(runtime) >= (unsigned long long)server.rreplay_pending_max_entries;
+    if (runtime == NULL || !runtime->mm_writer || runtime->replay_pending_frames == NULL) return 0;
+    long long limit = upstreamRuntimeQueueLimit(runtime);
+    return limit > 0 && (long long)upstreamRuntimeUnapplied(runtime) >= limit;
 }
 
 /* Return 1 if a writer replica does a full sync after a restart (no PSYNC with the replication ID of its data): its
@@ -31756,6 +31821,7 @@ static void mmWriterRouteOne(rreplayPendingFrame *entry, const char *refused_by,
         return;
     }
     listAddNodeTail(runtime->replay_pending_frames, entry);
+    rreplayPendingFrameOwner(entry, &runtime->replay_pending_mem);
     runtime->replay_queued_frames++;
     if (!mmFrameIsOtherOrigin(entry->frame)) runtime->replay_queued_own++;
     if (runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
@@ -31820,7 +31886,7 @@ static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, 
     rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
     if (entry == NULL || !entry->sent_once || entry->replay_id != (unsigned long long)replay_id) return C_ERR;
     upstreamRuntimeHeadLeaves(runtime, ln, 0);
-    listUnlinkNode(runtime->replay_pending_frames, ln);
+    rreplayPendingListUnlink(runtime->replay_pending_frames, ln);
     zfree(ln);
     mm_writer_moved++;
     server.mm_cluster_moved_frames++;
@@ -31828,6 +31894,20 @@ static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, 
     if (upstreamRuntimeIsCurrentPrimary(runtime)) entry->primary_moved = 1;
     mmWriterRouteParts(entry, runtime->mm_node_id, (int)slot, server.unixtime);
     return C_OK;
+}
+
+/* The most memory that the frames for the peers can use (rreplay-pending-max-memory for each list), 0 if no limit: each
+ * list can have one frame more. */
+unsigned long long replicationMMQueueMemoryMax(void) {
+    unsigned long long lists = server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0;
+    if (mm_writer_echo) lists++;
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) lists += 1 + (((valkeyUpstreamRuntime *)listNodeValue(ln))->relay_wait != NULL);
+    }
+    return lists * rreplayQueueMaxMemory();
 }
 
 /* Add the frame entry to the frames that wait for their echo in the stream of the primary (mm_writer_echo), in the
@@ -31845,8 +31925,9 @@ static void mmWriterEchoAdd(rreplayPendingFrame *entry) {
         listInsertNode(mm_writer_echo, at, entry, 1);
     else
         listAddNodeHead(mm_writer_echo, entry);
+    rreplayPendingFrameOwner(entry, &mm_writer_echo_mem);
     long long cap = server.rreplay_pending_max_entries > 0 ? server.rreplay_pending_max_entries : 100000;
-    while ((long long)listLength(mm_writer_echo) > cap) {
+    while ((long long)listLength(mm_writer_echo) > cap || rreplayQueueOver(listLength(mm_writer_echo), mm_writer_echo_mem)) {
         listDelNode(mm_writer_echo, listFirst(mm_writer_echo));
         mm_writer_echo_dropped++;
     }
@@ -31856,7 +31937,7 @@ static void mmWriterEchoAdd(rreplayPendingFrame *entry) {
  * of the primary (mm_writer_echo), so it can go to a new primary after a failover. */
 static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln) {
     rreplayPendingFrame *entry = listNodeValue(ln);
-    listUnlinkNode(runtime->replay_pending_frames, ln);
+    rreplayPendingListUnlink(runtime->replay_pending_frames, ln);
     zfree(ln);
     entry->sent_once = entry->via_ref = entry->applied = 0;
     mmWriterEchoAdd(entry);
@@ -32027,7 +32108,7 @@ static list *mmWriterTakeFrames(void) {
     if (mm_writer_echo) {
         while ((ln = listFirst(mm_writer_echo)) != NULL) {
             listAddNodeTail(all, listNodeValue(ln));
-            listUnlinkNode(mm_writer_echo, ln);
+            rreplayPendingListUnlink(mm_writer_echo, ln);
             zfree(ln);
         }
     }
@@ -32039,7 +32120,7 @@ static list *mmWriterTakeFrames(void) {
         while ((fn = listFirst(runtime->replay_pending_frames)) != NULL) {
             upstreamRuntimeHeadLeaves(runtime, fn, 0);
             listAddNodeTail(all, listNodeValue(fn));
-            listUnlinkNode(runtime->replay_pending_frames, fn);
+            rreplayPendingListUnlink(runtime->replay_pending_frames, fn);
             zfree(fn);
         }
         upstreamRuntimeAppliedReset(runtime);
@@ -32534,7 +32615,7 @@ static void mmWriterLinksCron(list *links, int writer, int promoted) {
             while ((fn = listFirst(runtime->replay_pending_frames)) != NULL) {
                 rreplayPendingFrame *entry = listNodeValue(fn);
                 upstreamRuntimeHeadLeaves(runtime, fn, 0);
-                listUnlinkNode(runtime->replay_pending_frames, fn);
+                rreplayPendingListUnlink(runtime->replay_pending_frames, fn);
                 zfree(fn);
                 entry->moved = 1;
                 mmWriterRoute(entry, runtime->mm_node_id);
@@ -33101,6 +33182,8 @@ static void mmPeerClusterRouteMoved(mmPeerCluster *pc) {
     listIter li;
     listNode *ln;
     listRewind(waiting, &li);
+    while ((ln = listNext(&li)) != NULL) rreplayPendingFrameOwner(listNodeValue(ln), NULL);
+    listRewind(waiting, &li);
     while ((ln = listNext(&li)) != NULL) {
         rreplayPendingFrame *entry = listNodeValue(ln);
         int argc = 0;
@@ -33135,7 +33218,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
     if (entry == NULL || !entry->sent_once || entry->replay_id != (unsigned long long)replay_id) return C_ERR;
     upstreamRuntimeHeadLeaves(runtime, ln, 1);
-    listUnlinkNode(runtime->replay_pending_frames, ln);
+    rreplayPendingListUnlink(runtime->replay_pending_frames, ln);
     server.mm_cluster_moved_frames++;
     if (entry->parked) {
         freeRReplayPendingFrame(entry);
@@ -33153,6 +33236,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     entry->sent_once = entry->via_ref = 0;
     entry->moved = 1;
     listLinkNodeTail(pc->moved, ln);
+    rreplayPendingFrameOwner(entry, &pc->moved_mem);
     mmPeerClusterMovedCap(pc);
     return C_OK;
 }

@@ -43,6 +43,7 @@ void mmEpochContentToggle(int dbid, const char *name, size_t len, uint64_t h);
 int mmEpochNeedsRebuild(void);
 
 void mmEpochCron(void);
+size_t mmEpochMemory(void);
 int mmEpochLatest(long long *epoch, uint64_t *lsdb, uint64_t *digest);
 int mmEpochResult(long long epoch, uint64_t *lsdb, uint64_t *digest);
 int mmEpochSlotsResult(long long epoch, const unsigned char *link, uint64_t *sethash, uint64_t *digest);

@@ -600,3 +600,76 @@ start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
         assert_equal [expr {1001 - [s evicted_keys]}] [r dbsize]
     }
 }
+
+# Write n values of 1000 bytes to the keys <prefix>:0 to <prefix>:<keys - 1>, and return the number of errors.
+proc mme_load {c prefix n keys size} {
+    set errors 0
+    set value [string repeat x $size]
+    for {set i 0} {$i < $n} {incr i} {if {[catch {$c set $prefix:[expr {$i % $keys}] $value}]} {incr errors}}
+    return $errors
+}
+
+# The frames that wait for a peer that is down, and the keys of the open epochs (no epoch closes while a member is down),
+# have their own limits. They do not count for maxmemory: else the node evicts its keys for them, and then gives OOM.
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    set A [srv -1 client]
+    set P [srv 0 client]
+    $A replicaof add [srv 0 host] [srv 0 port]
+    $P replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+    $A config set repl-backlog-size 100kb
+    mme_load $A q 1000 1000 1000
+    mme_load $A e 5000 5000 1
+    wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence before the split"}
+    foreach n [list $A $P] {
+        $n config set requirepass [expr {$n eq $A ? "a" : "p"}]
+        $n client kill type normal skipme yes
+        $n client kill type replica
+        $n client kill type primary
+    }
+    wait_for_condition 100 100 {[status $A mm_peers_connected] == 0} else {fail "the peer is still connected"}
+
+    test {MM maxmemory: a frame in the queue of a peer that is down uses about the size of its data} {
+        set before [s -1 used_memory]
+        assert_equal 0 [mme_load $A q 3000 1000 1000]
+        assert_equal 3000 [status $A mm_pending_frames]
+        assert_equal 0 [status $A mm_queue_memory_max]
+        assert_lessthan [expr {([s -1 used_memory] - $before) / 3000}] 1900
+    }
+
+    test {MM maxmemory: the frames that wait for a peer that is down do not cause OOM or evictions} {
+        $A config set maxmemory [expr {[s -1 used_memory] - [status $A mm_queue_memory] + 1500000}]
+        assert_equal 0 [mme_load $A q 3000 1000 1000]
+        assert_morethan [status $A mm_queue_memory] 6000000
+        assert_equal 268435456 [status $A mm_queue_memory_max]
+        assert_morethan [s -1 mem_not_counted_for_evict] [status $A mm_queue_memory]
+        $A config set maxmemory-policy allkeys-random
+        assert_equal 0 [mme_load $A q 1000 1000 1000]
+        assert_equal 0 [s -1 evicted_keys]
+        assert_equal 6000 [$A dbsize]
+        $A config set maxmemory 0 maxmemory-policy noeviction
+    }
+
+    test {MM maxmemory: the keys of the open epochs do not cause OOM while a peer is down} {
+        for {set i 0} {$i < 100 && [status $A mm_epoch_memory] < 800000} {incr i} {mme_load $A e 5000 5000 2}
+        assert_morethan [status $A mm_epoch_memory] 800000
+        $A config set maxmemory [expr {[s -1 used_memory] - [status $A mm_epoch_memory] - [status $A mm_queue_memory] + 400000}]
+        assert_equal 0 [mme_load $A e 100 100 2]
+        assert_morethan [status $A mm_epoch_memory] 800000
+        $A config set maxmemory 0
+    }
+
+    test {MM maxmemory: rreplay-pending-max-memory limits the queue of a peer that is down, and the peer gets the data with a merge} {
+        $A config set maxmemory 0 rreplay-pending-max-memory 100kb
+        assert_equal 0 [mme_load $A q 300 300 1100]
+        assert_lessthan_equal [status $A mm_queue_memory] 102400
+        assert_match {*replay_fullsync_required=1*} [$A info everything]
+        assert_equal 102400 [status $A mm_queue_memory_max]
+        foreach n [list $A $P] {$n config set requirepass ""}
+        wait_for_condition 600 100 {[mme_same $A $P]} else {fail "no convergence after the link is back"}
+        assert_equal 1100 [$P strlen q:299]
+        wait_for_condition 50 100 {[status $A mm_queue_memory] == 0} else {fail "[status $A mm_queue_memory] bytes in empty queues"}
+    }
+}
+}

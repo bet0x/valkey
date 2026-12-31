@@ -2631,6 +2631,7 @@ void initServerConfig(void) {
     server.rreplay_seen_order = NULL;
     server.rreplay_seq = 0;
     server.rreplay_pending_max_entries = CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES;
+    server.rreplay_pending_max_memory = 0;
     server.mvcc_key_clock = NULL;
     server.mvcc_clock = 0;
     server.mvcc_rdb_clock_max_entries = CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES;
@@ -8063,6 +8064,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                 "mm_peers_configured:%d\r\n", h.peers_configured,
                                 "mm_peers_connected:%d\r\n", h.peers_connected,
                                 "mm_pending_frames:%llu\r\n", h.pending_frames,
+                                "mm_queue_memory:%zu\r\n", replicationMMQueueMemory(),
+                                "mm_queue_memory_max:%llu\r\n", replicationMMQueueMemoryMax(),
                                 "mm_origin_id:%s\r\n", server.mm_origin_id));
         info = genMultiMasterInfoString(info);
     }

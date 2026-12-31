@@ -174,6 +174,7 @@ struct ValkeyModule;
 #define CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES 200000
 #define CONFIG_DEFAULT_MVCC_TOMBSTONE_MAX_AGE 86400
 #define CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES 50000
+#define RREPLAY_PENDING_AUTO_MAX_MEMORY (256ull * 1024 * 1024)
 #define CONFIG_DEFAULT_MM_OPS_MAX_ENTRIES 10000000
 #define CONFIG_DEFAULT_MM_OPS_KEY_MAX_ENTRIES 100000
 #define CONFIG_DEFAULT_MM_OPS_KEEP_MEMORY (64 * 1024 * 1024)
@@ -1934,6 +1935,8 @@ typedef struct rreplayPendingFrame {
     long long sent_us; /* Monotonic time (us) of the last send of the frame. */
     int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
     int via_ref;       /* 1 if the frame was sent on the current connection as a reference frame through a via node. */
+    size_t mem;        /* The memory of the entry in *owner_mem and in the total of all queues. */
+    size_t *owner_mem; /* The memory count of the list that has the entry, NULL if it is in none. */
     int primary_moved; /* Writer replica: 1 if its primary answered -MMMOVED (it reset the keys of the frame on its replicas). */
     int foreign;       /* A primary that was a writer replica: 1 if the keys of the frame went from it (another shard owns its slot). */
     int parked;        /* Cluster mode: 1 if a copy of the frame waits for a map of each peer cluster (a link in no map). */
@@ -2087,6 +2090,8 @@ typedef struct valkeyUpstreamRuntime {
     long long mm_dead_failed;                    /* Monotonic ms since when each read of CLUSTER NODES shows the peer node as failed, 0: none. */
     long long mm_dead_failed_at;                 /* Monotonic ms of the last such read. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
+    size_t replay_pending_mem;                   /* Memory of the frames in replay_pending_frames. */
+    size_t relay_wait_mem;                       /* Memory of the frames in relay_wait. */
     list *relay_wait;                            /* Frames of other origins of a removed upstream that wait for room in the queue. */
     int relay_hold;                              /* 1 while the queue is near rreplay-pending-max-entries and the links that relay frames wait. */
     unsigned long long relay_done;               /* ACKs and applied frames of the queue at its last ACK. */
@@ -2835,6 +2840,7 @@ struct valkeyServer {
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];                   /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
     char *mm_origin_id_config;                                   /* multi-master-origin-id config, or NULL. */
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
+    unsigned long long rreplay_pending_max_memory;               /* Per-upstream pending replay frame queue cap in bytes, 0: automatic. */
     long long mm_ops_max_entries;                                /* Limit of the entries of the partial write logs (0: no limit). */
     long long mm_ops_key_max_entries;                            /* Limit of the entries of the partial write log of one key (0: no limit). */
     unsigned long long mm_ops_keep_memory;                       /* Bytes. Limit of the partial writes that stay after a forced GC for a peer that is away. */
@@ -4600,6 +4606,8 @@ sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataEpochNew(void);
 void replicationMMRefStreamTell(void);
+size_t replicationMMQueueMemory(void);
+unsigned long long replicationMMQueueMemoryMax(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);
 void createReplicationBacklog(void);
