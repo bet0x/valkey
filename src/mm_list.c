@@ -1247,7 +1247,8 @@ static mmListState *mmlFindState(sds mk) {
 
 /* The state of a key. create 1: a missing state is made with base IDs for the current list. create 2: a missing state
  * is made with no elements. The base clock of a new state is the clock of the last write of the full key (the key clock,
- * or a newer flush): a key without a state had no list writes since then. */
+ * or a newer flush): a key without a state had no list writes since then. A list that this node lost without a delete
+ * (replicationMMKeyIsPartial()) gets the state of an evicted list without a base clock: the other nodes have it. */
 static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
     sds mk = mmlComposeKey(dbid, keyobj);
     mmListState *st = mmlFindState(mk);
@@ -1264,11 +1265,12 @@ static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
     st->mk = sdsdup(mk);
     const char *tie_break = NULL;
     mvccTieBuf tie_buf;
-    uint64_t reset = replicationMMKeyResetClock(dbid, keyobj, &tie_break, &tie_buf);
-    st->base = (mmlClock){reset, mmlTieBreakOrigin(reset ? tie_break : NULL)};
-    st->gen = ++mml.gen;
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = create == 1 ? dbFind(db, objectGetVal(keyobj)) : NULL;
+    st->evicted = o == NULL && replicationMMKeyIsPartial(dbid, keyobj);
+    uint64_t reset = st->evicted ? 0 : replicationMMKeyResetClock(dbid, keyobj, &tie_break, &tie_buf);
+    st->base = (mmlClock){reset, mmlTieBreakOrigin(reset ? tie_break : NULL)};
+    st->gen = ++mml.gen;
     if (o && o->type == OBJ_LIST) mmlStateSetBase(st, listTypeLength(o), 1);
     dictAdd(mml.states, sdsdup(mk), st);
     if (mkp)

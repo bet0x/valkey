@@ -395,6 +395,42 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
     }
 
+    test "MM cluster away: a key that a node lost and that got a write of the peer cluster is not a delete" {
+        mmca_fill zz [list $tag0] $A $B {0} {3}
+        for {set i 0} {$i < 10} {incr i} {
+            R 1 SET "{$tag1}zz:ls:$i" v EX 9000
+            R 1 HSET "{$tag1}zz:lh:$i" f v g v
+            R 1 RPUSH "{$tag1}zz:ll:$i" a b c
+            R 1 SADD "{$tag1}zz:le:$i" a b
+        }
+        wait_for_condition 100 100 {[mmca_count $B *zz:l?:*] == 40} else {fail "the keys did not reach cluster B"}
+        after 2100
+        R 1 EVAL {server.set_repl(server.REPL_NONE); for _, k in ipairs(ARGV) do for i = 0, 9 do server.call('del', KEYS[1] .. 'zz:' .. k .. ':' .. i) end end} 1 "{$tag1}" ls lh ll le
+        assert_equal 0 [mmca_count {1} *zz:l?:*]
+        for {set i 0} {$i < 10} {incr i} {
+            R 4 PERSIST "{$tag1}zz:ls:$i"
+            R 4 HDEL "{$tag1}zz:lh:$i" f
+            R 4 LPOP "{$tag1}zz:ll:$i"
+            R 4 EXPIRE "{$tag1}zz:le:$i" 9000
+        }
+        after 2100
+        assert_equal 0 [mmca_count {1} *zz:l?:*]
+        set before [mmca_sum $B mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        mmca_delete zz [list $tag0] {0}
+        mmca_pad [concat {0 1} $B]
+        foreach i {0 1} {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        after 5000
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {0 40} [list [mmca_count $c "{$tag0}zz:old*"] [mmca_count $c "{$tag1}zz:l?:*"]]
+        }
+        assert_equal {b c} [R 1 LRANGE "{$tag1}zz:ll:3" 0 -1]
+        assert {[R 1 TTL "{$tag1}zz:le:3"] > 8000 && [R 1 TTL "{$tag1}zz:ls:3"] == -1}
+        assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+    }
+
     test "MM cluster away: with mm-remove-deleted-keys no on one cluster the keys come back on both clusters" {
         mmca_fill n $tags $A $B $A $B
         foreach i {0 1 2} {R $i CONFIG SET mm-remove-deleted-keys no}

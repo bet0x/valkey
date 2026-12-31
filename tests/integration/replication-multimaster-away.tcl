@@ -1919,3 +1919,146 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 }
+
+# Writes that do not make a key: {type start write}. mma_lost_make writes a key of the table on node n.
+set ::mma_lost_kinds {
+    persist   string {set $k 1 ex 9000}         {persist $k}
+    expire    string {set $k 1}                 {expire $k 9000}
+    getex     string {set $k 1 ex 9000}         {getex $k persist}
+    hexpire   hash   {hset $k f 1 g 1}          {hexpire $k 9000 fields 1 f}
+    hpersist  hash   {hsetex $k ex 9000 fields 2 f 1 g 1} {hpersist $k fields 1 f}
+    hdel      hash   {hset $k f 1 g 1}          {hdel $k f}
+    hash      hash   {hset $k f 1 g 1}          {expire $k 9000}
+    srem      set    {sadd $k f g}              {srem $k f}
+    set       set    {sadd $k f g}              {expire $k 9000}
+    zrem      zset   {zadd $k 1 f 1 g}          {zrem $k f}
+    zset      zset   {zadd $k 1 f 1 g}          {expire $k 9000}
+    lpop      list   {rpush $k a b c}           {lpop $k}
+    lset      list   {rpush $k a b c}           {lset $k 0 z}
+    ltrim     list   {rpush $k a b c}           {ltrim $k 0 1}
+    list      list   {rpush $k a b c}           {expire $k 9000}
+    stream    stream {xadd $k 1-1 f v}          {expire $k 9000}
+}
+
+# The nodes remove the keys of the table with a script that does not go to the other nodes: no node deletes them.
+proc mma_lose {n} {
+    $n eval {server.set_repl(server.REPL_AOF); for _, k in ipairs(server.call('keys', 'lost:*')) do server.call('del', k) end} 0
+}
+
+# The value and the expire time of each key of the table on node n.
+proc mma_lost_state {n} {
+    set state {}
+    foreach {name type start write} $::mma_lost_kinds {
+        lappend state $name [$n debug digest-value lost:$name] [$n pexpiretime lost:$name]
+    }
+    return $state
+}
+
+# A loses keys without a delete, then P writes them. A gets the frames, but such a write makes no key. The key clock of P is then
+# newer than the loss, and A has all writes of P up to it. The keys must stay on P after an outage in which the GC removed all
+# clocks, and come back on A with a repair. The keys sure:*, which A deleted, go. early: the GC removes the state of the lost keys
+# before the writes of P. A restarts in the outage: with an RDB (no) or an AOF (yes). The GC keeps the clock of a missing key
+# with a TTL (6 keys).
+if {[mm_net_supported]} {
+foreach {first repair early restart} {A no no {} P no yes no {} yes no yes} {
+mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no appendonly [expr {$restart eq {yes} ? {yes} : {no}}]] {
+    test "MM away: a key that a node lost and that got a write of the peer stays after an outage, first merge {$first}, repair $repair, early GC $early, AOF of the restart {$restart}" {
+        lassign $nodes A P
+        foreach {name type start write} $::mma_lost_kinds {
+            set k lost:$name
+            $A {*}[subst -nocommands $start]
+        }
+        for {set i 0} {$i < 5} {incr i} {$A set sure:$i v}
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the loss"}
+        mma_wait_covered $nodes
+        mma_lose $A
+        if {$early} {
+            $A config set mvcc-tombstone-max-age 1
+            after 4000
+            $A config set mvcc-tombstone-max-age 3600
+        }
+        foreach {name type start write} $::mma_lost_kinds {
+            set k lost:$name
+            $P {*}[subst -nocommands $write]
+        }
+        for {set i 0} {$i < 5} {incr i} {$P set sure:$i w}
+        set state [mma_lost_state $P]
+        mma_wait_covered $nodes
+        assert_equal {0 16} [list [mma_count $A lost:*] [mma_count $P lost:*]]
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 5} {incr i} {$A del sure:$i}
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $P set padp $pad
+        }
+        if {$restart ne {}} {
+            $A config set save "3600 1"
+            restart_server -1 true false
+            set A [srv -1 client]
+            set nodes [list $A $P]
+            assert_equal 0 [mma_count $A lost:*]
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        after 3000
+        foreach n $nodes {
+            wait_for_condition 100 100 {[status $n mvcc_tombstones] <= 6} else {fail "[status $n mvcc_tombstones] tombstones"}
+        }
+        foreach n $nodes {$n config set mm-divergence-repair $repair}
+        if {$first ne {}} {
+            set at [expr {$first eq {P}}]
+            mm_net_control [lindex $net [expr {1 - $at}]] "heal *"
+            wait_for_condition 300 100 {[[lindex $nodes $at] exists [lindex {padp pad} $at]]} else {fail "the first node did not merge"}
+        }
+        mm_net_heal $net
+        wait_for_condition 300 100 {[mma_count $A sure:*] == 0 && [mma_count $P sure:*] == 0 && [$A exists padp] && [$P exists pad]} else {
+            fail "sure [mma_count $A sure:*] [mma_count $P sure:*]"
+        }
+        assert_equal $state [mma_lost_state $P]
+        foreach n $nodes {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {
+            fail "sure [mma_count $A sure:*] [mma_count $P sure:*], lost [mma_count $A lost:*] [mma_count $P lost:*]"
+        }
+        foreach n $nodes {assert_equal $state [mma_lost_state $n]}
+        if {$restart eq {}} {assert_equal 5 [status $P mm_away_keys_removed]}
+    }
+}
+}
+
+# A loses keys, and only A gets a later write of P to them. A then has the clock of that write without the key. C has the older
+# state of the keys: in its merge with A that clock is no delete. Then all nodes get the data of P, also the TTLs.
+mma_mesh 3 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no] {
+    test "MM away: the clock of a write that came for a lost key is no delete for a third node, and the TTL comes back with the key" {
+        lassign $nodes A P C
+        foreach {name type start write} $::mma_lost_kinds {
+            set k lost:$name
+            $A {*}[subst -nocommands $start]
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the loss"}
+        mma_wait_covered $nodes
+        mma_lose $A
+        mm_net_cut $net {2} {0 1} reject
+        wait_for_condition 100 100 {[status $C mm_mesh_closed] == 0} else {fail "the links are up"}
+        foreach {name type start write} $::mma_lost_kinds {
+            set k lost:$name
+            $P {*}[subst -nocommands $write]
+        }
+        $P set last 1
+        set state [mma_lost_state $P]
+        wait_for_condition 100 100 {[$A exists last]} else {fail "A did not get the writes"}
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {foreach n $nodes name {pada padp padc} {$n set $name $pad}}
+        mm_net_cut $net {1} {0 2} reject
+        after 500
+        foreach i {0 2} {mm_net_control [lindex $net $i] "heal [dict get [lindex $net [expr {2 - $i}]] src]"}
+        wait_for_condition 300 100 {[$C exists pada]} else {fail "C did not merge"}
+        after 1000
+        assert_equal 16 [mma_count $C lost:*]
+        mm_net_heal $net
+        foreach n $nodes {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "lost [lmap n $nodes {mma_count $n lost:*}]"}
+        foreach n $nodes {assert_equal $state [mma_lost_state $n]}
+    }
+}
+}

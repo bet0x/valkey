@@ -1419,6 +1419,10 @@ In doubt, the key stays on all nodes:
   come back on all nodes. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
 - A node that evicted keys, that ran a script with `server.set_repl(server.REPL_NONE)` that wrote, that lost data in a crash, that started from an AOF without a clean shutdown, or that had
   multi-master off: its missing keys up to that time are not deletes.
+  If a peer later writes such a missing key with a command that does not make a key (`EXPIRE`, `PERSIST`, `HDEL`, `SREM`,
+  `LPOP`, `LTRIM` and the like), the time of that write counts in place of it. The key stays on the peer, and a repair
+  brings it back with its TTL. But a key that the node really deleted before that write can then also come back after a
+  long outage. With `mm-divergence-repair yes` this time is short: the repair brings the lost keys back.
   A merge brings the evicted keys back, also lists, with the writes that the node got after the eviction. A key that a
   partial write (`INCR`, `APPEND`, `HSET`, `SADD`, `XADD`) made again on such a node has only the newer part of the data:
   in a merge the other node gives the older part. The same is true for elements that such a script removed (`HDEL`, `SREM`,

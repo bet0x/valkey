@@ -15507,6 +15507,8 @@ static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots) 
     if (dbid < 0 && (slots == NULL || mmSlotsAll(slots)) && ts >= mvcc_removed_clock) mvcc_removed_clock = 0;
 }
 
+static int mvccGcKeepsTtlRegister(sds mvcc_key, uint64_t cutoff);
+
 typedef struct mvccPartialGcScan {
     uint64_t cutoff;
     list *victims;
@@ -15515,11 +15517,12 @@ typedef struct mvccPartialGcScan {
 static void mvccPartialGcOne(void *privdata, void *entry) {
     mvccPartialGcScan *gc = privdata;
     dictEntry *de = entry;
-    if (dictGetUnsignedIntegerVal(de) >= gc->cutoff || mvccComposedKeyExists(dictGetKey(de))) return;
+    if (dictGetUnsignedIntegerVal(de) >= gc->cutoff || mvccComposedKeyExists(dictGetKey(de)) || mvccGcKeepsTtlRegister(dictGetKey(de), gc->cutoff)) return;
     listAddNodeTail(gc->victims, sdsdup(dictGetKey(de)));
 }
 
-/* A step of the GC of the state of the keys that do not exist, until the deadline (mvccPartialGet()). */
+/* A step of the GC of the state of the keys that do not exist, until the deadline (mvccPartialGet()). The state stays with
+ * a key clock that the GC keeps for its TTL register: without the state that clock is a delete. */
 static void mvccPartialGc(uint64_t cutoff, long long deadline) {
     if (dictSize(mvcc_partial) == 0) return;
     mvccPartialGcScan gc = {cutoff, listCreate()};
@@ -16263,6 +16266,33 @@ static int mvccStreamLastAddWrite(mvccKeyElems *e, struct serverCommand *cmd, ro
         if (mvccStreamLastAdd(e, &id, ts, tie_break)) changed = 1;
     }
     return changed;
+}
+
+static void mmMissingUpTo(uint64_t clock);
+
+/* A write of a peer with clock ts (EXPIRE, PERSIST, HDEL, SREM, LTRIM and so on) changed nothing here. Such a write does
+ * not make a key, so the peer has each of its keys that is missing here. If this node has no tombstone of the key, it
+ * lost the key without a delete: the write raises the clock of the key on the peer, but the missing key still proves no
+ * delete. A stamp of the write (mvccStampCommandKeys()) gives the missing key the same clock, which then is no delete
+ * too (mvccPartialGet()). */
+static void mvccNoteWriteOfMissing(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
+    if (!server.active_replica || !server.multi_master || ts == 0 || dbid < 0 || mvccIsKeyDeleteCommand(cmd)) return;
+    getKeysResult keys;
+    initGetKeysResult(&keys);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &keys);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = keys.keys[i].pos;
+        if (pos < 0 || pos >= argc || (keys.keys[i].flags & CMD_KEY_RO)) continue;
+        if (dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[pos])) != NULL) continue;
+        uint64_t since = mvccPartialLocal(dbid, argv[pos]);
+        if (since >= ts || (since == 0 && mvccGetOwnKeyClock(dbid, argv[pos]) != 0)) continue;
+        sds mk = mvccComposeKey(dbid, argv[pos]);
+        mvccPartialSet(mk, ts);
+        sdsfree(mk);
+        if (ts > mvcc_removed_clock) mvcc_removed_clock = ts;
+        mmMissingUpTo(ts);
+    }
+    getKeysFreeResult(&keys);
 }
 
 static void mvccStampSeenRemove(mvccKeyElems *e, robj **argv, int argc, uint64_t ts, const char *tie_break);
@@ -21963,7 +21993,8 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
 }
 
 /* The end of the merge of a collection or list key: the reset, value, TTL and key clocks, and the TTL of the key.
- * local and local_expire are the local key before the merge. */
+ * local and local_expire are the local key before the merge. A key that did not exist here and that the merge makes gets
+ * the TTL of the local entry, if its TTL clock is not older: a TTL write that came for the missing key. */
 static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire, mvccKeyElems *pe, mvccKeyElems *le, uint64_t peer_ts, const char *peer_tb, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
         if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteStateChange(mvccGcRemoves(pe->reset.ts));
@@ -21996,6 +22027,13 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
     } else if (le->meta.ts != 0) {
         mvccMergeTtlHistory(le, ls, ps);
         if (!mvccTtlSideSame(le, ls)) mvccMergeNoteStateChange(mvccGcRemoves(le->meta.ts));
+        long long expire = le->expire;
+        if (expire == MVCC_EXPIRE_UNKNOWN && mvccClockEqual(&pe->meta, &le->meta)) expire = peer_expire;
+        if (local == NULL && expire != -1 && expire != MVCC_EXPIRE_UNKNOWN && dbFind(db, objectGetVal(keyobj)) != NULL && getExpire(db, keyobj) != expire) {
+            robj **ttl = mvccArgv(3, "PEXPIREAT", keyobj);
+            ttl[2] = createStringObjectFromLongLong(expire);
+            mvccExecLocal(dbid, ttl, 3);
+        }
     }
     if (mvccClockIsNewer(peer_ts, peer_tb, &le->key)) {
         int changes = mvccClockChanges(peer_ts, peer_tb, &le->key);
@@ -23573,11 +23611,11 @@ static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts) {
 
 /* Return 1 if the peer key clock ts of a key is no delete: the peer removed the key without a delete (mvccPartialGet()),
  * or made it again after that, and the load compared its value. The element clocks that the peer still has are deletes of
- * elements: a local collection then merges with them as with an empty peer collection. A key with a list state on a side
- * keeps the rules of the list merge. */
+ * elements: a local collection then merges with them as with an empty peer collection. A key with a list state on the peer
+ * keeps the rules of the list merge. Without that state the peer knows nothing of the list. */
 static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
-    if (since == 0 || ts > since || mmListHasState(mvcc_key, sdslen(mvcc_key)) || mvccFindPeerList(rsi, mvcc_key) != NULL) return 0;
+    if (since == 0 || ts > since || mvccFindPeerList(rsi, mvcc_key) != NULL) return 0;
     if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 1;
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (mvccIsCollection(local) && mvccFindPeerKeyElems(rsi, mvcc_key) != NULL) mvccMergeCollectionAtTombstone(dbid, keyobj, rsi, mvcc_key, ts);
@@ -38931,10 +38969,12 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mvccExpireHoldBegin(&hold, payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     replicationMMTtlWriteNote(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
     server.rreplay_exec_depth++;
+    long long dirty = server.dirty;
     call(exec_client, mvccReplayCallFlags(exec_client));
     server.rreplay_exec_depth--;
     mvccExpireHoldEnd(&hold);
     server.cmd_time_snapshot = time_snapshot;
+    if (server.dirty == dirty) mvccNoteWriteOfMissing(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts);
     if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 0);
     if (mvcc_ts == 0) mmUnclockedDataNote();
     if (seen_argv)
@@ -44011,17 +44051,22 @@ void replicationMMRemoveDeletedKeysChanged(void) {
     mm_away.in.limit = mm_away.out.limit = 0;
 }
 
+/* The missing keys of this node with a clock up to clock, and those without a clock, prove no delete. */
+static void mmMissingUpTo(uint64_t clock) {
+    if (!mmClusterProto()) {
+        mmGapsAddUpTo(clock);
+        return;
+    }
+    if (clock > mm_proof.floor) mm_proof.floor = clock;
+    mmUnshownRaise(clock);
+}
+
 /* This node removes a key without a clock (an eviction, a write of a script or a module that does not go to the
  * replicas), or a merge does not take a key of the peer RDB (a database that this node does not have): from now on its missing keys with an older clock prove no delete. */
 void replicationMMKeyMissingNote(void) {
     if (!server.active_replica || !server.multi_master) return;
     uint64_t now = (uint64_t)ustime();
-    if (mmClusterProto()) {
-        mm_proof.floor = server.mvcc_clock > now ? server.mvcc_clock : now;
-        mmUnshownRaise(mm_proof.floor);
-        return;
-    }
-    mmGapsAddUpTo(server.mvcc_clock > now ? server.mvcc_clock : now);
+    mmMissingUpTo(server.mvcc_clock > now ? server.mvcc_clock : now);
 }
 
 
