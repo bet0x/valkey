@@ -18803,12 +18803,8 @@ static int mvccGcLastsWait(const mvccKeyElems *e) {
     return 0;
 }
 
-/* The value of the composed key mk if the element GC keeps a record of its elements (mvccAges), or can start one: the
- * reset clock is newer than mvcc_ages.safe, so a node that is away can lack a write of it, and there is room. A new
- * record needs a reset clock that such a node can have, or none, if the records use more than half of their limit. Else
- * NULL, and a record of the entry goes. A node that never had a peer keeps no record. */
-static robj *mvccAgesValue(sds mk, mvccKeyElems *e) {
-    if (e->ages == NULL && mvcc_gc.cutoff <= mvcc_ages.safe) return NULL;
+/* mvccAgesValue() also when the GC removes only what all nodes have. */
+static robj *mvccAgesRoom(sds mk, mvccKeyElems *e) {
     int valid = mvccAgesValid(e), dbid;
     uint64_t safe = mvcc_ages.safe;
     int peers = safe || mmDeadNodeHolds() || (server.upstream_runtime && listLength(server.upstream_runtime));
@@ -18832,6 +18828,14 @@ static robj *mvccAgesValue(sds mk, mvccKeyElems *e) {
     return mvccIsCollection(o) ? o : NULL;
 }
 
+/* The value of the composed key mk if the element GC keeps a record of its elements (mvccAges), or can start one: the
+ * reset clock is newer than mvcc_ages.safe, so a node that is away can lack a write of it, and there is room. A new
+ * record needs a reset clock that such a node can have, or none, if the records use more than half of their limit. Else
+ * NULL, and a record of the entry goes. A node that never had a peer keeps no record. */
+static robj *mvccAgesValue(sds mk, mvccKeyElems *e) {
+    return e->ages == NULL && mvcc_gc.cutoff <= mvcc_ages.safe ? NULL : mvccAgesRoom(mk, e);
+}
+
 /* The newest partial write that can be in the value of the key mk and that has no entry in its log. */
 static uint64_t mvccAgesOpsOf(sds mk) {
     uint64_t mark = mmOpsGcMark(mk, sdslen(mk));
@@ -18841,20 +18845,21 @@ static uint64_t mvccAgesOpsOf(sds mk) {
 /* The GC removes from the log of the key mk an entry with the clock (ts, tie_break) of the element name. Return 1 if the
  * record of the key has it (mvccAges), or if all nodes have the write and the key has no record. Else the GC mark of the
  * key shows the write (replicationMMOpMark()). A node that does not remove state itself (a plain replica, the load of an
- * AOF) gets its records with the KEY items, so it starts none. */
-int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break) {
+ * AOF) gets its records with the KEY items, so it starts none. merged: the end of a merge removes the entry, after the
+ * merge of the elements. This is no GC, so it starts a record also if the GC removes only what all nodes have. */
+int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, int merged) {
     int dbid;
     robj *keyobj;
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     mvccKeyElems *e = de ? dictGetVal(de) : NULL;
     int valid = mvccAgesValid(e);
     if (!valid && ts <= mvcc_ages.safe) return 1;
-    if (!valid && (server.loading || !server.active_replica || !server.multi_master || server.mm_merging)) return 0;
+    if (!valid && (!server.active_replica || !server.multi_master || (!merged && (server.loading || server.mm_merging)))) return 0;
     mmSnapBefore(MM_SNAP_ELEMS, mk);
     robj *o = mmAwayValue(mk, &dbid, &keyobj);
     if (!valid && o && (o->type == OBJ_HASH || o->type == OBJ_ZSET)) {
         e = mvccGetKeyElems(dbid, keyobj, 1);
-        if (mvccAgesValue(mk, e) && !mvccAgesOver(sizeof(mvccAges) + 128)) {
+        if ((merged ? mvccAgesRoom(mk, e) : mvccAgesValue(mk, e)) && !mvccAgesOver(sizeof(mvccAges) + 128)) {
             mvccAgesNew(e, mvccAgesOpsOf(mk));
             valid = 1;
         }
@@ -44690,8 +44695,9 @@ static int mmAwayBareParts(const mmAwaySide *side, sds mk, const mvccKeyElems *e
  *   clock. So a remove of another element, or a write of one, took this element away in the merge. Also with a partial
  *   write that the side can lack. An element without an element clock can have its own clock in the record of e
  *   (mvccAges). Only that clock tells if the side had the write: the reset clock of e can be the clock of another
- *   element, also of one that the side wrote. The partial writes in the log then apply again on the value of the
- *   element at the end of the merge, also if they are older than the delete (replicationMMAwayOpKept())
+ *   element, also of one that the side wrote. A clock in the record that is newer than the element clock is a partial
+ *   write. The partial writes in the log then apply again on the value of the element at the end of the merge, also if
+ *   they are older than the delete (replicationMMAwayOpKept())
  * - 0: the clocks decide. Also for a side that can lack older writes of the key: it gives no proof. */
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *own, int ops, const mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock) {
     if (since) return 0;
@@ -44700,7 +44706,12 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
     mvccClock age;
     int open;
     if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open)) return 1;
-    if (own == NULL && mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) c = &age;
+    if (mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) {
+        if (own == NULL)
+            c = &age;
+        else if (ops && mvccClockIsNewer(age.ts, age.tie_break, own) && mmAwayNeverHad(side, age.ts, age.tie_break))
+            open = 1;
+    }
     if (reset->ts >= side->gc || (c->ts <= flush && !(c->ts == 0 && open))) return 0;
     const char *tie_break;
     uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break) : 0;

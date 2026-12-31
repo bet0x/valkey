@@ -78,7 +78,7 @@ void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
 int replicationMMKeyIsPartial(int dbid, robj *key);
-int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break);
+int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, int merged);
 void replicationMMOpMark(sds mk, uint64_t ts);
 int replicationMMOpMarkStays(uint64_t ts);
 void replicationMMOpMarkGone(uint64_t ts);
@@ -6445,7 +6445,7 @@ static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
     for (size_t i = 0; i < n; i++) {
         mmoEntry *en = mmoAt(k, i);
         if (waits && !en->peer_had) replicationMMAwayWritten(mk);
-        if (en->kind == MMO_STRING || en->elem == NULL || !replicationMMOpGone(mk, en->elem, en->ts, en->tb)) noted = 0;
+        if (en->kind == MMO_STRING || en->elem == NULL || !replicationMMOpGone(mk, en->elem, en->ts, en->tb, 0)) noted = 0;
     }
     return noted;
 }
@@ -6831,8 +6831,9 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
  * floor as the GC floor of the key (a GC mark at the clock before floor, mmOpsKeyFloor()). A key without a log on both
  * sides needs no floor: its value holds no partial write that is not in a GC mark. The entries of an element that the
  * merge keeps against an older delete (replicationMMAwayOpKept()) apply too, but they leave the log as in a GC: the
- * delete is newer, so a later merge would refuse them. Return the number of applied peer
- * entries that this node did not have. */
+ * delete is newer, so a later merge would refuse them. The record of the key gets their clocks, or the node that made
+ * the delete would not see in its own merge which element has a write that it never had. Return the number of applied
+ * peer entries that this node did not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     mmoMergeMarksEnd(floor);
     if (mmo.merge == NULL) return 0;
@@ -6879,7 +6880,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             if (en->ts >= kfloor && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
                 if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
                 mmoRun(k, en, &seq);
-                if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb))
+                if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb, 1))
                     mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 else
                     mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);

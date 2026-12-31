@@ -410,10 +410,10 @@ proc mma_wait_settled {nodes} {
 # Two nodes with the elements o1, o2 and k1 in each key that keys gives (a list of type and key). The link is cut, and P
 # has n1 as new element of the keys *:early before the writes of A in body, and of the keys *:late after the GC of A.
 # Then the GC of A removed all tombstones, and the frames of both nodes are lost. The body can restart the node P.
-proc mma_elem_outage {A P net keys body} {
+proc mma_elem_outage {A P net keys body {before_cut {after 1100}}} {
     foreach {type key} $keys {foreach e {o1 o2 k1} {mma_elem_add $A $type $key $e}}
     wait_for_condition 100 100 {[mma_equal [list $A $P]]} else {fail "no convergence before the cut"}
-    after 1100
+    eval $before_cut
     mm_net_cut $net {1} {0} reject
     wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
     foreach {type key} $keys {if {[string match *:early $key]} {mma_elem_add $P $type $key n1}}
@@ -879,6 +879,53 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             if {[lsort [$n zrange incr:zset:$when 0 -1]] ne $want || [$n zscore incr:zset:$when f] != 6} {lappend bad "$w incr:zset:$when [$n zrange incr:zset:$when 0 -1 withscores]"}
         }}
         assert_equal {} $bad
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+}
+}
+
+# Wait until the clock that all nodes have passed, which moves one time per second, is after now on each node.
+proc mma_wait_tick {nodes} {
+    set now [clock microseconds]
+    foreach n $nodes {wait_for_condition 200 20 {[status $n mvcc_gc_progress_clock] > $now} else {fail "the safe clock does not move"}}
+}
+
+# P makes a partial write of an element during the cut, then A deletes the key and writes it again. P merges first and keeps
+# the write. A must see in its own merge which element has a write that it never had. passed: all nodes passed the first
+# write of the element before the cut, so the GC of P keeps no record of the key. held: they did not, and P runs no forced
+# GC, so the element has its old clock and the newer partial write.
+if {[mm_net_supported]} {
+foreach first_write {passed held} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    lassign $nodes A P
+    test "MM away: a partial write stays when the peer deleted the key and wrote it again, the first write is $first_write at the cut" {
+        if {$first_write eq {held}} {mma_wait_tick $nodes}
+        $A hset part:hash f 1 g 1
+        $A zadd part:zset 1 f 1 g
+        $A set part:str 1
+        mma_elem_outage $A $P $net {} {
+            $P hincrby part:hash f 5
+            $P zincrby part:zset 5 f
+            $P incrby part:str 5
+            after 10
+            $A del part:hash part:zset part:str
+            $A hset part:hash a1 v
+            $A zadd part:zset 1 a1
+            $A incrby part:str 100
+            after 10
+            if {$first_write eq {passed}} {
+                $P config set mvcc-tombstone-max-age 2
+                wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "[status $P mvcc_element_clocks] element clocks"}
+            }
+        } [expr {$first_write eq {passed} ? {mma_wait_tick [list $A $P]} : {}}]
+        mma_heal_first $net 1 $A $P
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+        after 5000
+        set got {}
+        foreach n $nodes {lappend got [list [lsort -stride 2 [$n hgetall part:hash]] [lsort -stride 2 [$n zrange part:zset 0 -1 withscores]] [$n get part:str]]}
+        assert_equal {{{a1 v f 6} {a1 1 f 6} 106} {{a1 v f 6} {a1 1 f 6} 106}} $got
         wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
         foreach n $nodes {$n debug mm-tombstone-check}
     }
