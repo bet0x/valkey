@@ -1111,6 +1111,9 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         }
         foreach n $nodes {$n select 9}
         assert_equal {} $bad
+        foreach level [list 0 [expr {1-$size}] [expr {-$size}]] {
+            assert_equal 0 [count_log_message $level "local keys that the peer deleted later"]
+        }
         assert_morethan [status $P mm_ops_in_doubt] 0
     }
 
@@ -1191,6 +1194,41 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         wait_for_condition 300 100 {[count_log_message -1 "MM merge from peer .* completed"] > 0} else {fail "no merge of A"}
         assert_equal {} [mma_wrong_strings [list A $A] $keys]
         assert_equal 1 [count_log_message -1 "MM merge: applied 12 partial writes"]
+    }
+}
+}
+}
+
+# The GC of A does not run between the merge of A and its save for P. The key clock of A then has the made-over mark, and the
+# value has no value clock. P must not take that clock for a delete after it took the value. No repair comes after the merge of
+# P, so a lost key stays lost. Then the GC of A runs: it removes the marked clocks, and all nodes must have the same data and
+# the same digest without one more merge.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+
+    test "MM away: a merge does not remove a string that it took from a peer whose GC did not run yet" {
+        set names [list A $A P $P R $R]
+        set keys [mma_strings_made_again $A $P $net]
+        $A config set mm-divergence-repair no
+        $A debug mm-gc-pause 1
+        mm_net_heal $net
+        wait_for_condition 300 100 {[count_log_message 0 "MM merge from peer .* completed"] > 0} else {fail "no merge of P"}
+        $P config set mm-divergence-repair no
+        wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R master_link_status] eq {up}} else {fail "the replica has other data than its primary"}
+        assert_equal {} [mma_wrong_strings $names $keys]
+        $A debug mm-gc-pause 0
+        wait_for_condition 200 100 {[mma_equal $nodes] && [status $P mm_digest] eq [status $R mm_digest] && [dict get [$A multimaster keyinfo del:1] clock] == 0} else {
+            fail "no equal digests after the GC: [lmap n [list $A $P $R] {list [status $n mm_digest] [$n multimaster keyinfo del:1]}]"
+        }
+        assert_equal {} [mma_wrong_strings $names $keys]
+        assert_equal 1 [count_log_message 0 "MM merge from peer .* completed"]
+        foreach level [list 0 [expr {1-$size}] [expr {-$size}]] {
+            assert_equal 0 [count_log_message $level "local keys that the peer deleted later"]
+        }
     }
 }
 }
