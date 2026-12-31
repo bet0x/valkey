@@ -192,10 +192,12 @@ int RDBGeneratedByReplication = 0;
 #define MM_UPSTREAMS_STATE_FILENAME "repl-masters.local"
 #define MM_MESH_STATE_FILENAME "mm-mesh.local"
 #define MM_NODE_FILENAME "mm-node.local"
+#define MM_NODE_COPY_FILENAME "mm-node.local.copy"
 #define MM_PEERS_FILENAME "mm-peers.local"
 #define MM_SHUTDOWN_USED_FILENAME "mm-shutdown.local"
 
 static int mm_node_fd = -1;
+static int mm_node_copied; /* mm-node.local.copy is on the disk with the content of mm-node.local of the start. */
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
 static sds mm_node_lineage;  /* The lineage line of mm-node.local at its last read, NULL: none (mmLineageStartup()). */
@@ -4927,13 +4929,62 @@ static void mmLineageStartup(void) {
     }
 }
 
+/* The last line of mm-node.local, "sum <CRC-64 of the lines before>": a power loss during a write can leave a part of it. */
+#define MM_NODE_SUM_LEN 21
+
+static sds mmNodeSeal(sds text) {
+    uint64_t sum = crc64(0, (unsigned char *)text, sdslen(text));
+    return sdscatprintf(text, "sum %016llx\n", (unsigned long long)sum);
+}
+
+/* Return 1 if the content is complete, -1 if its sum is wrong, 0 if it has no sum (an older version wrote it, or it is not
+ * complete). */
+static int mmNodeSealed(sds text) {
+    size_t len = sdslen(text);
+    if (len < MM_NODE_SUM_LEN || memcmp(text + len - MM_NODE_SUM_LEN, "sum ", 4)) return 0;
+    char line[MM_NODE_SUM_LEN + 1];
+    snprintf(line, sizeof(line), "sum %016llx\n", (unsigned long long)crc64(0, (unsigned char *)text, len - MM_NODE_SUM_LEN));
+    return memcmp(text + len - MM_NODE_SUM_LEN, line, MM_NODE_SUM_LEN) ? -1 : 1;
+}
+
+static sds mmNodeReadFd(int fd) {
+    struct stat st;
+    size_t size = fd != -1 && fstat(fd, &st) == 0 && st.st_size > 0 ? (size_t)st.st_size : 0;
+    sds buf = sdsnewlen(NULL, size);
+    ssize_t n = size ? pread(fd, buf, size, 0) : 0;
+    sdssubstr(buf, 0, n > 0 ? (size_t)n : 0);
+    return buf;
+}
+
+static unsigned long long mmNodeTextGen(sds text) {
+    unsigned long long gen;
+    return sdslen(text) > CONFIG_RUN_ID_SIZE && sscanf(text + CONFIG_RUN_ID_SIZE, "\ngen %llu\n", &gen) == 1 ? gen : 0;
+}
+
+/* Return the content of mm-node.local (fd). If a power loss damaged it, return the content of its copy. A file without a sum
+ * of an older version, which can run after this one, has a higher gen than the copy: it is not damaged. */
+static sds mmNodeLoad(int fd) {
+    sds text = mmNodeReadFd(fd);
+    int sealed = mmNodeSealed(text);
+    int copy_fd = open(MM_NODE_COPY_FILENAME, O_RDONLY | O_CLOEXEC);
+    sds copy = mmNodeReadFd(copy_fd);
+    if (copy_fd != -1) close(copy_fd);
+    mm_node_copied = sealed == 1 && !sdscmp(text, copy);
+    int damaged = sealed == -1 || (sealed == 0 && (sdslen(text) <= CONFIG_RUN_ID_SIZE || mmNodeTextGen(text) <= mmNodeTextGen(copy)));
+    if (damaged && mmNodeSealed(copy) == 1) {
+        serverLog(LL_WARNING, "%s is damaged (a power loss during a write?): the node uses %s.", MM_NODE_FILENAME, MM_NODE_COPY_FILENAME);
+        sdsfree(text);
+        return copy;
+    }
+    sdsfree(copy);
+    return text;
+}
+
 /* Read the origin ID (first line), the gen ("gen <n>", second line), the lineage ("lineage <copy> <id>,...|-") and the lost
  * IDs ("lost <id>,...") and the state of the replication IDs (mmReplidNodeRead()) of mm-node.local from fd. A file without a valid origin ID gives none. */
 static void mmNodeParse(int fd) {
-    struct stat st;
-    size_t size = fstat(fd, &st) == 0 && st.st_size > 0 ? (size_t)st.st_size : 0;
-    sds buf = sdsnewlen(NULL, size);
-    ssize_t n = pread(fd, buf, size, 0);
+    sds buf = mmNodeLoad(fd);
+    size_t n = sdslen(buf);
     mm_node_origin[0] = '\0';
     mm_node_gen = 0;
     sdsfree(mm_node_lineage);
@@ -4945,7 +4996,6 @@ static void mmNodeParse(int fd) {
         sdsfree(buf);
         return;
     }
-    buf[n] = '\0';
     sds id = sdsnewlen(buf, CONFIG_RUN_ID_SIZE);
     if (isValidReplicationUUID(id)) {
         memcpy(mm_node_origin, buf, CONFIG_RUN_ID_SIZE);
@@ -4975,11 +5025,12 @@ static void mmNodeParse(int fd) {
  * Two nodes must not use one dir: they write the RDB, the AOF and the multi-master files of each other.
  * The start-up write replaces the file (replicationMMNodeSaveAtStart()) with a file that the node locked before, so a
  * lock is valid only if the path still names the locked file: else the lock is taken again on the new file.
+ * A user who removes mm-node.local wants a node without its old ID: the copy of the file goes too.
  * Return C_ERR if another process has the lock. */
 int replicationMMNodeLock(void) {
     if (mm_node_fd != -1) return C_OK;
 #if !defined(__sun)
-    int fd = -1;
+    int fd = -1, created = access(MM_NODE_FILENAME, F_OK) == -1 && errno == ENOENT;
     for (int tries = 0; fd == -1; tries++) {
         fd = open(MM_NODE_FILENAME, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd == -1) {
@@ -5005,6 +5056,7 @@ int replicationMMNodeLock(void) {
             return C_ERR;
         }
     }
+    if (created) mmRemoveStateFile(MM_NODE_COPY_FILENAME);
     mmNodeParse(fd);
     mm_node_fd = fd;
 #endif
@@ -5060,6 +5112,7 @@ int replicationMMNodeMove(void) {
         return C_ERR;
     }
     close(old_fd);
+    mm_node_copied = 0;
     mm_peer_nodes_dirty = 1;
     mm_lineage_dirty = 1;
     mmOriginRetireMoved();
@@ -5114,19 +5167,21 @@ static sds replicationMMNodeContent(void) {
 /* Write the origin ID and the gen to mm-node.local when one of them changed. The flush to the disk occurs in a
  * background thread (replicationMMNodeSyncJob()): an fsync can take seconds on a busy disk, and the node writes the
  * file in commands (CONFIG SET dir, CONFIG SET multi-master yes again, a new origin ID). If the file can not be opened
- * again, the flush occurs here. The start-up write is replicationMMNodeSaveAtStart(). */
+ * again, the flush occurs here. The start-up write is replicationMMNodeSaveAtStart().
+ * The write is in place: the content is there at once for the next process if this one is killed. A power loss can leave
+ * the file empty or with a part of the content. mm-node.local.copy then has the content of before or of after the write: it
+ * is on the disk since the start, and it is replaced atomically (mmNodeLoad()). */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
         (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
         return;
     uint64_t gen = mmNodeGen();
-    sds text = replicationMMNodeContent();
+    sds text = mmNodeSeal(replicationMMNodeContent());
     int written = ftruncate(mm_node_fd, 0) == 0 && pwrite(mm_node_fd, text, sdslen(text), 0) == (ssize_t)sdslen(text);
+    if (!written) serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
+    mmWriteStateFile(MM_NODE_COPY_FILENAME, text);
     sdsfree(text);
-    if (!written) {
-        serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
-        return;
-    }
+    if (!written) return;
     int fd = open(MM_NODE_FILENAME, O_RDONLY | O_CLOEXEC);
     if (fd != -1) {
         bioCreateLazyFreeJob(replicationMMNodeSyncJob, 2, (void *)(intptr_t)fd, (void *)(uintptr_t)gen);
@@ -5177,19 +5232,23 @@ static int replicationMMNodeReplace(const char *buf, size_t len) {
  * gen of this process must be on the disk first: else a crash of the system can lose it, the next process takes the
  * same gen, and a peer that did not see this process counts its writes below the floor of the next process as present
  * (spec 007 D15 rule 13). The file is replaced atomically (replicationMMNodeReplace()): a crash in the write leaves the
- * old file. If the replace fails, the file is written in place with an fsync. This is one wait at start-up, or at the
+ * old file. Then the copy of the file is written in the same way, for the later writes in place.
+ * If the replace fails, the file is written in place with an fsync. This is one wait at start-up, or at the
  * first CONFIG SET multi-master yes of a process that started without it (replicationMMEnableAtRuntime()); the later
  * writes flush in the background (replicationMMNodeSave()). */
 static void replicationMMNodeSaveAtStart(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
+        (mm_node_copied && !strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty))
         return;
     uint64_t gen = mmNodeGen();
-    sds text = replicationMMNodeContent();
+    sds text = mmNodeSeal(replicationMMNodeContent());
     size_t len = sdslen(text);
     int written = replicationMMNodeReplace(text, len) == C_OK ||
                   (ftruncate(mm_node_fd, 0) == 0 && pwrite(mm_node_fd, text, len, 0) == (ssize_t)len &&
                    replicationMMNodeFsync(mm_node_fd) == 0);
+    int dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    mm_node_copied = dirfd != -1 && mmStateFileWrite(dirfd, MM_NODE_COPY_FILENAME, text) == C_OK;
+    if (dirfd != -1) close(dirfd);
     sdsfree(text);
     if (!written) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));

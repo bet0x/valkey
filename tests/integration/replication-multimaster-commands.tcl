@@ -866,10 +866,44 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# A power loss during a write in place of mm-node.local can leave it empty or with a part of the content. The node has no data and
+# a configured origin ID, so its gen comes only from the files. Without mm-node.local the count starts again, also if the copy is there.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-origin-id 7a6e0d3c5b4a39281706f5e4d3c2b1a098877666}} {
+    proc mm_node_damage {code} {
+        set file [file join [lindex [r config get dir] 1] mm-node.local]
+        exec kill -9 [srv 0 pid]
+        set fd [open $file r]
+        set text [read $fd]
+        close $fd
+        uplevel 1 [list apply $code $file $text]
+        restart_server 0 true false
+    }
+
+    test {MM node: a node with a damaged mm-node.local after a power loss keeps the count of its processes} {
+        set gen [status r mm_data_gen]
+        mm_node_damage {{file text} {close [open $file w]}}
+        assert_equal [expr {$gen + 1}] [status r mm_data_gen]
+        verify_log_message 0 "*mm-node.local is damaged*" 0
+        mm_node_damage {{file text} {
+            set fd [open $file w]
+            puts -nonewline $fd [string range $text 0 end-30]
+            close $fd
+        }}
+        assert_equal [expr {$gen + 2}] [status r mm_data_gen]
+        set lines [count_log_message 0 "mm-node.local is damaged"]
+        mm_node_damage {{file text} {}}
+        assert_equal [expr {$gen + 3}] [status r mm_data_gen]
+        assert_equal $lines [count_log_message 0 "mm-node.local is damaged"]
+        mm_node_damage {{file text} {file delete $file}}
+        assert_equal $gen [status r mm_data_gen]
+    }
+}
+
 # The state files repl-masters.local and mm-mesh.local: with a slow fsync (shim), the commands return at once, the
 # writes and removes occur in order in the background, a write goes to the dir of the time of the command, and a
-# shutdown waits for the writes. The unload of the Lua engine in the shutdown also waits for the lazy free thread, so
-# the test also checks the log line of the wait (a build without Lua has only this wait).
+# shutdown waits for the writes (with a shorter delay: the test kills a server that needs 10 s). The unload of the Lua
+# engine in the shutdown also waits for the lazy free thread, so the test also checks the log line of the wait (a build
+# without Lua has only this wait).
 set mm_fsync_file [tmpfile fsync_delay]
 start_server_with_fsync_delay $mm_fsync_file {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
     test {MM node writes its state files in the background, in order, and a shutdown waits for them} {
@@ -903,6 +937,7 @@ start_server_with_fsync_delay $mm_fsync_file {tags {"repl external:skip"} overri
         assert_equal OK [r config set dir $dir]
 
         set p3 [expr {$p1 + 2}]
+        mm_fsync_delay_set $mm_fsync_file 500000
         assert_equal OK [r replicaof add 127.0.0.1 $p1]
         assert_equal OK [r replicaof add 127.0.0.1 $p3]
         assert_equal OK [r replicaof remove 127.0.0.1 $p3]

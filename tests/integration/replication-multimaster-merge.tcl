@@ -2776,6 +2776,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mm_stale_merge $S $P $h $pp m:18
         assert_equal v [$S get hidden2]
         assert_equal 0 [$R exists hidden2]
+        set dir [lindex [$S config get dir] 1]
+        assert_match "*replid *" [exec cat $dir/mm-node.local]
+        wait_for_condition 100 50 {[exec cat $dir/mm-node.local] eq [exec cat $dir/mm-node.local.copy]} else {fail "the copy of mm-node.local is old"}
         $S save
         restart_server -1 true false
         set S [srv -1 client]

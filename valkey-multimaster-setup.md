@@ -2440,7 +2440,10 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
 
     At the start the node writes the gen to the disk before it opens a link or takes a write. It writes a new
     `mm-node.local` from a temporary file, then does fsync, rename, and fsync of the dir. So a crash of the system can
-    not make the next process take the same gen. The origin sends its tag on its forward links
+    not make the next process take the same gen. While it runs, the node writes the file in place. A power loss can damage
+    it, so the file has a checksum in its last line (`sum`), and `mm-node.local.copy` has the last content that is
+    safe on the disk. The start uses the copy if `mm-node.local` is damaged, and the log shows it. If you remove
+    `mm-node.local`, the node removes the copy too. The origin sends its tag on its forward links
     (`REPLCONF mm-data-tag`). Each node sends the tags that it knows on its forward links (`REPLCONF mm-data-tags`) and
     in the stream claims. It also sends them in the RDB (AUX `mm-data-cover`) and with `PSYNC` (`MM-DATA-TAGS`). A
     node that learns of a new process of an origin lowers its data cover of that origin. It lowers it to the floor of
