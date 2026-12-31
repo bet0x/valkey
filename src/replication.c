@@ -35927,20 +35927,41 @@ static valkeyUpstreamRuntime *mmClusterRuntimeAt(const char *host, int port) {
 }
 
 static int mm_merge_aof_wait = 0;
+static int mm_merge_aof_hold = 0;
+static int mm_merge_aof_failed = 0;
+static mstime_t mm_merge_aof_since = 0;
 
-/* With reply blocking, the keys that a merge changed are not on disk until the AOF rewrite that the merge schedules
- * ends (the merge does not write them to the AOF). A primary holds all replies from the merge until then, as for the
- * first rewrite of the AOF (replyBlockingHoldUntilRewrite()). mm_merge_aof_wait: 0 nothing waits, 1 a rewrite must
- * start, 2 the rewrite that has the merged keys runs. A rewrite that fails or stops goes back to 1, and a new one is
- * scheduled. */
-static void replicationMMMergeAofHold(void) {
-    if (!isPrimaryReplyBlockingEnabled() || server.aof_state != AOF_ON) return;
+/* A merge with changes does not write them to the AOF: an AOF rewrite puts them there, and a crash before its end loses
+ * them from this node. So the rewrite is scheduled until one succeeds. mm_merge_aof_wait: 0 nothing waits, 1 a rewrite
+ * must start, 2 the rewrite that has the merged keys runs. A rewrite that fails or stops goes back to 1. The retries
+ * have the delay of aofRewriteLimited(). A rewrite that runs now started before the merge, so it is not enough, also
+ * the first rewrite of an AOF that CONFIG SET appendonly yes starts.
+ * With reply blocking, a primary also holds all replies from the merge until then (mm_merge_aof_hold), as for the first
+ * rewrite of the AOF (replyBlockingHoldUntilRewrite()). */
+static void replicationMMMergeAofNeed(void) {
+    if (server.aof_state == AOF_OFF) return;
+    server.aof_rewrite_scheduled = 1;
+    if (mm_merge_aof_wait == 0) mm_merge_aof_since = server.mstime;
     mm_merge_aof_wait = 1;
+    if (!isPrimaryReplyBlockingEnabled()) return;
+    mm_merge_aof_hold = 1;
     replyBlockingHoldUntilRewrite();
 }
 
+/* Return 1 if replies wait for the AOF rewrite after a merge (reply blocking). */
 int replicationMMMergeNotOnDisk(void) {
-    return mm_merge_aof_wait != 0 && server.aof_state == AOF_ON;
+    return mm_merge_aof_hold && server.aof_state == AOF_ON;
+}
+
+/* As replicationMMMergeNotOnDisk(), also during the first rewrite of an AOF: the next try of a failed rewrite must not
+ * wait for long (aofRewriteLimited()). */
+int replicationMMMergeHoldsReplies(void) {
+    return mm_merge_aof_hold && isReplyBlockingEnabled();
+}
+
+/* The seconds since the first merge with changes that the AOF does not have yet, or -1. */
+long long replicationMMMergeNotInAofSec(void) {
+    return mm_merge_aof_wait ? (long long)(server.mstime - mm_merge_aof_since) / 1000 : -1;
 }
 
 /* An AOF rewrite started, with a new INCR file. The next data cover record goes to that file also if the data covers
@@ -35950,15 +35971,40 @@ void replicationMMAofRewriteStarted(void) {
     mmAofDataCoverRecordAgain();
 }
 
+static void replicationMMMergeAofAgain(void) {
+    mm_merge_aof_wait = 1;
+    mm_merge_aof_failed = 1;
+    server.aof_rewrite_scheduled = 1;
+    serverLog(LL_WARNING, "Multi-master: the AOF does not have the changes of the last merge, because the AOF rewrite failed. "
+                          "A crash now loses them from this node. The rewrite starts again, after repeated failures with a delay; "
+                          "BGREWRITEAOF starts it at once.");
+}
+
 void replicationMMAofRewriteEnded(int ok) {
     if (mm_merge_aof_wait != 2) return;
-    if (ok) {
-        mm_merge_aof_wait = 0;
-        notifyReplyBlockingProgress();
-    } else {
-        mm_merge_aof_wait = 1;
-        server.aof_rewrite_scheduled = 1;
+    if (!ok) {
+        replicationMMMergeAofAgain();
+        return;
     }
+    if (mm_merge_aof_failed) serverLog(LL_NOTICE, "Multi-master: the AOF has the changes of the last merge now.");
+    int hold = mm_merge_aof_hold;
+    replicationMMAofStopped();
+    if (hold) notifyReplyBlockingProgress();
+}
+
+/* The scheduled AOF rewrite did not start (no fork, no new INCR file). It stays scheduled, and serverCron() tried it
+ * again in each call. After a merge it counts as a failed rewrite, so aofRewriteLimited() delays the next one.
+ * failures: the count of failures before the start. */
+void replicationMMAofRewriteRefused(long long failures) {
+    if (mm_merge_aof_wait == 0) return;
+    if (server.stat_aofrw_consecutive_failures == failures) server.stat_aofrw_consecutive_failures++;
+    replicationMMMergeAofAgain();
+}
+
+/* The AOF is off, or it has the changes of all merges: no merge waits for a rewrite. An AOF that goes on later starts
+ * with a base of all data. */
+void replicationMMAofStopped(void) {
+    mm_merge_aof_wait = mm_merge_aof_hold = mm_merge_aof_failed = 0;
 }
 
 /* The connections of a full sync from the primary whose read handler a merge session load holds
@@ -36082,8 +36128,7 @@ static void mmMergeSessionLoad(void) {
     if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (server.mm_merge_changes_last > 0) {
         server.dirty += server.mm_merge_changes_last;
-        if (server.aof_state == AOF_ON) server.aof_rewrite_scheduled = 1;
-        replicationMMMergeAofHold();
+        replicationMMMergeAofNeed();
     }
     rdbFreeSaveInfo(&rsi);
     if (retval != RDB_OK) {
@@ -46398,16 +46443,14 @@ static void replicationMMAofBeforeMerge(void) {
     if (server.child_type != CHILD_TYPE_AOF) return;
     killAppendOnlyChild();
     server.aof_rewrite_scheduled = 1;
+    if (mm_merge_aof_wait) mm_merge_aof_wait = 1;
 }
 
 /* With reply blocking the keys of the merge are stamped as one execution unit, and the replies wait for the AOF rewrite
- * that puts the merged keys on disk (replicationMMMergeAofHold()), as for the merge of a cluster (mmMergeSessionLoad()). */
+ * that puts the merged keys on disk (replicationMMMergeAofNeed()), as for the merge of a cluster (mmMergeSessionLoad()). */
 static void replicationMMAofAfterMerge(void) {
     if (isPrimaryReplyBlockingEnabled() && server.execution_nesting == 0) postExecutionUnitOperations();
-    if (server.mm_merge_changes_last > 0) {
-        server.aof_rewrite_scheduled = 1;
-        replicationMMMergeAofHold();
-    }
+    if (server.mm_merge_changes_last > 0) replicationMMMergeAofNeed();
 }
 
 /* A full sync with merge of the primary failed, and the partly merged data stays. The keys that it changed get their
@@ -46430,10 +46473,7 @@ static void replicationMMMergeFailed(void) {
     replicationMMAfterMerge();
     if (mm_merge_changes > 0) server.dirty += mm_merge_changes;
     if (isPrimaryReplyBlockingEnabled() && server.execution_nesting == 0) postExecutionUnitOperations();
-    if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
-        server.aof_rewrite_scheduled = 1;
-        replicationMMMergeAofHold();
-    }
+    if (mm_merge_changes > 0) replicationMMMergeAofNeed();
 }
 
 #define MM_MERGE_KEEP_CHILD_RATIO 16 /* A merge keeps an RDB child if its RDB file is at most 1/16 of the used memory. */
@@ -51887,10 +51927,10 @@ void replicationCron(void) {
  * AOF rewrite to be scheduled: the sync would wait for writes to become
  * durable, which they cannot until the rewrite runs, and the rewrite cannot
  * start while the sync runs. serverCron() starts the rewrite first. The same
- * for the rewrite after a multi-master merge (replicationMMMergeAofHold()): the
+ * for the rewrite after a multi-master merge (replicationMMMergeAofNeed()): the
  * sync would send merged keys that are not on disk yet. */
 int replicationWaitsForAofRewrite(void) {
-    return isReplyBlockingEnabled() && (server.aof_state == AOF_WAIT_REWRITE || mm_merge_aof_wait == 1) &&
+    return isReplyBlockingEnabled() && (server.aof_state == AOF_WAIT_REWRITE || (mm_merge_aof_hold && mm_merge_aof_wait == 1)) &&
            server.aof_rewrite_scheduled;
 }
 

@@ -1125,18 +1125,29 @@ cleanup:
  * Return 1 means that AOFRW is limited and cannot be executed. 0 means that we can execute
  * AOFRW, which may be that we have reached the 'next_rewrite_time' or the number of INCR
  * AOFs has not reached the limit threshold.
+ *
+ * While replies wait for the rewrite after a multi-master merge, the delay is at
+ * most 1 minute, also a delay that runs already (replicationMMMergeHoldsReplies()).
  * */
 #define AOF_REWRITE_LIMIT_THRESHOLD 3
 #define AOF_REWRITE_LIMIT_MAX_MINUTES 60 /* 1 hour */
+static int next_delay_minutes = 0;
+static time_t next_rewrite_time = 0;
+
 int aofRewriteLimited(void) {
-    static int next_delay_minutes = 0;
-    static time_t next_rewrite_time = 0;
+    int hold = replicationMMMergeHoldsReplies();
 
     if (server.stat_aofrw_consecutive_failures < AOF_REWRITE_LIMIT_THRESHOLD) {
         /* We may be recovering from limited state, so reset all states. */
         next_delay_minutes = 0;
         next_rewrite_time = 0;
         return 0;
+    }
+
+    if (hold && next_rewrite_time > server.unixtime + 60) {
+        next_delay_minutes = 1;
+        next_rewrite_time = server.unixtime + 60;
+        serverLog(LL_WARNING, "Replies wait for the AOF rewrite after a merge: will retry in 1 minutes");
     }
 
     /* if it is in the limiting state, then check if the next_rewrite_time is reached */
@@ -1153,12 +1164,25 @@ int aofRewriteLimited(void) {
     if (next_delay_minutes > AOF_REWRITE_LIMIT_MAX_MINUTES) {
         next_delay_minutes = AOF_REWRITE_LIMIT_MAX_MINUTES;
     }
+    if (hold) next_delay_minutes = 1;
 
     next_rewrite_time = server.unixtime + next_delay_minutes * 60;
     serverLog(LL_WARNING,
               "Background AOF rewrite has repeatedly failed and triggered the limit, will retry in %d minutes",
               next_delay_minutes);
     return 1;
+}
+
+/* The seconds until the limit lets the next automatic AOF rewrite start, or 0. */
+long long aofRewriteRetrySec(void) {
+    if (server.stat_aofrw_consecutive_failures < AOF_REWRITE_LIMIT_THRESHOLD || next_rewrite_time <= server.unixtime) return 0;
+    return (long long)(next_rewrite_time - server.unixtime);
+}
+
+/* DEBUG MM-AOFRW-DELAY: the limit has this delay, and its next rewrite can start in so many seconds. */
+void aofRewriteDebugDelay(int minutes, int seconds) {
+    next_delay_minutes = minutes;
+    next_rewrite_time = server.unixtime + seconds;
 }
 
 /* ----------------------------------------------------------------------------
@@ -1271,6 +1295,7 @@ void stopAppendOnly(void) {
     server.aof_integrity_active = 0;
     server.aof_repl_offsets_suspended = false;
     server.aof_repl_diverged_during_rewrite = false;
+    replicationMMAofStopped();
 }
 
 /* Called when the user switches from "appendonly no" to "appendonly yes"

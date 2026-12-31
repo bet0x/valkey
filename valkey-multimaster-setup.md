@@ -959,6 +959,10 @@ Other fields (not a complete list):
   `mm_sync_file_disk_full`: the full syncs of this node without a fork, by a temporary file (see "A node can save without
   a fork")
 - `mm_merge_dropped_syncs`: replicas whose full sync stopped because a merge changed the data of this node. They sync again.
+- `mm_merge_not_in_aof_sec`: seconds since the first merge with changes that the AOF does not have yet, or -1. A merge
+  puts its changes in the AOF with an AOF rewrite, so a value of 0 or more is normal until that rewrite ends. If the
+  value grows and `aof_last_bgrewrite_status` is `err`, the rewrite fails: see the AOF notes below.
+- `mm_aof_rewrite_retry_sec`: seconds until the next try of an AOF rewrite that failed three times or more, or 0.
 - `mm_link_slices`: times that a peer link or a primary link stopped its input. The stop occurs at the end of its time
   slice or of its batch budget. The time slice is 20 ms for each turn of the event loop, for all links. The rest applies in the next
   turn. A link has no share of the slice when the links before it in the same turn used it. One command, such as the
@@ -1849,6 +1853,13 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    this stop is seldom, because the last block is dirty again before the fsync ends. When other processes load the
    same disk, one AOF write can stop the event loop for 50 ms to 1 s, also without this read. Put the `dir` of the node
    on a disk with a low read latency that other processes do not load. Monitor `aof-write-alone`.
+   The AOF gets the changes of a merge only with the AOF rewrite after the merge. A crash before the end of that rewrite
+   loses them from this node, until it merges from a peer again. If the rewrite fails or cannot start (disk full, no
+   memory for a fork, no permission), the log says it and the node starts it again. After three failures the next try
+   comes after 1 minute, then 2, 4 and so on, up to 60 minutes. `INFO` shows `mm_merge_not_in_aof_sec` 0 or more,
+   `aof_last_bgrewrite_status:err` and `aof_rewrites_consecutive_failures`. Correct the cause, then run `BGREWRITEAOF`:
+   it does not wait for the delay. `mm_aof_rewrite_retry_sec` shows the seconds until the next try. With reply blocking,
+   the replies wait until the rewrite succeeds, so in that time the delay between two tries is at most 1 minute.
 9. During a pause of the client writes, a node does not change its data. Such a pause is `CLIENT PAUSE WRITE`, a
    manual failover, or a shutdown that waits for the replicas. The frames of its peers wait on their links and apply
    after the pause. A merge in cluster mode also waits. No write is lost, and the replication offset of the paused

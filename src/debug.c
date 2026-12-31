@@ -584,6 +584,8 @@ void debugCommand(client *c) {
             "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
             "MM-OPS-HOLD <0|1>",
             "    Multi-master: when set to 1, the pending late frames of each key stay on hold until it is 0, a client command waits for them, or the slot drop removes them.",
+            "MM-AOFRW-DELAY <minutes> <seconds>",
+            "    Multi-master: the limit after repeated failures of the AOF rewrite has a delay of <minutes>, and the next try can start in <seconds>.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WRITER-ECHO-CHECK <count>",
@@ -806,6 +808,9 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-aofrw-delay") && c->argc == 4) {
+        aofRewriteDebugDelay(atoi(objectGetVal(c->argv[2])), atoi(objectGetVal(c->argv[3])));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-switch-oldest") && c->argc == 3) {
         server.debug_mm_switch_oldest = (atoi(objectGetVal(c->argv[2])) != 0);

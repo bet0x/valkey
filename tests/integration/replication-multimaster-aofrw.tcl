@@ -374,6 +374,70 @@ start_server [list overrides [concat $mmw_overrides {rdbchecksum no aof-integrit
     }
 }
 
+# The merged keys are not in the AOF before the rewrite after the merge. The first rewrite fails (its child is killed), and
+# then no rewrite can start: a directory has the name of the next INCR file.
+start_server [list overrides [concat $mmw_overrides {forkless-policy require-fork}]] {
+    start_server [list overrides $mmw_overrides] {
+        test {MM AOF rewrite: after a merge the rewrite starts again until one succeeds, and a crash does not lose the merged keys} {
+            set peer [srv -1 client]
+            for {set i 0} {$i < 100} {incr i} {$peer set merged:$i $i}
+            r set own 1
+            r config set forkless-policy require-fork rdb-key-save-delay 10000000
+            file mkdir [mmw_dir r]/appendonly.aof.3.incr.aof
+            r replicaof [srv -1 host] [srv -1 port]
+            wait_for_condition 200 50 {[s aof_rewrite_in_progress] == 1 && [r dbsize] == 101} else {fail "no rewrite after the merge"}
+            set child [get_child_pid 0]
+            r config set rdb-key-save-delay 0
+            exec kill -9 $child
+            wait_for_condition 200 50 {[s aof_rewrites_consecutive_failures] == 3} else {fail "the rewrite does not start again: [r info persistence]"}
+            after 1000
+            assert_equal {3 1 err} [list [s aof_rewrites_consecutive_failures] [s aof_rewrite_scheduled] [s aof_last_bgrewrite_status]]
+            assert_morethan_equal [s mm_merge_not_in_aof_sec] 1
+            r debug mm-aofrw-delay 32 1900
+            after 300
+            assert_morethan [s mm_aof_rewrite_retry_sec] 1800
+            file delete [mmw_dir r]/appendonly.aof.3.incr.aof
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal {ok -1} [list [s aof_last_bgrewrite_status] [s mm_merge_not_in_aof_sec]]
+            pause_process [srv -1 pid]
+            exec kill -9 [srv 0 pid]
+            restart_server 0 true false
+            assert_equal {101 99} [list [r dbsize] [r get merged:99]]
+            resume_process [srv -1 pid]
+        }
+    }
+}
+
+# Reply blocking holds the replies until the rewrite after the merge succeeds. DEBUG MM-AOFRW-DELAY gives the limit a long
+# delay that runs, and later the end of its delay.
+start_server [list overrides $mmw_overrides] {
+    start_server [list overrides [concat $mmw_overrides {bio-aof-offload-enabled yes}]] {
+        test {MM AOF rewrite: while replies wait for the rewrite after a merge, the next try comes after 1 minute at most} {
+            [srv -1 client] set merged 1
+            r set own 1
+            file mkdir [mmw_dir r]/appendonly.aof.2.incr.aof
+            r replicaof [srv -1 host] [srv -1 port]
+            wait_for_condition 200 50 {[s aof_rewrites_consecutive_failures] == 3 && [s mm_aof_rewrite_retry_sec] > 0} else {fail "no limit: [r info persistence]"}
+            set reader [valkey_deferring_client]
+            $reader get merged
+            r debug mm-aofrw-delay 32 1900
+            wait_for_condition 100 50 {[s mm_aof_rewrite_retry_sec] <= 60} else {fail "the delay stays [s mm_aof_rewrite_retry_sec] s"}
+            r debug mm-aofrw-delay 32 0
+            wait_for_condition 100 50 {[s aof_rewrites_consecutive_failures] == 4 && [s mm_aof_rewrite_retry_sec] > 0} else {fail "no next try"}
+            assert_lessthan_equal [s mm_aof_rewrite_retry_sec] 60
+            fconfigure [$reader channel] -blocking 0
+            assert_equal {} [read [$reader channel]]
+            fconfigure [$reader channel] -blocking 1
+            file delete [mmw_dir r]/appendonly.aof.2.incr.aof
+            r debug mm-aofrw-delay 1 0
+            assert_equal 1 [$reader read]
+            $reader close
+            assert_equal {-1 0} [list [s mm_merge_not_in_aof_sec] [s aof_rewrites_consecutive_failures]]
+        }
+    }
+}
+
 start_server {overrides {save {} appendonly yes forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
     test {MM AOF rewrite: with multi-master no the rewrite uses fork} {
         r set a 1

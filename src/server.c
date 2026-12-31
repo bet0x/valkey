@@ -1725,9 +1725,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * active child process (to avoid multiple concurrent fork children) or if
      * a forkless save is in progress (to avoid potential copy-on-write).
      * A multi-master restart repair defers it (replicationMMRestartRepairDefersChildren()). */
-    if (!hasActiveSaveOrChild() && server.aof_rewrite_scheduled && !aofRewriteLimited() &&
-        !replicationMMRestartRepairDefersChildren()) {
-        rewriteAppendOnlyFileBackground();
+    if (!hasActiveSaveOrChild() && server.aof_rewrite_scheduled && !replicationMMRestartRepairDefersChildren() &&
+        !aofRewriteLimited()) {
+        long long failures = server.stat_aofrw_consecutive_failures;
+        if (rewriteAppendOnlyFileBackground() == C_ERR) replicationMMAofRewriteRefused(failures);
     }
 
     /* Check if a background saving or AOF rewrite in progress terminated. */
