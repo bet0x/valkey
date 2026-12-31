@@ -1088,6 +1088,9 @@ Other fields (not a complete list):
   `mvcc-tombstone-max-memory` passed them, because a peer can lack them. The bytes are an estimate, with the element clocks
   that stay for them. Both go to 0 when all nodes have the writes.
 - `mm_ops_kept_dropped`: partial writes that left the logs above `multi-master-ops-keep-memory` while a peer could lack them.
+- `mm_partial_held`: values that the last merge kept different on the two nodes, because it is not known which node has all
+  writes (see "A node that comes back after a long outage").
+- `mm_partial_newest_wins`: values where no node had all writes, so the newest write won and another write was lost.
 - `mm_ops_folds_below_floor`: folds of a peer that did not apply because they are older than the GC floor of this
   node.
 - `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an
@@ -1473,6 +1476,9 @@ In doubt, the key stays on all nodes:
   get 105. Above it they get 6: the partial write is newer, so the `SET` is lost. A log warning names the limit.
   To choose the size, use about 600 bytes for each key that gets partial writes while a peer is away. For example,
   1 million such keys need about 600 MB. One key uses at most 1/8 of the limit.
+- Above the limit, with 3 or more nodes, the merge of two nodes can not always tell if a third node has all writes. Then each
+  node keeps its value, and `mm_partial_held` counts it. The values stay different until a node with all writes merges, or
+  until no third node can have them, but at most 1 hour. Then the newest write wins (`mm_partial_newest_wins`).
 - A partial write in the limit of `multi-master-ops-keep-memory` applies after the overwrite of the peer, also if its frame
   was lost: `SET k 100` on one node and a later `INCRBY k 5` on the other node give 105. All nodes need a version with this
   limit. If the tombstone GC of the peer removed the clock of a deleted key or element, or of an expired hash field, the

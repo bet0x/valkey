@@ -4517,6 +4517,7 @@ void replicationMMModuleRemove(int dbid, robj *key, robj *val);
 void replicationMMModuleRemovesEnd(void);
 int replicationMMKeyWasRemovedHere(int dbid, robj *key);
 int replicationMMKeyIsPartial(int dbid, robj *key);
+void replicationMMPartialHoldTime(long long ms);
 void replicationMMRemoveDeletedKeysChanged(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);

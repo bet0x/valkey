@@ -180,6 +180,7 @@ typedef struct mmoKey {
     uint8_t bar_stale;
     uint8_t merge_peer;
     uint64_t local_base;
+    uint8_t base_from; /* In a merge: local_base comes from mmOpsMergeBaseFrom(). */
     hashtable *elems;
     mmoEntry **pend;
     size_t npend, cappend;
@@ -6726,6 +6727,27 @@ int mmOpsMergeLocalBase(int dbid, const char *name, size_t len, int exists) {
     for (size_t i = 0; !exists && i < m->n; i++) exists = (mmoAt(m, i)->flags & MMO_LOCAL_KEPT) != 0;
     if (exists) m->local_base = floor ? floor : 1;
     return exists;
+}
+
+/* In a merge: the kept entries of both sides apply on the base value of the key from the clock floor, not from the GC
+ * marks: the base is a full write without later partial writes (mvccPartialVerdict() in replication.c). */
+void mmOpsMergeBaseFrom(sds mk, uint64_t floor) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    if (de == NULL) return;
+    ((mmoKey *)dictGetVal(de))->local_base = floor;
+    ((mmoKey *)dictGetVal(de))->base_from = 1;
+}
+
+/* Return 1 if mmOpsMergeBaseFrom() gave the key a base in this merge. */
+int mmOpsMergeHasBase(sds mk) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    return de && ((mmoKey *)dictGetVal(de))->base_from;
+}
+
+/* The value of the key mk is on hold since the clock ts: the GC mark gets it with the origin of this node, at the end of
+ * the merge as the marks of the entries that leave the log (mmo.merge_marks). */
+void mmOpsMergeHeldMark(sds mk, uint64_t ts) {
+    mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), server.mm_origin_id, ts);
 }
 
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:

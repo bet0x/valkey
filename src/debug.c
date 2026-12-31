@@ -561,6 +561,8 @@ void debugCommand(client *c) {
             "SLOTMIGRATION MM-NO-APPLIED <0|1>",
             "    Multi-master: when set to 1, the target of a slot migration does not announce CAPA mm-applied and refuses",
             "    MVCCSTATE APPLIED, as a node of an older version.",
+            "MM-PARTIAL-HOLD <milliseconds>",
+            "    Set the longest time that a merge holds a key whose newest value is not known.",
             "MM-GC-MARK <key>",
             "    The GC mark of a key: for each origin (- if not known) the clock of its newest partial write that left the log.",
             "MM-GC-PAUSE <0|1>",
@@ -795,6 +797,11 @@ void debugCommand(client *c) {
         sdsfree(mk);
         addReplyArrayLen(c, n);
         for (int i = 0; i < n; i++) addReplyBulkSds(c, sdscatprintf(sdsempty(), "%s %llu", o[i].origin ? o[i].origin : "-", (unsigned long long)o[i].ts));
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-partial-hold") && c->argc == 3) {
+        long long ms;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &ms, NULL) != C_OK) return;
+        replicationMMPartialHoldTime(ms < 0 ? 0 : ms);
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
