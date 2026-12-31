@@ -22035,7 +22035,7 @@ void mvccstateCommand(client *c) {
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
             if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary, partial_at == j)) break;
             j += 3;
-        } else if (!strcasecmp(item, "HELD") && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+        } else if (!strcasecmp(item, "HELD") && !server.debug_slot_migration_mm_no_applied && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 1) && getLongLongFromObject(c->argv[j + 3], &ts) == C_OK) {
             sds mk = objectGetVal(c->argv[j + 1]);
             if (ts == 0)
@@ -22327,8 +22327,9 @@ static void mmSlotRangesBits(list *slot_ranges, unsigned char *slots) {
  * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items,
  * the HLC, the logs of partial writes (OPS) and the GC marks (OPSMARK): the exported values hold the writes of the
  * entries that the GC of this node removed, and the floor of the target can be lower (mmOpsKeyFloor()). An OPSGONE item
- * goes only with a clock: an older target does not know it. */
-int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
+ * goes only with a clock: an older target does not know it. The keys on hold (HELD) go only with held: the target knows the
+ * item (replicationMMSlotEstablishCapa()). An older target refuses it, and the migration fails. */
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held) {
     if (!server.active_replica || !server.multi_master) return C_OK;
     unsigned char slots[CLUSTER_SLOTS / 8];
     mmSlotRangesBits(slot_ranges, slots);
@@ -22368,7 +22369,7 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
     if (ret == C_OK) ret = mvccPartialForEach(mvccPartialRioWrite, &lr);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
-    if (ret == C_OK) ret = mvccHeldRioWrite(aof, slots);
+    if (ret == C_OK && held) ret = mvccHeldRioWrite(aof, slots);
     mvccStateRecordReset(&r);
     zfree(r.argv);
     return ret;
@@ -30853,12 +30854,12 @@ const char *replicationMMSlotMigrationCapa(void) {
     return "mm-applied";
 }
 
-/* The word after OK in the reply of the target to SYNCSLOTS ESTABLISH, NULL with multi-master off: the target applies
- * MVCCSTATE ELEMS. The source must know it before the snapshot, and CAPA comes later. A source of an older version
- * takes each reply that is not an error. */
+/* The words after OK in the reply of the target to SYNCSLOTS ESTABLISH, NULL with multi-master off: the target applies
+ * MVCCSTATE ELEMS and HELD. The source must know it before the snapshot, and CAPA comes later. A source of an older
+ * version takes each reply that is not an error. DEBUG SLOTMIGRATION MM-NO-APPLIED: as a target of an older version. */
 const char *replicationMMSlotEstablishCapa(void) {
     if (!server.active_replica || !server.multi_master || server.debug_slot_migration_mm_no_applied) return NULL;
-    return "mm-elems";
+    return "mm-elems mm-held";
 }
 
 /* The APPLIED item of the import stream of an atomic slot migration: take the values for the slots that this node

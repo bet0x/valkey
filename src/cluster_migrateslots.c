@@ -92,6 +92,8 @@ typedef struct slotMigrationJob {
                                                * mm-applied (multi-master). */
     bool mm_elems;                            /* Export: the target applies MVCCSTATE
                                                * ELEMS (multi-master). */
+    bool mm_held;                             /* Export: the target applies MVCCSTATE
+                                               * HELD (multi-master). */
 
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
@@ -1899,7 +1901,7 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
             }
         }
     }
-    if (replicationMMSlotSnapshot(aof, slot_ranges) == C_ERR) return C_ERR;
+    if (replicationMMSlotSnapshot(aof, slot_ranges, job->mm_held) == C_ERR) return C_ERR;
     /* Restore the db the parent assumes, since it doesn't see the SELECTs above. */
     if (rewriteSelectDbRio(aof, job->client->db->id) == C_ERR) return C_ERR;
     rioWrite(aof, "*3\r\n", 4);
@@ -2289,6 +2291,7 @@ void slotMigrationJobReadEstablishResponse(connection *conn) {
     }
 
     job->mm_elems = server.active_replica && server.multi_master && strstr(job->response_buf, " mm-elems") != NULL;
+    job->mm_held = server.active_replica && server.multi_master && strstr(job->response_buf, " mm-held") != NULL;
     updateSlotMigrationJobState(job, SLOT_EXPORT_WAITING_TO_SNAPSHOT);
     connSetReadHandler(conn, readQueryFromClient);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);

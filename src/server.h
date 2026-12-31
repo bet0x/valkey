@@ -5689,7 +5689,7 @@ void mvccsremCommand(client *c);
 void replicationMMSlotExportFeed(void);
 void replicationMMSlotExportStarted(void);
 const char *replicationMMSlotEstablishCapa(void);
-int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held);
 sds replicationMMSlotAppliedExport(list *slot_ranges);
 const char *replicationMMSlotMigrationCapa(void);
 int replicationMMRefuseSetSlot(client *c);

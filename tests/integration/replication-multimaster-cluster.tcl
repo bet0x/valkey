@@ -3129,6 +3129,43 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The keys on hold move with their slot, but only to a target that knows them: an older version refuses the MVCCSTATE HELD
+# item, and the migration fails (DEBUG SLOTMIGRATION MM-NO-APPLIED: R1 acts as a target of an older version). The AOF of R0
+# puts the two keys on hold.
+start_cluster 2 0 {tags {external:skip cluster} overrides {save {} appendonly yes appendfsync always aof-use-rdb-preamble no active-replica yes multi-master yes auto-aof-rewrite-percentage 0}} {
+    test "MM cluster: a slot with a key on hold moves to a target of an older version, and with its hold to a target of this version" {
+        lassign [mm_tag_on 0] tag0 slot0
+        lassign [mm_tag_on 0 [list $slot0]] tag1 slot1
+        set clock [expr {[clock microseconds] - 1000000}]
+        set argv [list MVCCSTATE]
+        foreach tag [list $tag0 $tag1] {
+            R 0 SET "{$tag}c" 5
+            set mk "[string repeat \x00 8]{$tag}c"
+            lappend argv PARTIAL $mk $clock HELD $mk $clock 1
+        }
+        set record "*[llength $argv]\r\n"
+        foreach arg $argv {append record "\$[string length $arg]\r\n$arg\r\n"}
+        set dir [file join [lindex [R 0 CONFIG GET dir] 1] [lindex [R 0 CONFIG GET appenddirname] 1]]
+        set fd [open [lindex [lsort [glob -directory $dir *.incr.aof]] end] ab]
+        puts -nonewline $fd $record
+        close $fd
+        R 0 DEBUG LOADAOF
+        assert_equal 2 [s 0 mm_partial_held]
+        foreach {old tag slot held} [list 1 $tag0 $slot0 0 0 $tag1 $slot1 1] {
+            R 1 DEBUG SLOTMIGRATION MM-NO-APPLIED $old
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            wait_for_condition 200 50 {
+                [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 1 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0
+            } else {
+                fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+            }
+            wait_for_condition 100 50 {[catch {R 1 GET "{$tag}c"} value] == 0 && $value == 5} else {fail "the target does not have the key"}
+            assert_equal $held [s -1 mm_partial_held]
+            assert_equal $clock [dict get [R 1 MULTIMASTER KEYINFO "{$tag}c"] partial_clock]
+        }
+    }
+}
+
 # The state of the keys with many elements of the slot export test on node i: the clocks of each element, the field TTLs
 # and the clocks of the keys, and the digest of the node.
 proc mm_export_state {i tag} {
