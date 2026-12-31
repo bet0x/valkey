@@ -43307,7 +43307,7 @@ static int mmRdbFilterDecide(mmRdbFilterDecider *w, uint64_t deadline) {
  * replicationMMRdbFilterDecider(). */
 static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
     if (mmRdbFilterKeyClockKeeps(mvcc_key)) return 1;
-    if (mmListHasState(mvcc_key, sdslen(mvcc_key))) return 1;
+    if (mmListHasState(mvcc_key, sdslen(mvcc_key)) || mvccPartialGet(mvcc_key)) return 1;
     dict *logs = mmOpsSnapTable(MM_SNAP_OPS);
     dictEntry *elems = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL, *log = logs ? dictFind(logs, mvcc_key) : NULL;
     if (elems == NULL && log == NULL) return 0;
@@ -43320,8 +43320,8 @@ static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
 }
 
 /* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the key has
- * no key clock (data without a clock), a list state, or a clock (key, element, TTL, register, entry of the log of
- * partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
+ * no key clock (data without a clock), a list state, a state of older writes that this node can lack (mvccPartialGet()), or
+ * a clock (key, element, TTL, register, entry of the log of partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
  * the data of this node, so a merge of the key changes nothing. Always 1 without a filter. */
 int replicationMMRdbFilterKeep(sds mvcc_key) {
     if (mm_rdb_filter.imports && !replicationMMRdbFilterKeepSlot(mvccComposedKeySlot(mvcc_key))) return 0;

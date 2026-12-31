@@ -494,6 +494,14 @@ start_server [list overrides $mms_overrides] {
             $A set gone:$i x
         }
         foreach k {left changed early} {$A hset big:$k {*}$big}
+        for {set i 0} {$i < 10} {incr i} {$A hset part:$i f 1}
+        foreach r [list $B $C] {wait_for_condition 200 100 {[mms_equal $A $r]} else {fail "a node lacks writes"}}
+        # A loses these keys on its own and makes them again: it can lack older writes, so the RDB must have them.
+        for {set i 0} {$i < 10} {incr i} {
+            $A eval {redis.set_repl(redis.REPL_NONE); return redis.call("del", KEYS[1])} 1 part:$i
+            $A hset part:$i f 1
+            assert_morethan [dict get [$A multimaster keyinfo part:$i] partial_clock] 0
+        }
         foreach r [list $B $C] {wait_for_condition 200 100 {[mms_covered $r]} else {fail "a node lacks writes"}}
         $B replicaof no one
         mms_filter_away $C
@@ -532,6 +540,7 @@ start_server [list overrides $mms_overrides] {
             $A del gone:[expr {$i + 1}]
             $A set plain:$i scan
         }
+        for {set i 0} {$i < 5} {incr i} {$A set part:$i scan}
         set waits [valkey_deferring_client -2]
         $waits hset big:early f9 scan
         wait_for_condition 50 20 {[status $A blocked_clients] == 1} else {fail "the write to a large key does not wait"}
