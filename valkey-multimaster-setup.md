@@ -1530,6 +1530,8 @@ In doubt, the key stays on all nodes:
 - Above the limit, with 3 or more nodes, the merge of two nodes can not always tell if a third node has all writes. Then each
   node keeps its value, and `mm_partial_held` counts it. The values stay different until a node with all writes merges, or
   until no third node can have them, but at most 1 hour. Then the newest write wins (`mm_partial_newest_wins`).
+  A third node with all these partial writes in its log keeps them in that time, in the limit of
+  `multi-master-ops-keep-memory` of that node, and gives the exact value when it merges.
 - A partial write in the limit of `multi-master-ops-keep-memory` applies after the overwrite of the peer, also if its frame
   was lost: `SET k 100` on one node and a later `INCRBY k 5` on the other node give 105. All nodes need a version with this
   limit. If the tombstone GC of the peer removed the clock of a deleted key or element, or of an expired hash field, the

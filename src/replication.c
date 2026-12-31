@@ -4483,6 +4483,7 @@ static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi);
 static void mvccMergePartialEnd(void);
 static void mvccMergePartialFree(void);
 static uint64_t mvccPeerPartialGet(const rdbSaveInfo *rsi, sds mvcc_key);
+static long long mvccPartialHoldEnd(void);
 static dict *mvcc_partial = NULL;
 static void mvccRemoveKeyClock(sds mvcc_key);
 static void mvccPartialAnnounce(sds mvcc_key, uint64_t since);
@@ -16268,7 +16269,8 @@ static void mvccPartialLoadOne(const char *mk, size_t len, uint64_t since) {
     sdsfree(k);
 }
 
-/* Replace the state with the state of an RDB (NULL: none). */
+/* Replace the state with the state of an RDB (NULL: none). The logs are loaded before it: a log with all partial writes since
+ * the state stays again (mmOpsHoldLog()). */
 static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     mvccPartialClear();
     if (rsi == NULL) return;
@@ -16283,11 +16285,19 @@ static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     if (!mm_unshown_known) mmUnshownRaise(rsi->mvcc_clock);
     if (mvccGcMarksAuxDecode(rsi->mm_partial_aux, mvccPartialLoadOne))
         serverLog(LL_WARNING, "Multi-master: the RDB has fields mm-partial that are not valid. A merge can take keys that this node evicted as complete.");
+    dictIterator *di = mvcc_partial ? dictGetIterator(mvcc_partial) : NULL;
+    dictEntry *de;
+    while (di && (de = dictNext(di)) != NULL)
+        if (mmOpsGcMark(dictGetKey(de), sdslen(dictGetKey(de))) <= dictGetUnsignedIntegerVal(de)) mmOpsHoldLog(dictGetKey(de), mvccPartialHoldEnd());
+    if (di) dictReleaseIterator(di);
 }
 
 static dict *mvcc_peer_partial = NULL;
 static dict *mvcc_merge_partial = NULL;
 static uint64_t mvcc_merge_partial_start = 0;
+
+/* The keys whose value this merge made exact (mvccMergePartialExact()). */
+static dict *mvcc_merge_exact = NULL;
 
 static void mvccPeerPartialAdd(const char *mk, size_t len, uint64_t since) {
     sds k = sdsnewlen(mk, len);
@@ -16406,6 +16416,8 @@ static void mvccMergePartialFree(void) {
     mvcc_held.keys = mvcc_held.newest = 0;
     mvcc_held.until = 0;
     mvccPeerFlushFree();
+    if (mvcc_merge_exact) dictRelease(mvcc_merge_exact);
+    mvcc_merge_exact = NULL;
     if (mvcc_merge_partial) dictRelease(mvcc_merge_partial);
     if (mvcc_peer_partial) dictRelease(mvcc_peer_partial);
     mvcc_merge_partial = mvcc_peer_partial = NULL;
@@ -16414,6 +16426,13 @@ static void mvccMergePartialFree(void) {
 /* The merge keeps or takes the value of a side that can lack older writes, or it holds the key: the key has the state
  * since after the merge, not the lower clock of mvccMergePartialNote(). */
 static void mvccMergePartialKeep(sds mk, uint64_t since) {
+    if (mvcc_merge_exact == NULL) mvcc_merge_exact = dictCreate(&mvccPartialDictType);
+    dictEntry *xe = dictFind(mvcc_merge_exact, mk);
+    if (xe == NULL) {
+        dictAdd(mvcc_merge_exact, sdsdup(mk), NULL);
+        xe = dictFind(mvcc_merge_exact, mk);
+    }
+    dictSetUnsignedIntegerVal(xe, 0);
     if (mvcc_merge_partial == NULL) {
         mvcc_merge_partial = dictCreate(&mvccPartialDictType);
         mvcc_merge_partial_start = server.mvcc_clock;
@@ -16426,6 +16445,20 @@ static void mvccMergePartialKeep(sds mk, uint64_t since) {
     } else if (dictGetUnsignedIntegerVal(de) < since) {
         dictSetUnsignedIntegerVal(de, since);
     }
+}
+
+/* The merge gives the key its full write and all later partial writes: the key is complete after the merge, if no element
+ * of it keeps a state (mvccMergePartialKeep()). With the old state, a node with the same clocks and without these writes
+ * could give the value in the next merge. */
+static void mvccMergePartialExact(sds mk) {
+    if (mvcc_merge_exact == NULL) mvcc_merge_exact = dictCreate(&mvccPartialDictType);
+    if (dictFind(mvcc_merge_exact, mk)) return;
+    if (mvcc_merge_partial == NULL) {
+        mvcc_merge_partial = dictCreate(&mvccPartialDictType);
+        mvcc_merge_partial_start = server.mvcc_clock;
+    }
+    dictAdd(mvcc_merge_exact, sdsdup(mk), NULL);
+    dictSetUnsignedIntegerVal(dictFind(mvcc_merge_exact, mk), 1);
 }
 
 /* Count a key with the state since that this merge holds. */
@@ -16457,13 +16490,28 @@ static void mvccMergeHeldEnd(const char *peer) {
     mvcc_held.until = 0;
 }
 
+/* The time (seconds) up to which a log stays that can give a held value (mmOpsHoldLog()). */
+static long long mvccPartialHoldEnd(void) {
+    return server.unixtime + 1 + (long long)(mvcc_held.time / 1000000);
+}
+
+/* mvccPartialGet() of the key (composed). */
+uint64_t replicationMMKeyPartial(const char *mk, size_t len) {
+    if (mvcc_partial == NULL || dictSize(mvcc_partial) == 0) return 0;
+    sds k = sdsnewlen(mk, len);
+    uint64_t since = mvccPartialGet(k);
+    sdsfree(k);
+    return since;
+}
+
 /* DEBUG MM-PARTIAL-HOLD: the longest time of a hold. */
 void replicationMMPartialHoldTime(long long ms) {
     mvcc_held.time = (uint64_t)ms * 1000;
 }
 
 /* The end of a merge: set the state of the keys of mvccMergePartialNote(). A key that this node removed without a delete
- * during the merge keeps its new state, and a key that a client wrote as a whole during the merge is complete. */
+ * during the merge keeps its new state, and a key that a client wrote as a whole during the merge is complete. The log of
+ * a key that can give an exact value later stays (mmOpsHoldLog()). */
 static void mvccMergePartialEnd(void) {
     if (mvcc_merge_partial) {
         dictIterator *di = dictGetIterator(mvcc_merge_partial);
@@ -16477,6 +16525,24 @@ static void mvccMergePartialEnd(void) {
             mvccPartialSet(mk, since);
             mvccMergeNoteChange();
         }
+        dictReleaseIterator(di);
+    }
+    if (mvcc_merge_exact) {
+        dictIterator *di = dictGetIterator(mvcc_merge_exact);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            uint64_t now = mvccPartialGet(dictGetKey(de));
+            if (!dictGetUnsignedIntegerVal(de) || now == 0 || now > mvcc_merge_partial_start) continue;
+            mvccPartialSet(dictGetKey(de), 0);
+            mvccMergeNoteChange();
+        }
+        dictReleaseIterator(di);
+    }
+    if (mvcc_merge_own_marks) {
+        dictIterator *di = dictGetIterator(mvcc_merge_own_marks);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL)
+            if (mvccPartialGet(dictGetKey(de))) mmOpsHoldLog(dictGetKey(de), mvccPartialHoldEnd());
         dictReleaseIterator(di);
     }
     mvccMergePartialFree();
@@ -16549,21 +16615,28 @@ static int mvccPartialDeletedAfter(sds mk, sds name, int side, uint64_t ts) {
  *   held side
  * - the first side is on hold, and the giving side does not have its full write. If the giving side has all later
  *   writes in its log, the held side gives the value and the log applies on it: the exact value. Else the hold goes
- *   on
+ *   on. A GC mark of this node can take these writes out of the peer log in this merge (mmOpsMergeGoneAfter()): then
+ *   the other node of the merge, or a later merge, gives the exact value
  * - at the end of a hold (mvccPartialWaits()), the side that is not on hold gives the value.
  * A side without the full write that is in doubt is not complete after the merge: it keeps the state of the first
  * side, and its log (mvccMergeNoteOwnMark()). An older clock, or none, does not show that: the write can be a delete
- * whose tombstone the GC removed. The covers show it (mmPartialHadOne(), mvccPartialDeletedAfter()). A remove without
+ * whose tombstone the GC removed. A clock that is equal to the state of its side is the write that its value lacks (the
+ * GC of the element clocks, or a merge, raised it): the value is older than it. The covers show it (mmPartialHadOne(), mvccPartialDeletedAfter()). A remove without
  * a delete is no full write in doubt: the part that a partial write made after it never wins. */
 static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint64_t psince, uint64_t lts, uint64_t pts, const struct mvccKeyElems *e, int equal) {
+    int lacks = side > 0 ? lsince && lts == lsince : psince && pts == psince;
+    if (lsince && lts == lsince) lts--;
+    if (psince && pts == psince) pts--;
     uint64_t give = side > 0 ? psince : lsince, other = side > 0 ? lsince : psince;
     uint64_t give_ts = side > 0 ? pts : lts, other_ts = side > 0 ? lts : pts, start = server.mvcc_clock;
     uint64_t removed = side > 0 ? mvcc_removed_clock : (mm_merge_rsi ? mm_merge_rsi->mm_removed_clock : UINT64_MAX);
     int plain = other_ts < other && mmPartialHeldPlain(side < 0, mk, other);
     if (plain && give_ts < other_ts && give <= other_ts && !equal) {
         if (mmAwayOpsOf(side < 0 ? &mm_away.out : &mm_away.in, mk) <= other_ts && mvccPartialLogTo(mk, side < 0, other) &&
+            !(side > 0 && mmOpsMergeGoneAfter(mk, other_ts)) &&
             mmPartialHad(side < 0, mk, e, NULL, other_ts, other) > 0) {
             mmOpsMergeBaseFrom(mk, other_ts + 1);
+            mvccMergePartialExact(mk);
             return -side;
         }
         uint64_t since = side < 0 && lsince < other_ts ? other_ts : lsince;
@@ -16590,7 +16663,7 @@ static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint6
         if (give_ts >= doubt || (had > 0 && mmPartialHadOne(giving, mk, doubt, NULL) > 0)) return side;
         mvccMergePartialKeep(mk, other);
         if (side < 0 && had > 0) mvccMergeNoteOwnMark(mk);
-        return !equal && other_ts > give_ts && !mvccPartialDeletedAfter(mk, name, side, other_ts) ? -side : side;
+        return !equal && other_ts > give_ts && !lacks && !mvccPartialDeletedAfter(mk, name, side, other_ts) ? -side : side;
     }
     if (had < 0 || !mvccPartialWaits(start)) {
         mvcc_held.newest++;
@@ -16605,10 +16678,31 @@ static int mvccPartialVerdict(sds mk, sds name, int side, uint64_t lsince, uint6
     return -1;
 }
 
-/* Both nodes have the key mk with the same state and equal values: a node with all later writes in its log keeps its log
- * (mvccMergeNoteOwnMark()). lts: the clock of the full write of this node. */
+/* Return 1 if one node of the merge (in: this node, else the peer) had each partial write of the key mk that the other node
+ * has without a log, and has each own later write in its log. since: the state that both nodes have. lts: the clock of the
+ * full write of the value. */
+static int mvccPartialSameHad(int in, sds mk, uint64_t since, uint64_t lts) {
+    const mmAwaySide *own = in ? &mm_away.out : &mm_away.in;
+    return mmAwayOpsOf(own, mk) <= since && !(!in && mmOpsMergeGoneAfter(mk, since)) &&
+           mmPartialHad(in, mk, NULL, NULL, lts < since ? lts : since, 0) > 0;
+}
+
+/* Both nodes have the key mk with the same state: the full write with that clock is missing on both. A node with all later
+ * writes in its log gives the value (-1 this node, 1 the peer), because only its log can give the exact value when the full
+ * write comes. 0: none, or both. lts: the clock of the full write of this node. */
+static int mvccPartialSameSide(sds mk, uint64_t lsince, uint64_t psince, uint64_t lts) {
+    if (lsince == 0 || lsince != psince) return 0;
+    return mvccPartialSameHad(0, mk, lsince, lts) - mvccPartialSameHad(1, mk, lsince, lts);
+}
+
+/* The value of this node stays, and both nodes have the same state: a node with all later writes in its log keeps its log
+ * (mvccMergeNoteOwnMark(), mmOpsMergeLocalBase()). */
 static void mvccPartialSameState(sds mk, uint64_t lsince, uint64_t psince, uint64_t lts) {
-    if (lsince && lsince == psince && mmPartialHad(1, mk, NULL, NULL, lts < lsince ? lts : lsince, 0) > 0) mvccMergeNoteOwnMark(mk);
+    if (lsince == 0 || lsince != psince || !mvccPartialSameHad(1, mk, lsince, lts)) return;
+    mvccMergeNoteOwnMark(mk);
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    mmOpsMergeLocalBase((int)ntohu64(dbid_be), mk + sizeof(dbid_be), sdslen(mk) - sizeof(dbid_be), 1);
 }
 
 /* The side that gives the base value of a key in a merge when a side can lack older writes of the key: 1 the peer, -1
@@ -16630,14 +16724,18 @@ static int mvccMergePartialSide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, 
         if (side < 0) mvccMergeNoteKept(mk);
         if (side < 0 && was > 0 && !mmOpsMergeHasBase(mk)) mmOpsMergeLocalBase(dbid, name, sdslen(name), 1);
     }
-    if (side == 0 && equal) mvccPartialSameState(mk, local, peer, local_ts);
+    if (side == 0 && exists && !equal) {
+        side = mvccPartialSameSide(mk, local, peer, local_ts);
+        if (side < 0) mvccMergeNoteKept(mk);
+    }
+    if (side < 0 || (side == 0 && equal)) mvccPartialSameState(mk, local, peer, local_ts);
     sdsfree(mk);
     return side;
 }
 
 /* One side of an element in the merge of a collection: since (mvccPartialGet()), the GC floor of the side, if the
- * element has its own clock, if the side has the element, if the key is on hold there (mmPartialHeldPlain()), and its
- * clock (or the reset clock). */
+ * element has its own clock, if the side has the element, if the key is on hold there (mmPartialHeldPlain()), its clock
+ * (or the reset clock), and the clock of its last full write (c can be the clock of a partial write). */
 typedef struct mvccPartialElem {
     uint64_t since;
     uint64_t floor;
@@ -16645,14 +16743,19 @@ typedef struct mvccPartialElem {
     int has;
     int held;
     const mvccClock *c;
+    const mvccClock *full;
 } mvccPartialElem;
 
 /* Return 1 if the side s, which can lack older writes, says nothing about the element that the side o decides: s has no
  * own clock of the element, and its reset clock is not a newer delete. A reset clock below the GC floor is the clock of an
  * element that the GC removed (mvccGcRaiseReset()); each node has the writes below the floor. A partial write that makes
  * the key again puts its mark on the tie-break of the clock (replicationMMOpsMakesKey()): that is no newer delete. With an equal own clock, s
- * lost the element and o has it. */
+ * lost the element and o has it.
+ * If both sides have the element, the state of s tells that its value can lack each write up to that clock. So an own
+ * clock up to the state is no reason to take the element of s, if o has the same full write or a newer one. A reset clock
+ * that is equal to the state is the full write that s lacks, not the clock of its value. */
 static int mvccPartialElemOpen(const mvccPartialElem *s, const mvccPartialElem *o) {
+    if (s->has && o->has && s->since && (s->clocked ? s->full->ts <= s->since && !mvccClockIsNewer(s->full->ts, s->full->tie_break, o->full) : s->full->ts == s->since)) return 1;
     if (s->clocked) return !s->has && o->has && mvccClockEqual(s->c, o->c);
     if (s->c->ts < s->floor || s->c->ts < o->c->ts) return 1;
     if (s->c->ts > o->c->ts) return 0;
@@ -23200,7 +23303,7 @@ static int mvccMergeMarkAbove(int dbid, robj *keyobj, uint64_t local_floor) {
  * side, or the clock after the GC mark of the key on that side if the mark is not older (a mark that a slot import
  * brought from a source with a higher floor). */
 static void mvccMergeKeyFloors(sds mk, uint64_t *local, uint64_t *peer) {
-    *local = mmOpsKeyFloor(mk, sdslen(mk), mmOpsMergeLocalFloor());
+    *local = mmOpsMergeKeyFloor(mk, sdslen(mk));
     *peer = mvcc_merge_peer_floor;
     dictEntry *de = mvcc_peer_marks ? dictFind(mvcc_peer_marks, mk) : NULL;
     uint64_t mark = de ? *(uint64_t *)dictGetVal(de) : 0;
@@ -23596,6 +23699,9 @@ static void mvccMergeWaitClock(mvccKeyElems *e, sds name, const mvccClock *c, ui
  * overwrite. The record stays for the removed elements (mvccAgesJoin()). Both nodes do the same.
  * If only one side has a key clock (made_again), an element that both sides have can be a value that the other side
  * deleted before a partial write made the key again (mvccMergeMadeAgain()): the other side then gives the element.
+ * If this node keeps an element that can lack the newer full write of the peer key (mvccPartialVerdict()), the element gets
+ * the old reset clock as its element clock: the new reset clock deletes the old elements of that write, and it is not the
+ * clock of the value that stays. A node that gets a reset clock that the peer value lacks gets the state of the peer.
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
  * A missing key with a key clock and no element entry is a delete of the full key: it removes each older element. A remove
  * of set members with add-wins leaves an element entry with the members that it saw.
@@ -23680,6 +23786,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     int local_held = partial_mk && mmPartialHeldPlain(0, partial_mk, local_since), peer_held = partial_mk && mmPartialHeldPlain(1, partial_mk, peer_since);
     int flushed = partial_mk && peer && local == NULL && local_since == 0 && mvccGetOwnKeyClock(dbid, keyobj) == 0 &&
                   mvccKeyFlushClock(dbid, keyobj) >= peer_since && mmPartialHad(1, partial_mk, NULL, NULL, peer_since, 0) <= 0;
+    int same = partial_mk ? mvccPartialSameSide(partial_mk, local_since, peer_since, le->reset.ts) : 0;
     di = dictGetIterator(names);
     while ((de = dictNext(di)) != NULL) {
         replicationMMMergeYield(1);
@@ -23699,8 +23806,8 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         else
             peer_wins = mvccClockIsNewer(pc->ts, pc->tie_break, lc);
         if (local_since || peer_since) {
-            mvccPartialElem lp = {local_since, mmOpsMergeLocalFloor(), le_de != NULL, mvccHasElement(local, name), local_held, lc};
-            mvccPartialElem pp = {peer_since, mvcc_merge_peer_floor, pe_de != NULL, mvccHasElement(peer, name), peer_held, pc};
+            mvccPartialElem lp = {local_since, mmOpsMergeLocalFloor(), le_de != NULL, mvccHasElement(local, name), local_held, lc, le_de ? lc : &le->reset};
+            mvccPartialElem pp = {peer_since, mvcc_merge_peer_floor, pe_de != NULL, mvccHasElement(peer, name), peer_held, pc, pe_de ? pc : &pe->reset};
             int side = mvccMergePartialElem(&pp, &lp);
             if (ops && away_mk && local_since == 0 && mmAwayElemComplete(&mm_away.in, away_mk, pe, name, pc))
                 side = -1, complete = 1;
@@ -23708,10 +23815,15 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
                 side = complete = 1;
             if (side && ops && !complete && lp.has && pp.has) {
                 unsigned long before = mvcc_held.keys;
-                side = mvccPartialVerdict(partial_mk, name, side, local_since, peer_since, le->reset.ts, pe->reset.ts, side > 0 ? le : pe, mvccElementEqual(peer, local, name));
+                side = mvccPartialVerdict(partial_mk, name, side, local_since, peer_since, lp.full->ts, pp.full->ts, side > 0 ? le : pe, mvccElementEqual(peer, local, name));
                 held |= mvcc_held.keys != before;
             }
+            if (side == 0 && ops && !complete && lp.has && pp.has && mvccClockEqual(lp.full, pp.full)) side = same;
             if (side) peer_wins = side > 0;
+            if (side < 0 && !complete && ops && le_de == NULL && le->reset.ts && lp.has && pp.has && mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
+                mvccElemClockAdd(le, sdsdup(name), le->reset.ts, le->reset.tie_break);
+                le_de = dictFind(le->elems, name);
+            }
             if (flushed && pp.has) peer_wins = 1;
         }
         if (made_again && (made_again > 0 ? pc->ts == 0 && lc->ts : lc->ts == 0 && pc->ts) && mvccHasElement(peer, name) && mvccHasElement(local, name) &&
@@ -23797,6 +23909,11 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     dictReleaseIterator(di);
     dictRelease(names);
     if (partial_mk && peer && local && !taken) mvccPartialSameState(partial_mk, local_since, peer_since, le->reset.ts);
+    if (partial_mk && peer && local && peer_since > local_since && pe->reset.ts == peer_since && mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset) &&
+        mmPartialHadOne(&mm_away.in, partial_mk, peer_since, NULL) <= 0) {
+        mvccMergePartialKeep(partial_mk, peer_since);
+        if (!taken && mmPartialHad(1, partial_mk, NULL, NULL, le->reset.ts, 0) > 0) mvccMergeNoteOwnMark(partial_mk);
+    }
     sdsfree(partial_mk);
     mmAwayElemsFoundEnd(away_found);
     mmAwayElemsRefused(away_refused);

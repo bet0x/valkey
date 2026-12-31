@@ -81,6 +81,7 @@ int replicationMMKeyIsPartial(int dbid, robj *key);
 int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, int merged);
 void replicationMMOpMark(sds mk, uint64_t ts);
 int replicationMMOpMarkStays(uint64_t ts);
+uint64_t replicationMMKeyPartial(const char *mk, size_t len);
 void replicationMMOpMarkGone(uint64_t ts);
 int replicationMMAwayWaits(void);
 int mmAwayGcHolds(sds mk);
@@ -193,6 +194,7 @@ typedef struct mmoKey {
     unsigned long long pseq;
     unsigned long long seen;
     int long_log;
+    long long log_hold;   /* The log stays until this time (seconds), see mmOpsHoldLog(). */
     int busy;             /* mmoKeyFlush() applies a write of the full key: the log stays in the dict also when it is empty. */
     uint64_t ttl_undo_ts; /* The oldest entry whose undo set the key TTL, in the last undo (mmoUndo(), mmoSeqBegin()). */
     sds ttl_undo_tb;
@@ -327,6 +329,7 @@ static void mmoMarkRaiseGone(mmoKey *k, sds mk, size_t n);
 static void mmoMarkRaiseEntries(mmoKey *k, sds mk, size_t n);
 static uint64_t mmoMarkTs(dictEntry *de);
 static void mmoMergeMarksEnd(uint64_t floor);
+static int mmoMarkRead(uint64_t v, int *idx, uint64_t *ts);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
 static void mmoMarkDropVictims(list *victims);
 static void mmoLazyLogsCollect(void);
@@ -6243,6 +6246,33 @@ uint64_t mmOpsMergeLocalFloor(void) {
     return mmo.merge_floor;
 }
 
+/* The log of the key mk has each partial write since a full write that this node does not have (mvccMergeNoteOwnMark()).
+ * Only this log can give the exact value when the full write comes. The progress of the peers is no proof that they have
+ * these writes: a peer with a value on hold has the cover, but not the value. So the log stays until the time until
+ * (seconds), while the key has that state (replicationMMKeyPartial()), in the limit of multi-master-ops-keep-memory
+ * (mmoGcKeep()). A hold that is there keeps its time. */
+void mmOpsHoldLog(sds mk, long long until) {
+    mmoKey *k = mmoFindComposed(mk, sdslen(mk));
+    if (k && k->log_hold == 0) k->log_hold = until;
+}
+
+/* Return 1 if the log k of the key mk stays (mmOpsHoldLog()). */
+static int mmoLogHolds(const char *mk, size_t len, mmoKey *k) {
+    if (k->log_hold == 0) return 0;
+    if (k->log_hold > server.unixtime && replicationMMKeyPartial(mk, len)) return 1;
+    k->log_hold = 0;
+    return 0;
+}
+
+/* The floor of the kept local entries of a key in the current merge: mmOpsKeyFloor() with the GC floor of this node at its
+ * start. A log that stays (mmOpsHoldLog()) has entries below the GC floor, so only the GC mark is its floor. */
+uint64_t mmOpsMergeKeyFloor(const char *mk, size_t len) {
+    sds key = sdsnewlen(mk, len);
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, key) : NULL;
+    sdsfree(key);
+    return mmOpsKeyFloor(mk, len, de && ((mmoKey *)dictGetVal(de))->log_hold ? 1 : mmo.merge_floor);
+}
+
 /* Return 1 if one of the two sides of the current merge has a log of partial writes of the key. */
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
     if (mmo.merge == NULL) return 0;
@@ -6459,11 +6489,13 @@ static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
 static void mmoMergeTake(mmoKey *k, sds mk) {
     replicationMMMergeSaveKey(mk);
     mmSnapBefore(MM_SNAP_OPS, mk);
-    size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor));
+    int holds = mmoLogHolds(mk, sdslen(mk), k);
+    size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), holds ? 1 : mmo.merge_floor));
     if (pos) mmoMarkRaiseGone(k, mk, pos);
     mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
+    if (holds) ((mmoKey *)dictGetVal(dictFind(mmo.merge, mk)))->log_hold = k->log_hold;
     zfree(e);
     mmoKeyFreeEntriesInMerge(k);
 }
@@ -6744,7 +6776,7 @@ void mmOpsMergeNotePeerKey(int dbid, const char *name, size_t len) {
 int mmOpsMergeLocalBase(int dbid, const char *name, size_t len, int exists) {
     sds mk = mmoComposeKey(dbid, name, len);
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
-    uint64_t floor = mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor);
+    uint64_t floor = mmOpsMergeKeyFloor(mk, sdslen(mk));
     sdsfree(mk);
     if (de == NULL) return exists;
     mmoKey *m = dictGetVal(de);
@@ -6772,6 +6804,19 @@ int mmOpsMergeHasBase(sds mk) {
  * the merge as the marks of the entries that leave the log (mmo.merge_marks). */
 void mmOpsMergeHeldMark(sds mk, uint64_t ts) {
     mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), server.mm_origin_id, ts);
+}
+
+/* Return 1 if an entry of the peer log of the key mk that is newer than ts left the log in this merge, because it is older
+ * than the floor of the key (mmOpsMergePeerKey()): the entry can not apply on another base value. The clock of a hold of
+ * this node (mmOpsMergeHeldMark()) is no entry. */
+int mmOpsMergeGoneAfter(sds mk, uint64_t ts) {
+    dictEntry *de = mmo.merge_marks ? dictFind(mmo.merge_marks, mk) : NULL;
+    int idx[MMO_MARK_ORIGINS + 1];
+    uint64_t clocks[MMO_MARK_ORIGINS + 1];
+    int n = de ? mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, clocks) : 0;
+    for (int i = 0; i < n; i++)
+        if (clocks[i] > ts && !(idx[i] && !strcasecmp(mmo.mark_origins[idx[i] - 1], server.mm_origin_id))) return 1;
+    return 0;
 }
 
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
@@ -6849,10 +6894,11 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoKey *k = mmoKeyGet(m->dbid, m->key, 1);
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
-        uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : mmo.merge_floor) : 0;
+        uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : (m->log_hold ? 1 : mmo.merge_floor)) : 0;
         if (floor && m->local_base) kfloor = m->local_base;
         if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), NULL, floor - 1);
         mmoKeyEmpty(m, 0);
+        if (m->log_hold) k->log_hold = m->log_hold;
         mmoSeq seq = {0};
         if (mn) {
             mmoSeqBegin(k, &seq, me[0]);
@@ -7230,7 +7276,8 @@ static void mmoMarkScanUsed(mmoMarkScan *ms, dictEntry *de) {
  * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays()), or with a flush of
  * its database or slots. A mark that is not older than the GC floor of this node stays, also above the memory limit: only
  * the mark tells that the value has the write (mmOpsKeyFloor()). Without it, a peer that has the write in its log applies
- * it again on this value in a merge. */
+ * it again on this value in a merge. A mark that is not older than the state of a key that can lack older writes
+ * (replicationMMKeyPartial()) also stays: it shows the start of a hold, or the later writes that only this value has. */
 static void mmoMarkScanOne(void *privdata, void *entry) {
     mmoMarkScan *ms = privdata;
     dictEntry *de = entry;
@@ -7239,6 +7286,10 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
     uint64_t ts = mmoMarkTs(de);
     int old = ts < ms->age && !replicationMMOpMarkStays(ts), drop = dbid < 0;
     if (ts >= mmo.gc_floor) old = 0;
+    if (old) {
+        uint64_t since = replicationMMKeyPartial(mk, sdslen(mk));
+        if (since && ts >= since) old = 0;
+    }
     if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) {
         mmoMarkScanUsed(ms, de);
         return;
@@ -7459,10 +7510,15 @@ static mmoKey *mmoKeepDropBeforeFold(sds mk, mmoKey *k) {
 
 /* Remove the entries of a log that are older than the cutoff, MMO_GC_CHUNK entries at a time. At the deadline (0: no
  * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. The log of a key that waits
- * for its removal after a merge stays (mmAwayGcHolds()). */
+ * for its removal after a merge stays (mmAwayGcHolds()), and a log that can give an exact value stays in the memory limit
+ * (mmOpsHoldLog()). */
 static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
     if (mmSnapHolds(mk) || mmAwayGcHolds(mk)) return;
     size_t removed = 0;
+    if (mmoLogHolds(mk, sdslen(mk), k)) {
+        if (mmoGcKeep(mk, k, gc->forced > gc->cutoff ? gc->forced : gc->cutoff) && k->n == 0) listAddNodeTail(gc->victims, sdsdup(mk));
+        return;
+    }
     while (k->n && mmoAt(k, 0)->ts < gc->cutoff) {
         if (gc->stop) {
             if (mmo.gc_resume == NULL) mmo.gc_resume = listCreate();

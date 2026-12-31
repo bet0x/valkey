@@ -1336,6 +1336,46 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 
+# Three nodes A, P and C: C makes partial writes that only P gets, and the GC of P removes them from its log. A overwrites the
+# keys at the same time. Then A and P merge without C: A has 100 on hold and P has 8, and C has 8 with its log.
+proc mma_third_hold {nodes net} {
+    lassign $nodes A P C
+    $A set hs 1
+    $A hset hh f 1
+    $A hset srch f 100
+    $C incrby hs 2
+    $C hincrby hh f 2
+    mma_wait_settled $nodes
+    mm_net_cut $net {0} {1 2} reject
+    wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+    $A config set rreplay-pending-max-entries 10000 repl-backlog-size 10mb
+    $A set hs 100
+    $A copy srch hh replace
+    after 50
+    $C incrby hs 5
+    $C hincrby hh f 5
+    wait_for_condition 100 100 {[$P get hs] == 8 && [$P hget hh f] == 8} else {fail "P did not get the writes of C"}
+    foreach n [list $A $P] {$n config set multi-master-ops-keep-memory 0 mvcc-tombstone-max-age 2}
+    wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries"}
+    $P config set mvcc-tombstone-max-age 86400
+    set pad [string repeat x 500]
+    for {set i 0} {$i < 60} {incr i} {
+        $C set padc $pad
+        $P set padp $pad
+    }
+    wait_for_condition 100 100 {[$P exists padc]} else {fail "P did not get the last write of C"}
+    mm_net_cut $net {2} {0 1} reject
+    mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+    mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+    wait_for_condition 300 100 {[status $A mm_partial_held] == 2} else {
+        fail "no hold: [status $A mm_partial_held] [status $P mm_partial_held], [$A get hs] [$P get hs], in doubt [status $P mm_ops_in_doubt]"
+    }
+    # One repair round at most: the node that asks can know the hold only from it.
+    after 14000
+    assert_morethan 2 [expr {[status $A mm_divergence_repairs] + [status $P mm_divergence_repairs]}]
+    assert_equal {100 100 8 8} [list [$A get hs] [$A hget hh f] [$P get hs] [$P hget hh f]]
+}
+
 # C makes partial writes that only P gets, and the GC of P removes them from its log. A overwrites the keys at the same
 # time. Then A and P merge without C: the GC mark of P shows a write of C that A does not have, so no node can tell
 # the value. Each node keeps its value, with no repair again and again. C has its writes in its log: with the overwrite of A
@@ -1345,40 +1385,7 @@ foreach {end want} {A 105 P 105 time 8} {
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
     test "MM away: a value that only a third node can give waits for it, end by $end" {
         lassign $nodes A P C
-        $A set hs 1
-        $A hset hh f 1
-        $A hset srch f 100
-        $C incrby hs 2
-        $C hincrby hh f 2
-        mma_wait_settled $nodes
-        mm_net_cut $net {0} {1 2} reject
-        wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
-        $A config set rreplay-pending-max-entries 10000 repl-backlog-size 10mb
-        $A set hs 100
-        $A copy srch hh replace
-        after 50
-        $C incrby hs 5
-        $C hincrby hh f 5
-        wait_for_condition 100 100 {[$P get hs] == 8 && [$P hget hh f] == 8} else {fail "P did not get the writes of C"}
-        foreach n [list $A $P] {$n config set multi-master-ops-keep-memory 0 mvcc-tombstone-max-age 2}
-        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries"}
-        $P config set mvcc-tombstone-max-age 86400
-        set pad [string repeat x 500]
-        for {set i 0} {$i < 60} {incr i} {
-            $C set padc $pad
-            $P set padp $pad
-        }
-        wait_for_condition 100 100 {[$P exists padc]} else {fail "P did not get the last write of C"}
-        mm_net_cut $net {2} {0 1} reject
-        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
-        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
-        wait_for_condition 300 100 {[status $A mm_partial_held] == 2} else {
-            fail "no hold: [status $A mm_partial_held] [status $P mm_partial_held], [$A get hs] [$P get hs], in doubt [status $P mm_ops_in_doubt]"
-        }
-        # One repair round at most: the node that asks can know the hold only from it.
-        after 14000
-        assert_morethan 2 [expr {[status $A mm_divergence_repairs] + [status $P mm_divergence_repairs]}]
-        assert_equal {100 100 8 8} [list [$A get hs] [$A hget hh f] [$P get hs] [$P hget hh f]]
+        mma_third_hold $nodes $net
         if {$end eq {time}} {
             foreach n $nodes {$n debug mm-partial-hold 1000}
             mm_net_cut $net {1} {0} reject
@@ -1404,6 +1411,43 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "no convergence"}
         foreach n $nodes {$n debug mm-tombstone-check}
     }
+}
+}
+
+# The same with a fixed order. P: C merges the data of P before it has the overwrite of A. The value of P does not have that
+# overwrite, so C keeps its log, also when the progress of all nodes passes its writes. A: A merges the data of C before C has
+# the overwrite. The GC mark of A, from its merge with P, takes the writes out of the log of C, and that log then does not
+# show that the value of A is complete.
+foreach first {P A} {
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    test "MM away: a node with the only log of a partial write does not lose it in a merge without the overwrite, $first merges first" {
+        lassign $nodes A P C
+        mma_third_hold $nodes $net
+        # The queue of A loses the frames of the overwrites, so C can get them only in a merge.
+        $A config set rreplay-pending-max-entries 10
+        for {set i 0} {$i < 60} {incr i} {$A set pada $i}
+        if {$first eq {P}} {
+            mm_net_control [lindex $net 1] "heal [dict get [lindex $net 2] src]"
+            wait_for_condition 100 100 {[status $C master_link_status] eq {up}} else {fail "C did not merge from P"}
+        } else {
+            # P is away, so C becomes the primary of A.
+            set syncs [status $C sync_full]
+            mm_net_cut $net {1} {0} reject
+            mm_net_control [lindex $net 2] "heal [dict get [lindex $net 0] src]"
+            wait_for_condition 300 100 {[status $C sync_full] > $syncs && [status $A master_link_status] eq {up}} else {fail "A did not merge from C"}
+        }
+        assert_equal {8 8} [list [$C get hs] [$C hget hh f]]
+        # The progress of all nodes passes the writes of C before the full mesh is back.
+        after 300
+        mm_net_heal $net
+        wait_for_condition 600 100 {[lsort -unique [lmap n $nodes {list [$n get hs] [$n hget hh f]}]] eq {{105 105}}} else {
+            fail "a lost write: [lmap n $nodes {list [$n get hs] [$n hget hh f]}]"
+        }
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "no convergence"}
+        assert_equal {0 0 0} [lmap n $nodes {status $n mm_partial_newest_wins}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
 }
 
 # P loses the DEL and its own newer partial write in a crash: it saved its RDB before the DEL came. The partial write made
@@ -1450,7 +1494,6 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
             $n debug mm-tombstone-check
         }
     }
-}
 }
 }
 }
