@@ -24040,7 +24040,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
 }
 
 /* At load time: keep a loaded hash, set or sorted set for an element merge, if the local node has the same type of key or element clocks for it,
- * or if the local key does not exist and its tombstone is newer than the reset clock of the peer key (mvccMergeLocalTombstoneNewer()).
+ * or if the local key does not exist and its tombstone is newer than the reset clock or an element of the peer key (mvccMergeLocalTombstoneNewer()).
  * or if this node deleted a part of the elements of the peer key (mmAwaySplitKey()).
  * Not if this node removed the local key without a delete (mvccPartialGet()) and has no element entry: the peer value wins.
  * Keep a loaded list for a list merge if the local key is a list or does not exist, and one side has a list state. */
@@ -25391,12 +25391,23 @@ static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *r
     return 1;
 }
 
+/* Return 1 if the entry e has an element clock that is older than the clock c. */
+static int mvccElemsOlder(const mvccKeyElems *e, const mvccClock *c) {
+    int older = 0;
+    dictIterator *di = dictGetIterator(e->elems);
+    dictEntry *de;
+    while (!older && (de = dictNext(di)) != NULL) older = mvccClockIsNewer(c->ts, c->tie_break, dictGetVal(de));
+    dictReleaseIterator(di);
+    return older;
+}
+
 /* A loaded peer collection of a key that does not exist here and has no element entry: return 1 if the local key clock
  * (the tombstone of the write that removed the key) is newer than the reset clock of the peer key (the reset clock of
- * its element entry if that entry has the peer key clock, else the peer key clock, as in mvccMergeCollection()). The
- * peer value then has elements that are older than the local delete (the peer did not get it), and the merge goes
- * element by element against an empty local key with the tombstone as reset clock (mvccGetKeyElems()). A merge of the
- * full value brought these elements back. */
+ * its element entry if that entry has the peer key clock, else the peer key clock, as in mvccMergeCollection()), or
+ * newer than an element of the peer key. The first case is a peer that did not get the local delete. In the second case
+ * the peer got the delete in a merge, so its reset clock is the tombstone, and the elements that this node deleted wait
+ * there for their removal after a save (mmAwayElemFound()). The merge then goes element by element against an empty local
+ * key with the tombstone as reset clock (mvccGetKeyElems()). A merge of the full value brought these elements back. */
 static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi) {
     uint64_t ts = mvccGetKeyClock(dbid, keyobj);
     if (ts == 0 || rsi == NULL) return 0;
@@ -25407,8 +25418,10 @@ static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInf
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     sdsfree(mk);
     mvccClock reset = {peer_ts, (char *)peer_tb};
-    if (pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb)) reset = pe->reset;
-    return mvccClockIsNewer(ts, mvccGetKeyTieBreak(dbid, keyobj, &local_buf), &reset);
+    int valid = pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb);
+    if (valid) reset = pe->reset;
+    mvccClock tombstone = {ts, (char *)mvccGetKeyTieBreak(dbid, keyobj, &local_buf)};
+    return mvccClockIsNewer(ts, tombstone.tie_break, &reset) || (valid && mvccElemsOlder(pe, &tombstone));
 }
 
 /* Return 1 if the clock (ts, tie_break) is newer than the base clock (base, origin) of a list: the order of the list

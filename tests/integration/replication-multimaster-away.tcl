@@ -2555,11 +2555,13 @@ set ::mma_held_kinds {
 # make the keys again: late frames (lost 0), or a merge after lost frames (lost 1). P restarts with an RDB (no) or an
 # AOF (yes). Keys that P emptied with HDEL and LPOP get only the elements that P did not remove. When all nodes have the
 # deletes, the tombstones go. The last kind is not in the cases with a restart: a merge leaves an empty stream there. With limit, the tombstones are above the memory limit and go at once.
+# With slow, the link of A to P comes back first, and P syncs from A while the elements that P deleted wait on A for a slow
+# save (rdb-key-save-delay): the RDB for P still has them, with their old clocks.
 if {[mm_net_supported]} {
-foreach {lost repair restart limit} {0 no {} 0 0 no no 0 0 yes yes 0 1 no {} 0 1 yes no 0 0 no {} 1} {
+foreach {lost repair restart limit slow} {0 no {} 0 0 0 no no 0 0 0 yes yes 0 0 1 no {} 0 0 1 yes no 0 0 1 yes no 0 1 0 no {} 1 0} {
 set pending [expr {$lost ? 10 : 100000}]
 mma_mesh 2 [list rreplay-pending-max-entries $pending repl-backlog-size 10mb multi-master-flow-control no mm-divergence-repair no mm-hold-tombstones yes appendonly [expr {$restart eq {yes} ? {yes} : {no}}]] {
-    test "MM away: a write that is older than a delete does not bring the key back after the age of the tombstone, lost frames $lost, repair $repair, AOF of the restart {$restart}, above the memory limit $limit" {
+    test "MM away: a write that is older than a delete does not bring the key back after the age of the tombstone, lost frames $lost, repair $repair, AOF of the restart {$restart}, above the memory limit $limit, slow save $slow" {
         lassign $nodes A P
         set kinds $::mma_held_kinds
         if {$restart ne {}} {set kinds [lrange $kinds 0 end-4]}
@@ -2613,7 +2615,16 @@ mma_mesh 2 [list rreplay-pending-max-entries $pending repl-backlog-size 10mb mul
             assert_equal OK [$P debug mm-tombstone-check]
         }
         foreach n $nodes {$n config set mm-divergence-repair $repair}
+        if {$slow} {
+            $A config set rdb-key-save-delay 300000
+            mm_net_control [lindex $net 1] "heal *"
+            wait_for_log_messages -1 {"*a child saves an RDB with*that the peer deleted*"} 0 300 50
+            $A config set rdb-key-save-delay 0
+        }
         mm_net_heal $net
+        if {$slow} {
+            wait_for_log_messages 0 {"*because the peer did not remove its keys yet*"} 0 300 50
+        }
         if {$limit} {
             wait_for_condition 300 100 {[$P exists late:string] && ![$A exists late:string]} else {fail "the late write did not come"}
         } else {
