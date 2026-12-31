@@ -392,7 +392,7 @@ start_cluster 2 0 [list tags {external:skip cluster} overrides $mmw_overrides] {
             set key "k{$t}"
             R 0 set $key v
             R 0 debug mm-snapshot pause clocks 0
-            R 0 $op
+            wait_for_condition 100 50 {![catch {R 0 $op}]} else {fail "the child of the last export does not end"}
             R 0 cluster migrateslots slotsrange $slot $slot node [R 1 cluster myid]
             wait_for_condition 100 50 {[dict get [lindex [R 0 cluster getslotmigrations] 0] state] in {waiting-to-snapshot failed}} else {
                 fail "the export does not start: [R 0 cluster getslotmigrations]"
@@ -404,6 +404,8 @@ start_cluster 2 0 [list tags {external:skip cluster} overrides $mmw_overrides] {
                 fail "the export did not end: [R 0 cluster getslotmigrations]"
             }
             wait_for_condition 100 50 {![catch {R 1 get $key} v] && $v eq {v}} else {fail "the key did not move"}
+            # The drop of the state of the slot stops a running save, which starts again later: an export can run in between.
+            wait_for_log_messages 0 [list "*dropping the MVCC state of 1 slots*($slot-$slot)*"] 0 100 50
         }
     }
 }
