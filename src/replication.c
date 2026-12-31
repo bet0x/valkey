@@ -44626,6 +44626,17 @@ static int mmPartialMark(int in, sds mk, mmGcMarkOrigin *buf, const mmGcMarkOrig
     return mark->n;
 }
 
+/* Return 1 if the GC mark of the key mk on the node that has it shows a partial write that the side never had and that is
+ * newer than after. */
+static int mmAwayMarkOpen(const mmAwaySide *side, sds mk, uint64_t after) {
+    mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
+    const mmGcMarkOrigin *o;
+    int n = mmPartialMark(side == &mm_away.in, mk, buf, &o);
+    for (int i = 0; i < n; i++)
+        if (o[i].ts > after && mmAwayNeverHad(side, o[i].ts, o[i].origin)) return 1;
+    return 0;
+}
+
 /* Return 1 if the key mk is on hold since the clock since on the peer (in) or on this node, and its value had no partial
  * write that is newer than its full write then (mvccPartialHold()). */
 static int mmPartialHeldPlain(int in, sds mk, uint64_t since) {
@@ -44720,7 +44731,8 @@ static int mmAwayBareParts(const mmAwaySide *side, sds mk, const mvccKeyElems *e
  *   (mvccAges). Only that clock tells if the side had the write: the reset clock of e can be the clock of another
  *   element, also of one that the side wrote. A clock in the record that is newer than the element clock is a partial
  *   write. The partial writes in the log then apply again on the value of the element at the end of the merge, also if
- *   they are older than the delete (replicationMMAwayOpKept())
+ *   they are older than the delete (replicationMMAwayOpKept()). Without a record, a partial write of the GC mark can be in
+ *   each element that has no newer clock (mmAwayMarkOpen())
  * - 0: the clocks decide. Also for a side that can lack older writes of the key: it gives no proof. */
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *own, int ops, const mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock) {
     if (since) return 0;
@@ -44735,6 +44747,7 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
         else if (ops && mvccClockIsNewer(age.ts, age.tie_break, own) && mmAwayNeverHad(side, age.ts, age.tie_break))
             open = 1;
     }
+    if (ops && mm_away.ages && !mvccAgesValid(e) && mmAwayMarkOpen(side, mk, own ? own->ts : 0)) open = 1;
     if (reset->ts >= side->gc || (c->ts <= flush && !(c->ts == 0 && open))) return 0;
     const char *tie_break;
     uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break) : 0;

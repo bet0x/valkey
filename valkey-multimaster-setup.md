@@ -1440,6 +1440,8 @@ writes after its last frame. So the other nodes keep these for it, also before `
 mesh of 2 nodes:
 
 - The logs of partial writes that the age passed, up to `multi-master-ops-keep-memory` (default 64 MB).
+  Above it, each key whose partial writes left the log keeps a mark of about 130 bytes (`mm_ops_gc_marks`), also above
+  `mvcc-tombstone-max-memory`, until no peer can lack them. Without it, a merge can count an `INCR` two times.
 - The records of the elements of hashes, sets, sorted sets and streams, up to half of `mvcc-tombstone-max-memory`, or 64 MB
   if it is 0.
 

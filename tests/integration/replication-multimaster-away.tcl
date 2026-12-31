@@ -944,6 +944,42 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 }
 
+# P merges the counters of A first, and its memory limits then remove the writes of A from its logs. Only the GC mark of the key
+# tells A that the value of P has them. Without the mark, A counts its own INCRBY two times in its merge. P has no record of
+# the hash, so its old elements stay on both nodes.
+if {[mm_net_supported]} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    lassign $nodes A P
+    test "MM away: a counter has the writes of its own node one time after the peer is above its memory limit" {
+        $P config set mvcc-tombstone-max-memory 200
+        $A mset count:del 1 count:set 1
+        $A hset count:hash f 1 g 1
+        mma_elem_outage $A $P $net {} {
+            $P incrby count:del 5
+            $P incrby count:set 5
+            $P hincrby count:hash f 5
+            after 10
+            $A del count:del count:hash
+            $A hset count:hash a1 v
+            $A set count:set 0
+            $A incrby count:del 100
+            $A incrby count:set 100
+            $P config set mvcc-tombstone-max-age 2
+            wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "[status $P mvcc_element_clocks] element clocks"}
+        }
+        mma_heal_first $net 1 $A $P
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+        assert_morethan [status $P mm_ops_kept_dropped] 0
+        after 3000
+        set want {106 100 {a1 v f 6 g 1}}
+        assert_equal [list $want $want] [lmap n $nodes {concat [$n mget count:del count:set] [list [lsort -stride 2 [$n hgetall count:hash]]]}]
+        # The marks go when all nodes have the writes.
+        wait_for_condition 100 100 {[status $P mm_ops_gc_marks] == 0} else {fail "[status $P mm_ops_gc_marks] marks stay"}
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+}
+
 # The deletes and overwrites of a node while the frames wait in the queue: the type of the key, the command, and the value
 # after it and a later partial write of 5 (field f) of the other node. Before it, a string has 1, and f and g have 1.
 set mma_old_writes {

@@ -7227,8 +7227,10 @@ static void mmoMarkScanUsed(mmoMarkScan *ms, dictEntry *de) {
 }
 
 /* A mark goes when its key does not exist (a merge then has no value of this side to keep), when it is older than
- * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays(), and not a mark
- * above the GC floor of a key with a log: it is the floor of that key), or with a flush of its database or slots. */
+ * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays()), or with a flush of
+ * its database or slots. A mark that is not older than the GC floor of this node stays, also above the memory limit: only
+ * the mark tells that the value has the write (mmOpsKeyFloor()). Without it, a peer that has the write in its log applies
+ * it again on this value in a merge. */
 static void mmoMarkScanOne(void *privdata, void *entry) {
     mmoMarkScan *ms = privdata;
     dictEntry *de = entry;
@@ -7236,7 +7238,7 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
     int dbid = mmoComposedDb(mk, sdslen(mk));
     uint64_t ts = mmoMarkTs(de);
     int old = ts < ms->age && !replicationMMOpMarkStays(ts), drop = dbid < 0;
-    if (old && ts >= mmo.gc_floor && mmoFindComposed(mk, sdslen(mk))) old = 0;
+    if (ts >= mmo.gc_floor) old = 0;
     if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) {
         mmoMarkScanUsed(ms, de);
         return;
