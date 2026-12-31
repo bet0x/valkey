@@ -4456,13 +4456,18 @@ static uint64_t mvccKcWindow(const mvccKeyClockEntry *e);
  * the bucket passes it too. */
 #define MVCC_STATE_BUCKET_SHIFT 21
 #define MVCC_STATE_BUCKETS (1 << 16)
+#define MVCC_STATE_PAGE 256
+#define MVCC_STATE_PAGES (MVCC_STATE_BUCKETS / MVCC_STATE_PAGE)
 
 /* The tombstones of keys of one database: the entries of the key clock table with a key clock and without a key.
- * stale: a flush or a swap changed the keys of the database as a whole, count them again (mvccTombRecountStale()). */
+ * stale: a flush or a swap changed the keys of the database as a whole, count them again (mvccTombRecountStale()).
+ * pages: the ring of buckets, in pages of MVCC_STATE_PAGE buckets (9 minutes, 2 KB). A page is made at its first
+ * tombstone. A full ring (512 KB) at the first tombstone made one eviction use more memory than it freed, and
+ * performEvictions() then evicted hundreds of keys more, or all keys, and refused the write with OOM. */
 typedef struct mvccTombDb {
     unsigned long long count;
     unsigned long long bytes;
-    uint64_t *buckets;
+    uint64_t **pages;
     int stale;
 } mvccTombDb;
 
@@ -12522,21 +12527,31 @@ static mvccTombDb *mvccTombDbOf(mvccTombDb *tombs, const char *mvcc_key, size_t 
     return dbid < (uint64_t)server.dbnum ? &tombs[dbid] : NULL;
 }
 
+/* The bytes of the tombstones of t in the bucket b. */
+static uint64_t mvccTombBucket(const mvccTombDb *t, size_t b) {
+    const uint64_t *page = t->pages ? t->pages[b / MVCC_STATE_PAGE] : NULL;
+    return page ? page[b % MVCC_STATE_PAGE] : 0;
+}
+
 /* Count the entry e as a tombstone with the clock ts. */
 static void mvccTombAdd(mvccTombDb *t, const mvccKeyClockEntry *e, uint64_t ts) {
     size_t bytes = mvccKcEntryBytes(e);
-    if (t->buckets == NULL) t->buckets = zcalloc(sizeof(uint64_t) * MVCC_STATE_BUCKETS);
+    size_t b = mvccStateBucket(ts);
+    if (t->pages == NULL) t->pages = zcalloc(sizeof(uint64_t *) * MVCC_STATE_PAGES);
+    uint64_t **page = &t->pages[b / MVCC_STATE_PAGE];
+    if (*page == NULL) *page = zcalloc(sizeof(uint64_t) * MVCC_STATE_PAGE);
     t->count++;
     t->bytes += bytes;
-    t->buckets[mvccStateBucket(ts)] += bytes;
+    (*page)[b % MVCC_STATE_PAGE] += bytes;
 }
 
 static void mvccTombDel(mvccTombDb *t, const mvccKeyClockEntry *e, uint64_t ts) {
     size_t bytes = mvccKcEntryBytes(e);
-    if (t->count == 0 || t->bytes < bytes || t->buckets[mvccStateBucket(ts)] < bytes) return;
+    size_t b = mvccStateBucket(ts);
+    if (t->count == 0 || t->bytes < bytes || mvccTombBucket(t, b) < bytes) return;
     t->count--;
     t->bytes -= bytes;
-    t->buckets[mvccStateBucket(ts)] -= bytes;
+    t->pages[b / MVCC_STATE_PAGE][b % MVCC_STATE_PAGE] -= bytes;
 }
 
 /* The key of the entry e with a key clock was added (exists 1) or removed. */
@@ -12578,7 +12593,7 @@ static void mvccTombClockChanged(const mvccKeyClockEntry *e, int set, uint64_t t
         if (!mvcc_key_note.exists && set) mvccTombAdd(t, e, ts);
         return;
     }
-    if (e->has_clock && (t->count == 0 || t->buckets[mvccStateBucket(e->clock)] == 0)) return;
+    if (e->has_clock && (t->count == 0 || mvccTombBucket(t, mvccStateBucket(e->clock)) == 0)) return;
     if (noted ? mvcc_key_note.exists : mvccComposedKeyExists(e->de.key)) return;
     if (e->has_clock) mvccTombDel(t, e, e->clock);
     if (set) mvccTombAdd(t, e, ts);
@@ -12598,7 +12613,8 @@ static mvccTombDb *mvccTombTieChanged(dict *d, const mvccKeyClockEntry *e, mvccT
 }
 
 static void mvccTombDbClear(mvccTombDb *t) {
-    zfree(t->buckets);
+    for (int i = 0; t->pages && i < MVCC_STATE_PAGES; i++) zfree(t->pages[i]);
+    zfree(t->pages);
     memset(t, 0, sizeof(*t));
 }
 
@@ -12724,8 +12740,7 @@ static unsigned long long mvccStateBucketBytes(uint64_t b) {
     size_t i = b & (MVCC_STATE_BUCKETS - 1);
     long long elems = atomic_load_explicit(&mvcc_elem_state_buckets[i], memory_order_relaxed);
     unsigned long long bytes = elems > 0 ? (unsigned long long)elems : 0;
-    for (int d = 0; mvcc_tombs && d < server.dbnum; d++)
-        if (mvcc_tombs[d].buckets) bytes += mvcc_tombs[d].buckets[i];
+    for (int d = 0; mvcc_tombs && d < server.dbnum; d++) bytes += mvccTombBucket(&mvcc_tombs[d], i);
     return bytes;
 }
 
@@ -18768,8 +18783,7 @@ int replicationMVCCTombstoneCheck(char **err) {
     }
     mmListClockState(&found[2], &found[3]);
     for (int b = 0; b < MVCC_STATE_BUCKETS; b++) {
-        for (int d = 0; mvcc_tombs && d < server.dbnum; d++)
-            if (mvcc_tombs[d].buckets) in_buckets[0] += mvcc_tombs[d].buckets[b];
+        for (int d = 0; mvcc_tombs && d < server.dbnum; d++) in_buckets[0] += mvccTombBucket(&mvcc_tombs[d], b);
         in_buckets[1] += (unsigned long long)atomic_load_explicit(&mvcc_elem_state_buckets[b], memory_order_relaxed);
     }
     if (memcmp(ages, ages_have, sizeof(ages))) {

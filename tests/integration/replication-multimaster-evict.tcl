@@ -584,3 +584,19 @@ start_server [list overrides $mme_overrides] {
     }
 }
 }
+
+# The memory of the tombstone counters is part of the memory of an eviction. It must be small: performEvictions() goes on
+# until the evictions free more memory than they use.
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+    test {MM eviction: the first evictions of a database remove only the keys that the memory limit needs} {
+        for {set i 0} {$i < 1000} {incr i} {r set e:first:$i [string repeat x 1000]}
+        r config set maxmemory-policy allkeys-random
+        r config set maxmemory [expr {[s used_memory] - 100000}]
+        assert_equal OK [r set e:first:new v]
+        r config set maxmemory 0
+        assert_morethan [status r mvcc_tombstones] 0
+        assert_morethan [s evicted_keys] 80
+        assert_lessthan [s evicted_keys] 250
+        assert_equal [expr {1001 - [s evicted_keys]}] [r dbsize]
+    }
+}
