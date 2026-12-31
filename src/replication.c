@@ -202,6 +202,7 @@ static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
 static sds mm_node_lineage;  /* The lineage line of mm-node.local at its last read, NULL: none (mmLineageStartup()). */
 static int mm_node_lineage_copy;
+static unsigned long long mm_node_lineage_turn;
 static sds mm_node_peers; /* The peers line of mm-node.local at its last read, NULL: none (mm_had_peers). */
 static sds mm_node_lost;  /* The lost line of mm-node.local at its last read, NULL: none (mm_lineage_lost). */
 #define MM_LINEAGE_MAX 16 /* Origin IDs in a lineage, and in the list of lost IDs. */
@@ -4968,10 +4969,14 @@ static int isValidReplicationUUID(sds uuid) {
  * at another address (mmPeerClusterStandaloneErr()). A node that only has the address of the old primary, or that lost its
  * data, has no such list.
  * mm_lineage_copy is 1 while the data is a copy of a primary: the list then starts with that primary, and the ID of this
- * node is not a part of it. mm_lineage_lost has the old IDs of this node, the newest first, if it started without
+ * node is not a part of it. mm_lineage_turn counts the failovers of the data: a replica takes the count of its primary, and a
+ * promotion adds one. Two nodes that took over from each other (a failover and the way back) have each other in their
+ * lists, and only the count tells which one is the newer primary. It goes after the IDs as ",#<n>", which an older version
+ * skips; 0 is not known (no failover, or only failovers of an older version). mm_lineage_lost has the old IDs of this node, the newest first, if it started without
  * its data, until it gets the data of a primary. */
 static sds mm_lineage = NULL;
 static int mm_lineage_copy = 0;
+static unsigned long long mm_lineage_turn = 0;
 static int mm_lineage_dirty = 0;
 static sds mm_lineage_lost = NULL;
 static sds mm_hs_lineage = NULL; /* The reply to REPLCONF mm-lineage of the current handshake, NULL: not supported. */
@@ -5000,14 +5005,38 @@ static sds mmLineageAdd(sds list, const char *from, const char *skip) {
     return list;
 }
 
+/* The count of failovers of a list ("<id>,...,#<n>"), 0: none. The lost IDs after a "-" are not a part of the list. */
+static unsigned long long mmLineageTurn(const char *list) {
+    const char *turn = list ? strchr(list, '#') : NULL;
+    return turn && turn < list + strcspn(list, "-") ? strtoull(turn + 1, NULL, 10) : 0;
+}
+
+/* Add the count of failovers to a list that is not empty. */
+static sds mmLineageTurnCat(sds list, unsigned long long turn) {
+    return turn && sdslen(list) ? sdscatprintf(list, ",#%llu", turn) : list;
+}
+
 /* The list that this node tells: its own ID (if its data is not a copy of a primary) and its lineage. */
 static sds mmLineageTell(void) {
     sds list = mmLineageAdd(sdsempty(), mm_lineage_copy ? NULL : server.mm_origin_id, NULL);
     return mmLineageAdd(list, mm_lineage, NULL);
 }
 
-static void mmLineageSet(sds list, int copy) {
+#define MM_LINEAGE_OLD_MAX 5 /* Origin IDs in a reply to REPLCONF mm-lineage ? that a replica of an older version can read. */
+#define MM_LINEAGE_LINE 1024 /* The longest reply line to REPLCONF mm-lineage all: "+MMLINEAGE ", 16 IDs and the count. */
+
+/* The reply to REPLCONF mm-lineage from a replica. An older version asks with "?" and reads a line of at most 255 bytes: the
+ * rest of a longer line was the reply to its PSYNC, so it never synced. It gets only the newest IDs. "all" gets each ID. */
+static sds mmLineageReply(const char *ask) {
+    sds list = mmLineageTell();
+    size_t max = MM_LINEAGE_OLD_MAX * (CONFIG_RUN_ID_SIZE + 1) - 1;
+    if (strcasecmp(ask, "all") && sdslen(list) > max) sdsrange(list, 0, max - 1);
+    return mmLineageTurnCat(list, mm_lineage_turn);
+}
+
+static void mmLineageSet(sds list, int copy, unsigned long long turn) {
     sdsfree(mm_lineage);
+    mm_lineage_turn = turn;
     mm_lineage = list;
     mm_lineage_copy = copy;
     sdsfree(mm_lineage_lost);
@@ -5019,7 +5048,7 @@ static void mmLineageSet(sds list, int copy) {
 /* The load of a full sync removes the data of this node: until its end the node continues no data. */
 static void mmLineageLoadStart(void) {
     if (server.cluster_enabled || (server.active_replica && server.multi_master)) return;
-    if (mm_lineage || mm_lineage_copy) mmLineageSet(NULL, 1);
+    if (mm_lineage || mm_lineage_copy) mmLineageSet(NULL, 1, 0);
 }
 
 /* The data of this plain replica is now the data of its primary: after a partial sync (rsi NULL), or after the load of the
@@ -5029,14 +5058,14 @@ static void mmLineageSynced(const rdbSaveInfo *rsi) {
     if (server.cluster_enabled || !server.active_replica || !server.multi_master_config || server.multi_master) return;
     if (mm_hs_lineage == NULL && rsi == NULL) return;
     const char *from = mm_hs_lineage ? mm_hs_lineage : rsi->mm_origin_id;
-    mmLineageSet(mmLineageAdd(sdsempty(), from, NULL), 1);
+    mmLineageSet(mmLineageAdd(sdsempty(), from, NULL), 1, mmLineageTurn(mm_hs_lineage));
 }
 
 /* This node is a primary now: its data is its own, and it continues the data of the nodes of its lineage. */
 static void mmLineagePromoted(void) {
     if (server.cluster_enabled || !mm_lineage_copy) return;
     sds list = mmLineageAdd(sdsempty(), mm_lineage, server.mm_origin_id);
-    mmLineageSet(list, 0);
+    mmLineageSet(list, 0, sdslen(list) ? mm_lineage_turn + 1 : 0);
     if (sdslen(list)) serverLog(LL_NOTICE, "Multi-master: this node takes over from its last primary (lineage %s).", list);
 }
 
@@ -5050,14 +5079,21 @@ static void mmLineageNewOrigin(const char *old) {
 }
 
 /* At startup, after the data is loaded and before mm-node.local is written: take the lineage of the file. If the node has
- * a new origin ID without the data of its old ID, it has no lineage. A start without a primary is a promotion. */
+ * a new origin ID without the data of its old ID, it has no lineage. A node that keeps its ID (multi-master-origin-id) and
+ * starts without data has no lineage too: it continues the data of no node. A start without a primary is a promotion. */
 static void mmLineageStartup(void) {
     if (server.cluster_enabled || !server.active_replica || !server.multi_master_config || mm_node_origin[0] == '\0') return;
     int same = !strcasecmp(mm_node_origin, server.mm_origin_id);
-    if (same || !strcasecmp(mm_rdb_origin, mm_node_origin)) {
+    if (same && mm_rdb_origin[0] == '\0' && dbTotalServerKeyCount() == 0) {
+        mm_lineage_copy = mm_node_lineage_copy;
+        sdsfree(mm_lineage_lost);
+        mm_lineage_lost = mm_node_lost ? sdsdup(mm_node_lost) : NULL;
+        mm_lineage_dirty = 1;
+    } else if (same || !strcasecmp(mm_rdb_origin, mm_node_origin)) {
         sdsfree(mm_lineage);
         mm_lineage = mm_node_lineage ? sdsdup(mm_node_lineage) : NULL;
         mm_lineage_copy = mm_node_lineage_copy;
+        mm_lineage_turn = mm_node_lineage_turn;
         sdsfree(mm_lineage_lost);
         mm_lineage_lost = mm_node_lost ? sdsdup(mm_node_lost) : NULL;
         if (!same && !mm_lineage_copy) mmLineageNewOrigin(mm_node_origin);
@@ -5068,6 +5104,7 @@ static void mmLineageStartup(void) {
     }
     if (mm_lineage_copy && server.primary_host == NULL) {
         mm_lineage_copy = 0;
+        if (mm_lineage && sdslen(mm_lineage)) mm_lineage_turn++;
         mm_lineage_dirty = 1;
     }
 }
@@ -5158,6 +5195,7 @@ static void mmNodeParse(int fd) {
     sdsfree(mm_node_lineage);
     mm_node_lineage = NULL;
     mm_node_lineage_copy = 0;
+    mm_node_lineage_turn = 0;
     sdsfree(mm_node_lost);
     mm_node_lost = NULL;
     sdsfree(mm_node_peers);
@@ -5177,6 +5215,7 @@ static void mmNodeParse(int fd) {
             sds list = sdsnewlen(line + 11, strcspn(line + 11, "\n"));
             mm_node_lineage_copy = line[9] == '1';
             mm_node_lineage = mmLineageAdd(sdsempty(), list, NULL);
+            mm_node_lineage_turn = mmLineageTurn(list);
             sdsfree(list);
         }
         line = strstr(buf + CONFIG_RUN_ID_SIZE, "\npeers ");
@@ -5254,7 +5293,7 @@ void replicationMMNodeRead(void) {
 /* multi-master is off now: release mm-node.local. The lineage goes: without multi-master, a sync does not update it. */
 void replicationMMNodeUnlock(void) {
     if (mm_node_fd == -1) return;
-    if (mm_lineage || mm_lineage_copy || mm_lineage_lost) mmLineageSet(NULL, 0);
+    if (mm_lineage || mm_lineage_copy || mm_lineage_lost) mmLineageSet(NULL, 0, 0);
     close(mm_node_fd);
     mm_node_fd = -1;
     mm_node_origin[0] = '\0';
@@ -5334,7 +5373,9 @@ static sds replicationMMNodeContent(void) {
     uint64_t gen = mmNodeGen();
     if (gen) text = sdscatfmt(text, "gen %U\n", (unsigned long long)gen);
     if (mm_lineage_copy || (mm_lineage && sdslen(mm_lineage)))
-        text = sdscatfmt(text, "lineage %i %s\n", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-");
+        text = sdscat(mmLineageTurnCat(sdscatfmt(text, "lineage %i %s", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-"),
+                                       mm_lineage && sdslen(mm_lineage) ? mm_lineage_turn : 0),
+                      "\n");
     if (mm_lineage_lost) text = sdscatfmt(text, "lost %s\n", mm_lineage_lost);
     if (mm_had_peers) text = sdscatfmt(text, "peers %s\n", mm_had_peers);
     return mmReplidNodeLines(text);
@@ -30832,6 +30873,7 @@ typedef struct mmPeerCluster {
     int saved_standalone;
     int saved_alone; /* No replica of the standalone node was ever seen: the last map has only that node. */
     sds saved_lineage;
+    unsigned long long saved_turn; /* The count of failovers of the node of the map (mmLineageTurn()). */
     sds saved_lost;  /* The lost IDs of the node of the map (mmPeerClusterCheckNext()). */
     uint64_t maps;   /* The maps that this process used (mmStandaloneLinkMay()). */
     int live;        /* This process read a map of this peer cluster. */
@@ -30840,6 +30882,9 @@ typedef struct mmPeerCluster {
     int follow_seed; /* conn_seed and conn_known of a read from follow_host. */
     int follow_known;
     int check_next; /* The next address of saved in the search for a successor (mmPeerClusterCheckNext()), 0: none. */
+    mmPeerNode *check_missed; /* The addresses that gave no answer in the search, read again later. */
+    int check_missed_count;
+    time_t check_time;
     int check_hop;
     int checking;
     sds check_host;
@@ -35640,6 +35685,7 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
     mmPeerClusterFreeNodes(pc->saved, pc->saved_count);
+    mmPeerClusterFreeNodes(pc->check_missed, pc->check_missed_count);
     sdsfree(pc->saved_lineage);
     sdsfree(pc->saved_lost);
     sdsfree(pc->check_host);
@@ -35708,6 +35754,7 @@ static void mmPeerClusterSavedSet(mmPeerCluster *pc, mmPeerNode *nodes, int coun
     pc->saved_standalone = pc->saved_alone = 0;
     sdsfree(pc->saved_lineage);
     pc->saved_lineage = NULL;
+    pc->saved_turn = 0;
     for (int i = 0; i < count + alts_count; i++) {
         mmPeerNode *n = i < count ? &nodes[i] : &alts[i - count];
         mmPeerNodeAdd(&pc->saved, &pc->saved_count, n->id, n->host, sdslen(n->host), n->port);
@@ -35743,7 +35790,8 @@ static void mmPeerClusterSavedStandalone(mmPeerCluster *pc, const char *id, cons
     sdsfree(pc->saved_lost);
     pc->saved_lost = lost ? sdsnew(lost + 1) : NULL;
     alone = alone && count == 1 && sdslen(list) == 0 && (!pc->saved_standalone || pc->saved_alone);
-    int same = pc->saved_standalone && pc->saved_alone == alone && pc->saved_count == count && !sdscmp(pc->saved_lineage, list);
+    int same = pc->saved_standalone && pc->saved_alone == alone && pc->saved_count == count && !sdscmp(pc->saved_lineage, list) &&
+               pc->saved_turn == mmLineageTurn(lineage);
     for (int i = 0; same && i < count; i++)
         same = pc->saved[i].port == nodes[i].port && !strcmp(pc->saved[i].host, nodes[i].host) && !strcmp(pc->saved[i].id, nodes[i].id);
     if (same) {
@@ -35759,6 +35807,7 @@ static void mmPeerClusterSavedStandalone(mmPeerCluster *pc, const char *id, cons
     pc->saved_standalone = 1;
     pc->saved_alone = alone;
     pc->saved_lineage = list;
+    pc->saved_turn = mmLineageTurn(lineage);
     mm_peer_nodes_dirty = 1;
 }
 
@@ -35771,10 +35820,21 @@ static int mmPeerClusterStandaloneAlone(mmPeerCluster *pc) {
     return pc->saved_alone && pc->conn_port == pc->seed_port && !strcasecmp(pc->conn_host, pc->seed_host);
 }
 
+/* Return 1 if the primary id with this lineage took over from the last known standalone node. If each of the two has the
+ * other in its lineage, the standalone nodes went back to an earlier primary: the one with more failovers is newer. unknown is
+ * the result if a count is not known (an older version). */
+static int mmPeerClusterTookOver(mmPeerCluster *pc, const char *id, const char *lineage, int unknown) {
+    if (!mmLineageHas(lineage, pc->saved[0].id)) return 0;
+    if (!mmLineageHas(pc->saved_lineage, id)) return 1;
+    unsigned long long turn = mmLineageTurn(lineage);
+    return turn && pc->saved_turn ? turn > pc->saved_turn : unknown;
+}
+
 /* A primary with the origin ID id answered as the standalone node of pc: return why it cannot be used, NULL if it can. An
  * address proves nothing, also not the address of the seed: an old primary can come back at its address, and an old
  * address can belong to another node now. With known, the node of the last map, a node is used if:
- * - it is known, or its lineage has known: it took over from known (a replica that was promoted, also more than once)
+ * - it is known, or its lineage has known: it took over from known (a replica that was promoted, also more than once), and
+ *   known did not take over from it later (mmPeerClusterTookOver())
  * - known is a replica now and names it as its primary (conn_known)
  * - known is one of its lost IDs: it is the same node, and it started without its data
  * - its version is older and does not tell a lineage, and this process used the peer before, or the config names the
@@ -35787,7 +35847,7 @@ static const char *mmPeerClusterStandaloneErr(mmPeerCluster *pc, const char *id,
     const char *known = pc->saved[0].id;
     const char *lost = lineage ? strchr(lineage, '-') : NULL;
     if (lost) lost++;
-    if (!strcasecmp(id, known) || mmLineageHas(lineage, known) || pc->conn_known) return NULL;
+    if (!strcasecmp(id, known) || mmPeerClusterTookOver(pc, id, lineage, 1) || pc->conn_known) return NULL;
     if (mmLineageHas(pc->saved_lineage, id) || mmLineageHas(pc->saved_lineage, lost))
         return "the node is an old primary, and the last known standalone node took over from it" MM_PEER_RESET_HELP;
     if (mmLineageHas(lost, known) || (lineage == NULL && (pc->live || pc->conn_seed)) || mmPeerClusterStandaloneAlone(pc)) return NULL;
@@ -35809,7 +35869,10 @@ static void mmPeerClusterSavedLoad(mmPeerCluster *pc, sds text) {
             sdslen(argv[3]) == CLUSTER_NAMELEN && isValidReplicationUUID(argv[3]) && sdslen(argv[4]) && string2ll(argv[5], sdslen(argv[5]), &port) &&
             port > 0 && port <= 65535 && (argv[2][0] != 'p' || pc->saved_primaries == pc->saved_count)) {
             if (argv[2][0] == 'l') {
-                if (!strcmp(argv[3], pc->saved[0].id)) pc->saved_lineage = mmLineageAdd(pc->saved_lineage, argv[4], NULL);
+                if (!strcmp(argv[3], pc->saved[0].id)) {
+                    pc->saved_lineage = mmLineageAdd(pc->saved_lineage, argv[4], NULL);
+                    pc->saved_turn = mmLineageTurn(argv[4]);
+                }
             } else {
                 mmPeerNodeAdd(&pc->saved, &pc->saved_count, argv[3], argv[4], sdslen(argv[4]), (int)port);
             }
@@ -35846,7 +35909,8 @@ static sds mmPeerNodesText(void) {
         }
         if (pc->saved_standalone && sdslen(pc->saved_lineage)) {
             text = sdscatrepr(text, pc->seed_host, sdslen(pc->seed_host));
-            text = sdscatprintf(text, " %d l %s %s 1\n", pc->seed_port, pc->saved[0].id, pc->saved_lineage);
+            text = sdscatprintf(text, " %d l %s %s", pc->seed_port, pc->saved[0].id, pc->saved_lineage);
+            text = sdscat(mmLineageTurnCat(text, pc->saved_turn), " 1\n");
         }
     }
     return text;
@@ -35944,9 +36008,16 @@ static const char *mmPeerClusterAnswerErr(mmPeerCluster *pc, const char *reply, 
     return ok ? NULL : "the node is not in the peer cluster of the last slot map (it does not know most of its nodes)";
 }
 
+/* The address of this read of the search for a successor gave no answer: read it again later (mmPeerClusterCheckNext()). */
+static void mmPeerClusterCheckMissed(mmPeerCluster *pc) {
+    mmPeerNode n = {.host = pc->conn_host, .port = pc->conn_port};
+    mmPeerClusterSavedAddr(&pc->check_missed, &pc->check_missed_count, &n);
+}
+
 /* A map read failed: the next read uses the next source. A failed probe of a replica (mmPeerClusterStartProbe()) changes
  * nothing. */
 static void mmPeerClusterFail(mmPeerCluster *pc, const char *err) {
+    if (pc->checking) mmPeerClusterCheckMissed(pc);
     if (pc->probe >= 0) {
         serverLog(LL_VERBOSE, "Peer cluster %s:%d: probe of %s:%d: %s", pc->seed_host, pc->seed_port,
                   pc->conn_host ? pc->conn_host : "?", pc->conn_port, err);
@@ -36263,6 +36334,9 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     int first = pc->nodes_count == 0;
     if (first && standalone) {
         pc->check_next = 1;
+        mmPeerClusterFreeNodes(pc->check_missed, pc->check_missed_count);
+        pc->check_missed = NULL;
+        pc->check_missed_count = 0;
         if (pc->saved_standalone && strcasecmp(pc->saved[0].id, nodes[0].id)) pc->repair = 1;
     }
     int changed = pc->owner == NULL || count != pc->nodes_count;
@@ -36486,8 +36560,11 @@ static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, sds role) {
     const char *err = NULL;
     sds lineage = mmPeerClusterReadLineage(pc->lineage_reply);
     if (checking) {
+        char answer[CLUSTER_NAMELEN + 1] = "";
+        if (ok && type == '$' && id_len == CLUSTER_NAMELEN) memcpy(answer, id, CLUSTER_NAMELEN);
         int next = ok && type == '$' && id_len == CLUSTER_NAMELEN && primary && strncasecmp(id, pc->nodes[0].id, CLUSTER_NAMELEN) &&
-                   (mmLineageHas(lineage, pc->nodes[0].id) || mmLineageHas(lineage, pc->saved_lost));
+                   (mmPeerClusterTookOver(pc, answer, lineage, 0) || mmLineageHas(lineage, pc->saved_lost));
+        if (!role_ok) mmPeerClusterCheckMissed(pc);
         if (host && !pc->check_hop && (port != pc->nodes[0].port || strcmp(host, pc->nodes[0].host))) {
             sdsfree(pc->check_host);
             pc->check_host = sdsdup(host);
@@ -36500,7 +36577,7 @@ static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, sds role) {
             mmPeerClusterCloseConn(pc);
             return;
         }
-        pc->check_next = 0;
+        pc->check_next = 1;
     }
     if (host) {
         pc->follow_known = pc->saved_standalone && ok && type == '-' && id_len >= 10 + CONFIG_RUN_ID_SIZE && !strncmp(id, "MMREPLICA ", 10) &&
@@ -36735,26 +36812,40 @@ static void mmPeerClusterStartProbe(mmPeerCluster *pc) {
     mmPeerClusterConnect(pc, pc->alts[idx].host, pc->alts[idx].port);
 }
 
+#define MM_PEER_CHECK_AGAIN 15 /* Seconds between two reads of the addresses that gave no answer in the search. */
+
 /* After the first map of a standalone node in this process: read each other address of saved once, one each second, and
  * the primary that a replica there names. This process did not see the last failovers, so the node of the map can be a
- * stale old primary that came back. A primary that took over from it replaces it (mmPeerClusterStandaloneReply()). */
+ * stale old primary that came back. A primary that took over from it replaces it (mmPeerClusterStandaloneReply()), and
+ * the search starts again from there. An address that gives no answer can be the successor, which is down now: it is read
+ * again until it answers, one address each MM_PEER_CHECK_AGAIN seconds, so the map reads continue. */
 static void mmPeerClusterCheckNext(mmPeerCluster *pc) {
     sds host = pc->check_host;
     int port = pc->check_port;
     pc->check_host = NULL;
     pc->check_hop = host != NULL;
     if (host == NULL) {
-        while (pc->check_next < pc->saved_count && pc->saved[pc->check_next].port == pc->nodes[0].port &&
+        while (pc->check_next > 0 && pc->check_next < pc->saved_count && pc->saved[pc->check_next].port == pc->nodes[0].port &&
                !strcmp(pc->saved[pc->check_next].host, pc->nodes[0].host))
             pc->check_next++;
-        if (!pc->saved_standalone || pc->check_next >= pc->saved_count) {
+        if (pc->saved_standalone && pc->check_next > 0 && pc->check_next < pc->saved_count) {
+            host = sdsdup(pc->saved[pc->check_next].host);
+            port = pc->saved[pc->check_next].port;
+            pc->check_next++;
+        } else {
             pc->check_next = 0;
-            return;
+            if (pc->check_missed_count == 0 || server.unixtime - pc->check_time < MM_PEER_CHECK_AGAIN) return;
+            host = pc->check_missed[0].host;
+            port = pc->check_missed[0].port;
+            pc->check_missed_count--;
+            memmove(pc->check_missed, pc->check_missed + 1, sizeof(mmPeerNode) * pc->check_missed_count);
+            if (!pc->saved_standalone || (port == pc->nodes[0].port && !strcmp(host, pc->nodes[0].host))) {
+                sdsfree(host);
+                return;
+            }
         }
-        host = sdsdup(pc->saved[pc->check_next].host);
-        port = pc->saved[pc->check_next].port;
-        pc->check_next++;
     }
+    pc->check_time = server.unixtime;
     pc->probe = 0;
     pc->checking = 1;
     pc->conn_check = pc->conn_seed = pc->conn_known = 0;
@@ -38360,7 +38451,7 @@ static void mmClusterCron(void) {
             mmPeerClusterStartRefresh(pc);
             continue;
         }
-        if (pc->check_next > 0 && pc->standalone_map && pc->nodes_count == 1) {
+        if ((pc->check_next > 0 || pc->check_host || pc->check_missed_count) && pc->standalone_map && pc->nodes_count == 1) {
             mmPeerClusterCheckNext(pc);
             if (pc->conn) continue;
         }
@@ -38455,7 +38546,7 @@ sds replicationMMClusterInfo(sds info) {
                         mm_mesh_left_refused);
     if (!server.cluster_enabled) {
         sds list = mmLineageTell();
-        info = sdscatprintf(info, "mm_lineage:%s\r\n", list);
+        info = sdscatprintf(info, "mm_lineage:%s\r\nmm_lineage_failovers:%llu\r\n", list, mm_lineage_turn);
         sdsfree(list);
     }
     info = mmProofInfo(info);
@@ -40342,7 +40433,7 @@ static void replconfMMCapa(client *c, const char *capa) {
  * The peer has mm-set-conflict add-wins. An error if this node has another
  * value (mmSetConflictRefuse()). A node with lww does not send it.
  *
- * - mm-lineage ? (standalone, with active-replica and multi-master in the config)
+ * - mm-lineage all|? (standalone, with active-replica and multi-master in the config)
  * The reply is "+MMLINEAGE <origin-id>,<origin-id>,...", or "-" for none: the
  * origin IDs of the primaries whose data this node continues (mm_lineage).
  *
@@ -40895,7 +40986,7 @@ void replconfCommand(client *c) {
                 replicationMMFlowPeerLinkUp(c);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-lineage") && server.active_replica && server.multi_master_config &&
                    !server.cluster_enabled) {
-            sds list = mmLineageTell();
+            sds list = mmLineageReply(objectGetVal(c->argv[j + 1]));
             addReplyStatusFormat(c, "MMLINEAGE %s", sdslen(list) ? list : "-");
             sdsfree(list);
             return;
@@ -51523,7 +51614,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     mm_hs_lineage = NULL;
     mm_hs_lineage_sent = mm_hs_uuid_sent && !server.multi_master && !server.cluster_enabled;
     if (mm_hs_lineage_sent) {
-        err = sendCommand(conn, "REPLCONF", "mm-lineage", "?", NULL);
+        err = sendCommand(conn, "REPLCONF", "mm-lineage", "all", NULL);
         if (err) goto err;
     }
 
@@ -51660,10 +51751,14 @@ int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
     }
     sdsfree(err);
     if (mm_hs_lineage_sent) {
-        err = receiveSynchronousResponse(conn);
-        if (err == NULL) return C_ERR;
-        if (!strncmp(err, "+MMLINEAGE ", 11)) mm_hs_lineage = mmLineageAdd(sdsempty(), err + 11, NULL);
-        sdsfree(err);
+        char line[MM_LINEAGE_LINE];
+        if (connSyncReadLine(conn, line, sizeof(line), server.repl_syncio_timeout * 1000) == -1) {
+            serverLog(LL_WARNING, "Failed to read the reply to REPLCONF mm-lineage: %s", connGetLastError(conn));
+            return C_ERR;
+        }
+        server.repl_transfer_lastio = server.unixtime;
+        if (!strncmp(line, "+MMLINEAGE ", 11))
+            mm_hs_lineage = mmLineageTurnCat(mmLineageAdd(sdsempty(), line + 11, NULL), mmLineageTurn(line + 11));
     }
     return C_OK;
 }
@@ -53496,7 +53591,7 @@ void multimasterCommand(client *c) {
             return;
         }
         if (lineage) {
-            sds list = mmLineageTell();
+            sds list = mmLineageTurnCat(mmLineageTell(), mm_lineage_turn);
             if (mm_lineage_lost) list = sdscatprintf(list, "-%s", mm_lineage_lost);
             addReplyBulkSds(c, list);
             return;

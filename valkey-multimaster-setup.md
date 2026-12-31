@@ -3223,7 +3223,19 @@ Rules and limits:
    - An address proves nothing. The new primary must have the last known node in its lineage. The lineage is the list
      of the primaries that a node took over from. A replica gets it from its primary at each sync, and keeps it in
      `mm-node.local`. To see it, use `MULTIMASTER MYID LINEAGE` or `mm_lineage` in `INFO multimaster`. In the reply of
-     the command, the IDs after `-` are the old IDs of a node that started without its data.
+     the command, the IDs after `-` are the old IDs of a node that started without its data. A list has at most 16
+     primaries.
+   - The lineage also has the number of failovers (`,#<n>` in the reply, `mm_lineage_failovers` in INFO). After a
+     failover and the way back, each of the two nodes has the other in its lineage. The node with the higher number is
+     the newer primary. The number is known only after a failover between nodes of this version.
+   - After a start, the cluster node searches one time for a newer primary at the other addresses. It reads an address
+     that does not answer again, one each 15 seconds, until it answers. Thus it also finds a new primary that was down.
+   - A replica that you detach with `REPLICAOF NO ONE` while its primary continues (a copy for a test) has the lineage
+     of a new primary. A cluster node that starts then uses the copy and not the primary. Run
+     `CONFIG SET multi-master-peers ""` on the replica before you detach it: a cluster node never uses a node without
+     `multi-master-peers`.
+   - The cluster does not know the address of a replica of a replica. If the primary and its direct replica are down and
+     the replica of the replica takes over, the cluster finds it only when one of the known nodes is its replica.
    - An old primary that comes back as a primary is refused after a failover that the cluster node knows. The log shows
      "the node is an old primary, and the last known standalone node took over from it".
    - Another node at an old address, or at the configured address, is also refused. The log shows "the node did not take
@@ -3247,7 +3259,8 @@ Rules and limits:
 
      Do this on each node of the cluster, also on the replicas. If there are other peers, keep them in both commands.
    - The replica must have `active-replica yes`, `multi-master yes` and `multi-master-peers` before its last sync with
-     the primary. Else it has no lineage.
+     the primary. Else it has no lineage. A replica that starts without its data has no lineage until its next sync,
+     also with `multi-master-origin-id`.
    - A standalone node with an older version has no lineage. A cluster node uses it as before if it used the peer since
      its start, or at the configured address. At another address, it is refused after a restart of the cluster node.
 7. Migration to the cluster:

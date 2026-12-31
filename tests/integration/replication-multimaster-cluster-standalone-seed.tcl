@@ -76,8 +76,10 @@ proc mmss_promote {i} {
     R $i CONFIG REWRITE
 }
 
+# The lineage without the count of failovers.
 proc mmss_lineage {i} {
     catch {R $i MULTIMASTER MYID LINEAGE} list
+    regsub {,#\d+} $list {} list
     return $list
 }
 
@@ -274,4 +276,114 @@ start_server $mmss_options {
         }
     }
 }
+
+# Cluster: nodes 0 and 1. Nodes 2 and 3: the standalone node and its replica, which change roles more than once. Node 3 keeps
+# its origin ID when it starts without its data.
+set options {tags {"repl external:skip cluster"} overrides {active-replica yes multi-master yes repl-diskless-sync-delay 0 multi-master-peers 127.0.0.1:1 multi-master-origin-id abababababababababababababababababababab}}
+start_server $options {
+    mm_start_cluster_standalone 2 0 {tags {"repl external:skip cluster"}} {
+        test "MM standalone seed: after a failover and the way back, a node that starts does not use the stale node" {
+            R 3 CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"
+            foreach i {0 1 2 3} {
+                R $i CONFIG SET multi-master-peers-map-interval 1
+                R $i CONFIG REWRITE
+            }
+            mmss_follow 3 2
+            foreach i {0 1} {wait_for_condition 200 100 {[mmss_has_ports $i 2 3]} else {fail "node $i does not have the addresses"}}
+            R 2 SAVE
+            mmss_kill 2
+            mmss_promote 3
+            mmss_wait_uses 0 3
+            restart_server -2 true false
+            mmss_follow 2 3
+            R 3 SAVE
+            mmss_kill 3
+            mmss_promote 2
+            foreach i {0 1} {mmss_wait_uses $i 2}
+            mmss_kill 1
+            restart_server -3 true false
+            mmss_start 1
+            mmss_wait_uses 1 2
+            after 5000
+            assert_equal {1 1} [list [mmss_uses 0 2] [mmss_uses 1 2]]
+            mmss_check_writes 1 2 h
+            assert_equal {2 1} [list [s -2 mm_lineage_failovers] [s -3 mm_lineage_failovers]]
+        }
+
+        test "MM standalone seed: a node that starts while the promoted replica is down uses it when it is back" {
+            mmss_follow 3 2
+            wait_for_condition 200 100 {[mmss_has_ports 1 2 3]} else {fail "node 1 does not have the addresses"}
+            R 2 SAVE
+            mmss_kill 1
+            mmss_kill 2
+            mmss_promote 3
+            mmss_wait_uses 0 3
+            R 3 SAVE
+            mmss_kill 3
+            restart_server -2 true false
+            mmss_start 1
+            mmss_wait_uses 1 2
+            after 5000
+            restart_server -3 true false
+            mmss_wait_uses 1 3
+            mmss_check_writes 1 3 i
+        }
+
+        test "MM standalone seed: a replica that keeps its origin ID and starts without its data is no successor" {
+            mmss_follow 2 3
+            R 3 SAVE
+            mmss_kill 3
+            mmss_promote 2
+            foreach i {0 1} {mmss_wait_uses $i 2}
+            restart_server -3 true false
+            mmss_follow 3 2
+            foreach i {0 1} {wait_for_condition 200 100 {[mmss_has_ports $i 2 3]} else {fail "node $i does not have the addresses"}}
+            R 2 SAVE
+            set dir [lindex [R 3 CONFIG GET dir] 1]
+            mmss_kill 2
+            mmss_kill 3
+            file delete [file join $dir dump.rdb]
+            restart_server -3 true false
+            mmss_promote 3
+            assert_equal [string repeat ab 20] [mmss_lineage 3]
+            for {set k 0} {$k < 80} {incr k} {
+                assert_equal {0 0} [list [mmss_uses 0 3] [mmss_uses 1 3]]
+                after 100
+            }
+            restart_server -2 true false
+            foreach i {0 1} {mmss_wait_uses $i 2}
+        }
+    }
+}
 set ::singledb $mmss_old_singledb
+
+# Two standalone nodes without a cluster: each failover replaces the old primary by a node without a dir.
+start_server $mmss_options {
+start_server $mmss_options {
+    test "MM standalone seed: a replica syncs with a primary that has a long lineage" {
+        foreach level {0 -1} {
+            set dirs($level) [lindex [[srv $level client] CONFIG GET dir] 1]
+            [srv $level client] CONFIG REWRITE
+        }
+        set old 0
+        set new -1
+        for {set k 1} {$k <= 18} {incr k} {
+            [srv $new client] REPLICAOF [srv $old host] [srv $old port]
+            wait_for_condition 100 100 {[s $new master_link_status] eq {up}} else {fail "no sync at failover $k: [s $old mm_lineage]"}
+            exec kill -9 [srv $old pid]
+            wait_for_condition 100 100 {![process_is_alive [srv $old pid]]} else {fail "the node does not stop"}
+            [srv $new client] REPLICAOF NO ONE
+            foreach f {dump.rdb mm-node.local} {file delete [file join $dirs($old) $f]}
+            restart_server $old true false
+            lassign [list $old $new] new old
+        }
+        assert_equal 18 [s $old mm_lineage_failovers]
+        assert_equal 16 [llength [split [s $old mm_lineage] ,]]
+        # A replica of an older version reads at most 255 bytes.
+        set all [[srv $old client] REPLCONF mm-lineage all]
+        set short [[srv $old client] REPLCONF mm-lineage ?]
+        assert_equal {6 1} [list [llength [split $short ,]] [expr {[string length "+$short"] < 255}]]
+        assert_match "MMLINEAGE [s $old mm_lineage],#18" $all
+    }
+}
+}
