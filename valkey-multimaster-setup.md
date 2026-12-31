@@ -298,7 +298,8 @@ multi-master-primary-restart-wait 5000
 multi-master-min-peers 0
 multi-master-min-peers-max-lag 10
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
-# A node without peers removes old clocks only by this age.
+# A node that had no peer since its start removes old clocks only by this age. After REPLICAOF NO ONE a node keeps the deletes
+# that its old peers can lack, because they can come back (at most mvcc-tombstone-max-memory, or 64 MB if it is 0).
 mvcc-tombstone-max-age 86400
 # Memory in bytes of these clocks (for example 1gb). Above it, the oldest clocks go first, with the same risk as the age
 # (0: no limit, see "INFO multimaster" mvcc_tombstones).

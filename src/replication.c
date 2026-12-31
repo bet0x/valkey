@@ -18941,7 +18941,8 @@ static uint64_t mvccLimitCutoffNow(void);
  * element entry: a peer can lack the delete (its clock is newer than the progress of all nodes), so a write that is older
  * than the delete can still come, in a frame or in a merge. Without the tombstone it makes the key again. The tombstones
  * then use at most mvcc-tombstone-max-memory, or MVCC_AGES_MAX_BYTES. What the memory limit removes goes. A key that this
- * node removed without a delete has no tombstone. A node without peers keeps none. */
+ * node removed without a delete has no tombstone. A node that had no peer since its start keeps none. After REPLICAOF NO ONE
+ * the tombstones stay: the old peers can come back with a write that is older than the delete. */
 static int mvccGcHoldsTomb(sds mk, uint64_t ts) {
     if (!server.mm_hold_tombstones || ts <= mvcc_ages.safe || ts <= server.mvcc_gc_progress_clock || ts < mvccLimitCutoffNow()) return 0;
     if (!mvcc_ages.safe && !(server.upstream_runtime && listLength(server.upstream_runtime))) return 0;

@@ -1967,8 +1967,9 @@ mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergen
 }
 
 # The node with the old RDB has a GC cutoff above the writes that it lost. The old RDB has the link to the peer, so the
-# peer delays its full syncs until the test removed this link.
-set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
+# peer delays its full syncs until the test removed this link. The test needs the state without tombstones, so mm-hold-tombstones
+# is no: a node keeps the tombstones that its last peers can lack, also after REPLICAOF NO ONE, because they can come back.
+set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2 mm-hold-tombstones no}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
 start_server [list overrides $mma_overrides] {
     test {MM away: a node that restarts with an old RDB gets its data back and deletes nothing on its peer} {
@@ -1986,6 +1987,7 @@ start_server [list overrides $mma_overrides] {
             $P set lost:p$i v
         }
         wait_for_condition 100 100 {[$P dbsize] == 120 && [$A dbsize] == 120} else {fail "no convergence"}
+        foreach n [list $A $P] {wait_for_condition 100 100 {[status $n mvcc_gc_progress_clock] > 0} else {fail "the safe clock does not move"}}
         # The node runs alone with the old data until the GC of both nodes passed the lost writes.
         $A config set repl-diskless-sync-delay 60
         $A replicaof no one
