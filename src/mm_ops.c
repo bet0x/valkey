@@ -81,6 +81,8 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break);
 void replicationMMOpMark(sds mk, uint64_t ts);
 int replicationMMOpMarkStays(uint64_t ts);
 void replicationMMOpMarkGone(uint64_t ts);
+int replicationMMAwayWaits(void);
+void replicationMMAwayWritten(sds mk);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 int replicationMMAwayOpKept(sds mk, sds name);
@@ -6244,11 +6246,13 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
 }
 
 /* The first n entries of the log k leave it, and their writes stay in the value. Return 1 if the record of the key has
- * the clock of each of them (replicationMMOpGone()). */
+ * the clock of each of them (replicationMMOpGone()). A key that waits for its removal after a merge stays if one of them
+ * came after the merge (replicationMMAwayWritten()). */
 static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
-    int noted = 1;
+    int noted = 1, waits = replicationMMAwayWaits();
     for (size_t i = 0; i < n; i++) {
         mmoEntry *en = mmoAt(k, i);
+        if (waits && !en->peer_had) replicationMMAwayWritten(mk);
         if (en->kind == MMO_STRING || en->elem == NULL || !replicationMMOpGone(mk, en->elem, en->ts, en->tb)) noted = 0;
     }
     return noted;

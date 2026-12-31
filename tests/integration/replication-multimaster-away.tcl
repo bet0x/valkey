@@ -1801,4 +1801,51 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         }
     }
 }
+# After a failed save the node tries again in 60 seconds. The GC removes the log entries of the new writes before that.
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a key that got a partial write while it waits for its removal stays, also after the GC of the log" {
+        lassign $nodes A P
+        foreach k {new old} {
+            $A set $k:set 10
+            $A incr $k:incr
+            $A hset $k:hset f 1
+            $A hincrby $k:hincrby f 1
+        }
+        mma_wait_settled $nodes
+        foreach n $nodes {
+            wait_for_condition 200 100 {[status $n mm_data_cover_compared] == 1} else {fail "the nodes did not compare their data"}
+        }
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        after 10
+        $A del {*}[$A keys *]
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $P set padp $pad
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        $P config set rdb-key-save-delay 200000
+        mm_net_heal $net
+        wait_for_condition 300 100 {[count_log_message 0 "saves an RDB with 8 keys"] == 1} else {fail "no save"}
+        # Another child can send the data to A, so go on until the save has its error.
+        for {set i 0} {$i < 100 && [status $P mm_away_save_errors] == 0} {incr i} {
+            catch {exec kill -9 [get_child_pid 0]}
+            after 100
+        }
+        assert_equal {1 0 8} [list [status $P mm_away_save_errors] [status $P mm_away_saves] [status $P mm_away_keys_pending]]
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[$A exists padp] == 1 && [status $A mm_mesh_closed] == 1} else {fail "A did not merge from P"}
+        foreach k {set incr} {$P incr new:$k}
+        foreach k {hset hincrby} {$P hincrby new:$k f 1}
+        wait_for_condition 300 100 {[status $P mm_ops_entries] == 0} else {fail "the log has [status $P mm_ops_entries] entries"}
+        assert_equal 8 [status $P mm_away_keys_pending]
+        wait_for_condition 900 100 {[status $P mm_away_keys_pending] == 0} else {fail "the keys still wait"}
+        assert_equal {pad padp} [lsort [concat [$P keys old:*] [$P keys pad*]]]
+        assert_equal {11 2 2 2} [list [$P get new:set] [$P get new:incr] [$P hget new:hset f] [$P hget new:hincrby f]]
+        assert_equal {1 1 1 1} [list [$A get new:set] [$A get new:incr] [$A hget new:hset f] [$A hget new:hincrby f]]
+        assert_equal 4 [status $P mm_away_keys_removed]
+    }
+}
 }

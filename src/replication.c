@@ -579,10 +579,12 @@ static struct {
 } mm_away;
 
 /* The local keys that a merge found to be deleted (mmAwayCollect()), until an RDB with them is on the disk and they are
- * removed (mmAwayCron()). */
+ * removed (mmAwayCron()). written: the keys that got a write since then whose log entry is gone
+ * (replicationMMAwayWritten()). */
 static struct {
     list *found;
     list *saved;
+    dict *written;
     int saving;
     int again;
     mstime_t retry;
@@ -42816,6 +42818,7 @@ static void mmAwayFoundAdd(mmAwayKey *k) {
         mm_away_job.found = listCreate();
         listSetFreeMethod(mm_away_job.found, mmAwayKeyFree);
     }
+    if (mm_away_job.written) dictDelete(mm_away_job.written, k->mk);
     listAddNodeTail(mm_away_job.found, k);
     mm_gaps.away = 1;
 }
@@ -43103,6 +43106,28 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
                   parts);
 }
 
+int replicationMMAwayWaits(void) {
+    return mm_away_job.found != NULL || mm_away_job.saved != NULL;
+}
+
+/* The GC removes from the log of the key mk a write that came after the merge: the log does not show it any more, so the
+ * key stays (mmAwayKeyWaits()). */
+void replicationMMAwayWritten(sds mk) {
+    if (mm_away_job.written == NULL) mm_away_job.written = dictCreate(&mvccNameSetDictType);
+    if (dictFind(mm_away_job.written, mk) == NULL) dictAdd(mm_away_job.written, sdsdup(mk), NULL);
+}
+
+static void mmAwayWrittenFree(void) {
+    if (mm_away_job.written == NULL || replicationMMAwayWaits()) return;
+    dictRelease(mm_away_job.written);
+    mm_away_job.written = NULL;
+}
+
+/* Return 1 if the key mk has a partial write that came after the merge. */
+static int mmAwayWritten(sds mk) {
+    return mmOpsHasOtherState(mk, sdslen(mk)) || (mm_away_job.written && dictFind(mm_away_job.written, mk));
+}
+
 /* The TTL of the composed key mk, -1 if it has none or does not exist. */
 static long long mmAwayValueExpire(sds mk) {
     robj *o = mmAwayValueOf(mk);
@@ -43112,7 +43137,7 @@ static long long mmAwayValueExpire(sds mk) {
 /* Return 1 if the key k has no new write since the merge found it. A key without a key clock also has no TTL. */
 static int mmAwayKeyStill(const mmAwayKey *k) {
     mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcClock(server.mvcc_key_clock, k->mk) : NULL;
-    return (k->bare ? e == NULL && mmAwayValueExpire(k->mk) == -1 : e && e->clock == k->clock && e->tie == k->tie) && mvccComposedKeyExists(k->mk) && !mmOpsHasOtherState(k->mk, sdslen(k->mk));
+    return (k->bare ? e == NULL && mmAwayValueExpire(k->mk) == -1 : e && e->clock == k->clock && e->tie == k->tie) && mvccComposedKeyExists(k->mk) && !mmAwayWritten(k->mk);
 }
 
 /* Remove a key that the peer deleted. Its tombstone is gone on the peer, so the key goes without a clock, as after the
@@ -43222,9 +43247,9 @@ static int mmAwayElemsRemove(mmAwayKey *k) {
 /* Return 1 if the key k, or elements of it, still wait for their removal. A collection or a list that got a new write since
  * the merge found it waits with its old elements (mmAwayElemsFind()). */
 static int mmAwayKeyWaits(mmAwayKey *k) {
-    if (k->n) return mvccComposedKeyExists(k->mk);
+    if (k->n) return mvccComposedKeyExists(k->mk) && !(k->bare && mm_away_job.written && dictFind(mm_away_job.written, k->mk));
     if (mmAwayKeyStill(k)) return 1;
-    if (!mvccComposedKeyExists(k->mk) || mmOpsHasOtherState(k->mk, sdslen(k->mk))) return 0;
+    if (!mvccComposedKeyExists(k->mk) || mmAwayWritten(k->mk)) return 0;
     mmAwayElemsFind(k, NULL);
     return k->n != 0;
 }
@@ -43233,6 +43258,7 @@ static void mmAwayJobClear(void) {
     if (mm_away_job.found) listRelease(mm_away_job.found);
     if (mm_away_job.saved) listRelease(mm_away_job.saved);
     mm_away_job.found = mm_away_job.saved = NULL;
+    mmAwayWrittenFree();
 }
 
 /* Save the data of this node, with the keys of mm_away_job.found, to an own RDB file. The save of the node (dbfilename,
@@ -43244,6 +43270,7 @@ static void mmAwaySave(void) {
         listRelease(mm_away_job.found);
         mm_away_job.found = NULL;
         mm_gaps.away = 0;
+        mmAwayWrittenFree();
         return;
     }
     snprintf(mm_away_job.file, sizeof(mm_away_job.file), "mm-removed-%.8s-%lld.rdb", server.mm_origin_id, (long long)mstime());
@@ -43334,6 +43361,7 @@ static void mmAwayCron(long long budget) {
     if (mm_away_job.saved) listRelease(mm_away_job.saved);
     mm_away_job.saved = NULL;
     mm_gaps.away = mm_away_job.found != NULL;
+    mmAwayWrittenFree();
     serverLog(LL_WARNING, "MM merge: removed %llu keys and %llu elements of other keys that the peer deleted while this node was away. The RDB %s has them.",
               mm_away_job.removed_now, mm_away_job.elems_removed_now, mm_away_job.file);
 }
