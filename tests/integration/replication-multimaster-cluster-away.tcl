@@ -96,6 +96,31 @@ proc mmca_converged {as bs} {
     }
 }
 
+# Wait until each primary of a cluster knows that it has all writes up to now of the primaries of the other cluster that own its
+# slots: a missing key is a delete only with this proof. The heartbeats bring it.
+proc mmca_wait_claimed {as bs} {
+    set now [clock microseconds]
+    foreach {idxs peers} [list $as $bs $bs $as] {
+        set ids [lmap j $peers {s -$j mm_origin_id}]
+        foreach i $idxs {
+            wait_for_condition 100 100 {[mmca_claim $i $ids] >= $now} else {
+                fail "node $i does not know that it has the writes of its peers up to $now: [R $i INFO multimaster]"
+            }
+        }
+    }
+}
+
+# The lowest clock of the heartbeats that node i got from the origins ids (mm_origin_<n>, clock), 0 without one. A node has only
+# links to the nodes that own its slots.
+proc mmca_claim {i ids} {
+    set clocks {}
+    foreach {-> id clock} [regexp -all -inline {mm_origin_[0-9]+:id=([0-9a-f]+),[^\r\n]*?,clock=([0-9]+)} [R $i INFO multimaster]] {
+        if {$id in $ids} {lappend clocks $clock}
+    }
+    if {$clocks eq {}} {return 0}
+    return [tcl::mathfunc::min {*}$clocks]
+}
+
 # Write 10 keys of each kind with prefix p into the slot of each tag: old from cluster A, oldp from cluster B, keep. First
 # wait for the merges that follow the add of a peer cluster: a write before their end has no proof that the peer got it.
 proc mmca_fill {p tags as bs nodes_a nodes_b} {
@@ -122,8 +147,7 @@ proc mmca_fill {p tags as bs nodes_a nodes_b} {
     } else {
         fail "the keys of $p did not reach both clusters"
     }
-    # The claims of the heartbeats pass the writes.
-    after 2100
+    mmca_wait_claimed $as $bs
 }
 
 proc mmca_delete {p tags nodes} {
@@ -192,7 +216,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             R $n HSET "{$tag}ops$gc" f 1 g 1
         }
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
-        after 2100
+        mmca_wait_claimed $A $B
         mmca_cut {0 1 2} {3 4 5}
         foreach tag $tags n $B {
             R $n HSET "{$tag}h:rem$gc" n1 v
@@ -269,7 +293,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             }
         }
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
-        after 2100
+        mmca_wait_claimed $A $B
         mmca_cut {0 1 2} {3 4 5}
         foreach i [concat $A $B] {R $i CONFIG SET rreplay-pending-max-entries 0 multi-master-ops-keep-memory 0}
         R 1 FLUSHALL
@@ -324,7 +348,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             R $n ZADD "{$tag}deltaz" 1 f 1 g
         }
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
-        after 2100
+        mmca_wait_claimed $A $B
         mmca_cut {0 1 2} {3 4 5}
         foreach tag $tags a $A b $B {
             R $a SET "{$tag}delta" 100
@@ -375,7 +399,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             fail "the clusters are not ok after the restart"
         }
         mmca_converged $A $B
-        after 2100
+        mmca_wait_claimed $A $B
         set removed [s -4 mm_away_keys_removed]
         mmca_cut {0 1 2} {3 4 5}
         mmca_delete r $tags $A
@@ -391,7 +415,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         mmca_fill e [list $tag0] $A $B {0} {3}
         for {set i 0} {$i < 20} {incr i} {R 1 SET "{$tag1}e:ev:$i" v}
         wait_for_condition 100 100 {[mmca_count $B *e:ev:*] == 20} else {fail "the keys did not reach cluster B"}
-        after 2100
+        mmca_wait_claimed $A $B
         set before [mmca_sum $B mm_away_keys_removed]
         mmca_cut {0 1 2} {3 4 5}
         R 1 CONFIG SET maxmemory-policy allkeys-random
@@ -418,7 +442,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             R 1 SADD "{$tag1}zz:le:$i" a b
         }
         wait_for_condition 100 100 {[mmca_count $B *zz:l?:*] == 40} else {fail "the keys did not reach cluster B"}
-        after 2100
+        mmca_wait_claimed $A $B
         R 1 EVAL {server.set_repl(server.REPL_NONE); for _, k in ipairs(ARGV) do for i = 0, 9 do server.call('del', KEYS[1] .. 'zz:' .. k .. ':' .. i) end end} 1 "{$tag1}" ls lh ll le
         assert_equal 0 [mmca_count {1} *zz:l?:*]
         for {set i 0} {$i < 10} {incr i} {
@@ -427,7 +451,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             R 4 LPOP "{$tag1}zz:ll:$i"
             R 4 EXPIRE "{$tag1}zz:le:$i" 9000
         }
-        after 2100
+        mmca_wait_claimed $A $B
         assert_equal 0 [mmca_count {1} *zz:l?:*]
         set before [mmca_sum $B mm_away_keys_removed]
         mmca_cut {0 1 2} {3 4 5}
@@ -455,7 +479,8 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
                 R 0 RPUSH $p:l:$i a
             }
             wait_for_condition 100 100 {[mmca_count $B *hold$lost:*] == 30} else {fail "the keys did not reach cluster B"}
-            after 2100
+            mmca_wait_claimed $A $B
+            wait_for_condition 100 100 {[s 0 mvcc_tombstones] == 0} else {fail "[s 0 mvcc_tombstones] tombstones of the round before"}
             mmca_cut {0 1 2} {3 4 5}
             if {!$lost} {foreach i {0 1 2 3 4 5} {R $i CONFIG SET rreplay-pending-max-entries 1000}}
             for {set i 0} {$i < 10} {incr i} {
@@ -540,7 +565,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal 0 [expr {[mmca_sum {5} mm_away_keys_removed] + [mmca_sum {2} mm_away_keys_refused]}]
 
         wait_for_condition 100 100 {[mmca_sum {1 2 4 5} mm_restart_repair] == 0} else {fail "the repair did not complete"}
-        after 2100
+        mmca_wait_claimed {1 2} {4 5}
         mmca_fill g [list $tag0] {1 2} {4 5} {2} {5}
         mmca_cut {0 1 2} {3 4 5}
         mmca_delete g [list $tag0] {2}

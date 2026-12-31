@@ -68,7 +68,7 @@ proc mma_mesh {size overrides body} {
 proc mma_lost_deletes {A P net} {
     for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
     wait_for_condition 100 100 {[$P dbsize] == 20} else {fail "no convergence before the cut"}
-    after 1100
+    mma_wait_covered [list $A $P]
     mm_net_cut $net {1} {0} reject
     wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
     for {set i 0} {$i < 20} {incr i} {$A del old:$i}
@@ -179,7 +179,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 mm-set-conflict add-wins} {
                 $P sadd won:$i m
             }
             wait_for_condition 100 100 {[mma_equal $nodes] && [$P dbsize] == 40 && [$R dbsize] == 40} else {fail "no convergence before the cut"}
-            after 1100
+            mma_wait_covered $nodes
             mm_net_cut $net {1} {0} reject
             wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
             for {set i 0} {$i < 20} {incr i} {
@@ -296,7 +296,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10} {
             $A hset part:$i f v
         }
         wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         for {set i 0} {$i < 20} {incr i} {
@@ -332,7 +332,7 @@ mma_mesh 2 {maxmemory-policy allkeys-random} {
         lassign $nodes A P
         for {set i 0} {$i < 50} {incr i} {$A set ev:$i v}
         wait_for_condition 100 100 {[mma_count $P ev:*] == 50} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         if {$how eq {script}} {
@@ -413,7 +413,7 @@ proc mma_wait_settled {nodes} {
 # Two nodes with the elements o1, o2 and k1 in each key that keys gives (a list of type and key). The link is cut, and P
 # has n1 as new element of the keys *:early before the writes of A in body, and of the keys *:late after the GC of A.
 # Then the GC of A removed all tombstones, and the frames of both nodes are lost. The body can restart the node P.
-proc mma_elem_outage {A P net keys body {before_cut {after 1100}}} {
+proc mma_elem_outage {A P net keys body {before_cut {mma_wait_covered [list $A $P]}}} {
     foreach {type key} $keys {foreach e {o1 o2 k1} {mma_elem_add $A $type $key $e}}
     wait_for_condition 100 100 {[mma_equal [list $A $P]]} else {fail "no convergence before the cut"}
     eval $before_cut
@@ -1064,7 +1064,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
             $A select 9
         }
         wait_for_condition 100 100 {[mma_equal $nodes] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         set n $A
@@ -1546,7 +1546,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     test "MM away: an overwrite of a peer keeps the newer partial writes whose frames were lost and that a forced GC passed ($lost)" {
         foreach {name type seq want} $mma_lost_deltas {mma_doubt_make $A $type $name}
         wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         for {set i 0} {$i < 4} {incr i} {
@@ -1621,7 +1621,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         $A hset hash f 1
         for {set i 0} {$i < 1000} {incr i} {$A set k:$i 1}
         wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         $A set hot 100
@@ -1725,7 +1725,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergen
     test "MM away: a late write applies if it is newer than the last write of its element, after a forced GC of other elements (restart $restart)" {
         foreach {name type start seq want} $mma_late_writes {mma_late_make $A $type $name $start}
         wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         for {set i 0} {$i < 4} {incr i} {
@@ -1837,7 +1837,7 @@ mma_mesh 2 [list rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-div
     test "MM away: both nodes write during a cut, and the GC of both passes the writes before the frames come (restart $restart, $conflict)" {
         foreach {kind name type start seq want} $cases {mma_late_make $A $type $name $start}
         wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         for {set i 0} {$i < 4} {incr i} {
@@ -1916,7 +1916,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergen
             foreach id {1-1 1-2} {$A xadd $k $id e 1}
         }
         wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
-        after 1100
+        mma_wait_covered $nodes
         mm_net_cut $net {1} {0} reject
         wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
         $P del xadd:a xsetid:a
