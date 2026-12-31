@@ -2282,7 +2282,9 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 # A deletes keys while it has no link to B and C, and merges with B first. C has a link to B, and gets its link to A only later.
 # hold yes: A keeps the tombstones. hold no: the GC removes them, as above the memory limit of the tombstones. C then merges
-# from B while B still has the keys, so the data covers of C pass the deletes.
+# from B while B still has the keys, so the data covers of C pass the deletes. With hold yes, the merge of B closes the link of
+# C, and C can get the RDB of B while the elements of the 8 hashes and sorted sets wait on B for the save. Then C has them
+# until its merge with A, and removes these keys after a save (8). Else the tombstones of B remove them (0).
 foreach {hold repair} {yes no no no no yes} {
     mma_mesh 3 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair $repair mm-hold-tombstones $hold] {
         test "MM away: deleted keys stay deleted when three nodes merge at different times, tombstones stay $hold, repair $repair" {
@@ -2332,7 +2334,7 @@ foreach {hold repair} {yes no no no no yes} {
                 assert_equal {old:set:0 new 9} [list [$n keys old:*] [$n get old:set:0] [mma_count $n new:*]]
                 $n debug mm-tombstone-check
             }
-            assert_equal [expr {$hold ? 0 : 23}] [status $C mm_away_keys_removed]
+            assert {[status $C mm_away_keys_removed] in [expr {$hold ? {0 8} : 23}]}
             foreach n $nodes {assert {[status $n mm_away_missed] ne 1}}
         }
     }
