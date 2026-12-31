@@ -1315,15 +1315,20 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # does not read the frames of its links: it tells its direct peers each 500 ms, and at the end of the load. A does not
 # hold its client writes for its links to B. With blink "forward" only A replicates from B (the forward link of A, the
 # notice comes as +MMHOLD), with "stream" only B replicates from A (the replication stream of A to B, the notice comes
-# as REPLCONF mm-hold on the forward link of B).
+# as REPLCONF mm-hold on the forward link of B). DEBUG RELOAD saves the RDB first. B applies nothing during the save and
+# sends no notice, so A can hold if the save takes longer than multi-master-flow-max-lag (a busy disk): the test counts
+# from the time when A has the notice of the load and does not hold.
 proc mmf_load_writes {A B bidx} {
-    set postponed [mmf_info $A mm_flow_postponed]
-    set stalls [mmf_info $A mm_flow_stalls]
     $B config set key-load-delay 1000
     $B config set loading-process-events-interval-bytes 1024
     set rd [valkey_deferring_client $bidx]
     $rd debug reload
-    wait_for_condition 100 10 {[s $bidx loading] == 1} else {fail "B does not load"}
+    wait_for_condition 100 100 {[s $bidx loading] == 1} else {fail "B does not load"}
+    wait_for_condition 100 5 {[mmf_info $A mm_flow_loading_peers] == 1 && [mmf_info $A mm_flow_holding] == 0} else {
+        fail "A holds during the load of B: loading peers [mmf_info $A mm_flow_loading_peers], lag of [mmf_info $A mm_flow_lag_link]"
+    }
+    set postponed [mmf_info $A mm_flow_postponed]
+    set stalls [mmf_info $A mm_flow_stalls]
     set t0 [clock milliseconds]
     set n 0
     set maxw 0
