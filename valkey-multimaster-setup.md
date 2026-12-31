@@ -533,7 +533,7 @@ cases:
 
 The ask uses `REPLCONF mm-first-contact`, also on a two-way link. Thus the upstream keeps its primary. The node does not
 ask the node that sent the merged data. It does not ask a replica of the node (the replica does a full sync). It does
-not ask during a restart repair (step 2 asks each upstream), in cluster mode or with `multi-master-no-forward`.
+not ask in step 1 of a restart repair (step 2 asks each upstream), in cluster mode or with `multi-master-no-forward`.
 
 The session sends the data covers of the upstream, so the RDB has only the keys that it can lack. The log shows "it can
 lack the writes that a merge brought to this node (merge push)". INFO multimaster counts the requests in
@@ -574,7 +574,7 @@ session that started after the request confirms it (`+MMMERGED`). Then `repair_p
 counts these requests in `replay_fullsync_requests` (not in `mm_first_contact_requests`). A counts the merges in
 `mm_first_contact_merges`.
 
-If the session fails after its connection and B is an upstream of A (a two-way link), A starts it again. A keeps its
+If the session fails after a reply of B and B is an upstream of A (a two-way link), A starts it again. A keeps its
 primary. After three failures in a row, or when B refuses the session, A does a full sync with merge from B (a primary
 switch, `mm_session_fallbacks`).
 
@@ -589,6 +589,19 @@ The syncs that follow are merge sessions too, so A keeps its primary:
 In step 1, the sync from the primary of the restarted node needs no merge (its stream has the writes of the primary). A
 peer of an older version that asks with `REPLCONF mm-repair-request` or `REPLICAOF` still gets a full sync with merge. A
 divergence repair is a merge session too (section 1, note 6).
+
+An upstream that is down does not stop the restart repair of the others:
+
+- The merges from the upstreams that the node can reach go first.
+- Then the node asks these upstreams to merge from it, although step 1 is not complete (`mm_restart_repair:1`). Thus
+  they get a write that only the AOF of the node has, within seconds. The log shows "another upstream cannot be
+  reached. This upstream merges from this node now".
+- When the upstream is back, the node merges from it. Then step 2 asks each upstream one more time.
+
+A peer can accept the connection of a merge session and send nothing. Examples are a process that is stopped and a proxy
+in front of a node that is down. If the first reply does not come in `repl-timeout` / 20 (at least 1 s, 3 s with the
+default), the session ends ("no reply") and the next request of the queue continues. The session starts again later. This
+failure does not count for the change of the primary.
 
 A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The old
 process of A can have applied and acknowledged frames of B after its last save. B does not keep acknowledged frames. The

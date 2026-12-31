@@ -3018,7 +3018,8 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     int restart_merge = runtime->restart_merge;
     int push = runtime->merge_push && !first_contact && !restart_merge && !runtime->replay_fullsync_required;
     if (!push) runtime->merge_push = 0;
-    int restart = restart_merge || (server.mm_restart_repair == 2 && !runtime->replay_fullsync_required);
+    int restart = restart_merge || (!runtime->replay_fullsync_required &&
+                                    (server.mm_restart_repair == 2 || (server.mm_restart_repair == 1 && runtime->restart_asked)));
     int reason = MM_ASK_LOST_FRAMES;
     if (first_contact)
         reason = MM_ASK_FIRST_CONTACT;
@@ -11676,6 +11677,7 @@ struct mmRepairRequest {
     long long ask_ms;              /* full: mstime() at the last ask of the repair (mmRepairUsesRunningSync()). */
     unsigned long long evict_mark; /* mm_evictions when the last sync of the request started (mmRepairSyncStart()). */
     long long old_sync_ms;         /* full: mm_psync_ms of the running full sync from the primary that the repair does not use (logged once). */
+    int late;                      /* The request had a turn at the head of the queue and did not complete in it: nothing waits for it. */
 };
 
 static list *mm_repair_queue = NULL;
@@ -11796,7 +11798,8 @@ static int mmRepairQueueHasLocal(void) {
  * a peer can have a write that another peer and this node do not have. Repair it with merges, one at a time:
  * - step 1: this node merges from each upstream, with a merge session (this node keeps its primary). The stream of the
  *   primary has its writes, so the sync from the primary ends when the primary link is up (mmRepairCron()).
- * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
+ * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union. An upstream that
+ *   cannot be reached holds step 1, so the others then merge from this node before step 2 too (mmRestartRepairAskEarly())
  * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh.
  * A start without data that can have lost own frames (mmDataFromStartup()) takes its upstreams from repl-masters.local
  * or from the primary of the config first: without an RDB they are not loaded yet. */
@@ -11829,6 +11832,60 @@ void replicationMMStartupRepair(void) {
                           "Repair: a merge from each upstream, then each upstream merges from this node.");
 }
 
+/* Return 1 if the peer of r can be reached: a link to it or from it is up. */
+static int mmRepairPeerIsUp(const mmRepairRequest *r) {
+    listNode *ln = findUpstreamRuntimeNode(r->host, r->port);
+    return (ln && upstreamRuntimeLinkIsUp(listNodeValue(ln))) || (r->origin && mmPeerLinkOf(r->origin));
+}
+
+/* The request of step 1 of the restart repair for the upstream at host:port, or NULL: the merge from it is done. With host
+ * NULL, a request of step 1 that can complete soon: its peer can be reached and did not lose its turn. */
+static mmRepairRequest *mmRestartRepairWaits(const char *host, int port) {
+    if (mm_repair_queue == NULL) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (!r->restart) continue;
+        if (host ? r->port == port && !strcasecmp(r->host, host) : !r->late && mmRepairPeerIsUp(r)) return r;
+    }
+    return NULL;
+}
+
+/* Ask the upstream of runtime to merge from this node, because of the restart of this node. Only a session that this node
+ * serves from now on confirms it. */
+static void mmRestartRepairAsk(valkeyUpstreamRuntime *runtime) {
+    runtime->restart_asked = 1;
+    runtime->repair_pending = 1;
+    runtime->restart_merge = 0;
+    runtime->repair_requested_at = server.unixtime;
+    if (runtime->repair_session) runtime->repair_sent_ms = mstime();
+    upstreamRuntimeRequestPeerFullResync(runtime);
+}
+
+/* Step 1 of the restart repair waits only for upstreams that cannot be reached, which can take hours. The upstreams from
+ * which this node merged must not wait for them: this node can have writes that no other node has (from its AOF). Ask them
+ * to merge now. A later merge of step 1 that changes the data asks them again (mmMergePushPeers()), and step 2 asks
+ * each upstream in any case: only then does the RDB of this node tell its own data cover (mmDataFromFloorResolve()).
+ * While an upstream that can be reached is in the queue there is no ask, so a restart without such a fault has one merge
+ * for each upstream. */
+static void mmRestartRepairAskEarly(void) {
+    if (mmRestartRepairWaits(NULL, 0)) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->host == NULL || runtime->restart_asked || runtime->mm_session_unsupported ||
+            !upstreamRuntimeLinkIsUp(runtime) || mmRestartRepairWaits(runtime->host, runtime->port))
+            continue;
+        serverLog(LL_NOTICE, "Multi-master restart repair: the merge from upstream %s:%d is done, and another upstream cannot be reached. This upstream merges from this node now.",
+                  runtime->host, runtime->port);
+        mmRestartRepairAsk(runtime);
+    }
+}
+
 /* Step 2 of the restart repair: ask each upstream to merge from this node, with a merge session (the upstream keeps its
  * primary). Each request stays until the upstream confirms a merge session (+MMMERGED) or is an online replica of this
  * node. */
@@ -11839,18 +11896,19 @@ static void mmRestartRepairRequestPeers(void) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-        if (runtime->host == NULL) continue;
-        runtime->repair_pending = 1;
-        runtime->restart_merge = 0;
-        runtime->repair_requested_at = server.unixtime;
-        upstreamRuntimeRequestPeerFullResync(runtime);
+        if (runtime->host) mmRestartRepairAsk(runtime);
     }
     serverLog(LL_NOTICE, "Multi-master restart repair: the merges from all upstreams completed. The upstreams now merge from this node.");
     mmDataFromFloorResolve();
 }
 
 static void mmRestartRepairCron(void) {
-    if (server.mm_restart_repair == 1 && !mmRepairQueueHasLocal()) mmRestartRepairRequestPeers();
+    if (server.mm_restart_repair == 1) {
+        if (mmRepairQueueHasLocal())
+            mmRestartRepairAskEarly();
+        else
+            mmRestartRepairRequestPeers();
+    }
     if (server.mm_restart_repair != 2) return;
     listIter li;
     listNode *ln;
@@ -12211,6 +12269,23 @@ static int mmRepairDroppedHas(const char *origin) {
 
 #define MM_REPAIR_TURN 60 /* Seconds at the head of the repair queue, then the next request gets its turn. */
 
+/* Standalone: return 1 if the peer of the first request cannot be reached, and the peer of another request can be reached
+ * and did not lose its turn: that one goes first. Not while a primary switch to the peer runs. */
+static int mmRepairOtherIsUp(void) {
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) < 2) return 0;
+    mmRepairRequest *r = listNodeValue(listFirst(mm_repair_queue));
+    if (mmRepairPeerIsUp(r) || (!r->session && r->last_switch)) return 0;
+    if (mmIsPrimaryAt(r->host, r->port) && (server.repl_state == REPL_STATE_TRANSFER || server.repl_state == REPL_STATE_CONNECTED)) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *o = listNodeValue(ln);
+        if (o != r && !o->late && mmRepairPeerIsUp(o)) return 1;
+    }
+    return 0;
+}
+
 /* The head of the repair queue goes to the end. The next request gets its complete turn, also if it is old: a peer that
  * cannot be reached does not take the turns of the others. */
 static void mmRepairQueueRotate(void) {
@@ -12222,7 +12297,9 @@ static void mmRepairQueueRotate(void) {
 /* Return 1 if r, the head of the queue, had its turn and another request waits. */
 static int mmRepairTurnEnded(mmRepairRequest *r) {
     if (r->since == 0) r->since = server.unixtime;
-    return server.unixtime - r->since > MM_REPAIR_TURN && listLength(mm_repair_queue) > 1;
+    if (server.unixtime - r->since <= MM_REPAIR_TURN) return 0;
+    r->late = 1;
+    return listLength(mm_repair_queue) > 1;
 }
 
 /* Multi-master is not active: drop the queued repair syncs. The gap of the progress of each origin of a dropped request
@@ -12292,7 +12369,8 @@ static void mmRepairDroppedRelink(void) {
  * - a request for a frame of the stream of the primary that this node rejects (reject, mmStreamRejectRepair()) is a
  *   merge session from the primary (mmFirstContactMergeCron()); after a failed session, a full sync with merge from
  *   it. The stream of the primary does not complete it, and a closed hole does not remove it.
- * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
+ * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue
+ * - a request for a peer that cannot be reached lets the others go first (mmRepairOtherIsUp()) */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
         mmLinkStateReset();
@@ -12367,6 +12445,7 @@ static void mmRepairCron(void) {
     }
     if (is_primary && (!need_sync || r->last_switch != 0)) return;
     if (mmClockAheadPeerWaits(r->host, r->port)) {
+        r->late = 1;
         mmRepairQueueRotate();
         return;
     }
@@ -37154,7 +37233,7 @@ typedef struct mmMergeSession {
     char eofmark[RDB_EOF_MARK_SIZE];
     mmReceive *receive; /* The transfer in the background thread, or NULL. It has conn and fd then. */
     time_t lastio;
-    long long connect_ms; /* Monotonic ms when the connect started. */
+    long long connect_ms;         /* Monotonic ms when the connect started, then when the request went to the peer. */
     unsigned long long dlost_seq; /* mm_dlost_seq when the session sent the data covers of this node (mmDataLostMerged()). */
     mmRdbCheck *check;            /* The check of the file before the load (mmMergeSessionChecked()), or NULL. */
     time_t export_wait; /* Cluster mode: when the load started to wait for the slot exports of this node, 0 if it does not wait. */
@@ -37510,6 +37589,7 @@ static void mmMergeSessionConnected(connection *conn) {
         return;
     }
     s->state = MM_MERGE_HANDSHAKE;
+    s->connect_ms = (long long)(getMonotonicUs() / 1000);
     s->lastio = server.unixtime;
     connSetReadHandler(s->conn, mmMergeSessionReadHandler);
 }
@@ -37542,22 +37622,24 @@ static void mmMergeSessionStart(const char *host, int port) {
         mmMergeSessionFail(connGetLastError(s->conn));
 }
 
-/* Fail the merge session if it did not connect in the connect timeout (mmConnectTimeoutMs()), or got no data in
- * repl-timeout. After a connect timeout its request starts a new session at the next cron, not 5 seconds after the
- * start of this one: the peer can be reachable again. */
+/* Fail the merge session if it did not connect in the connect timeout (mmConnectTimeoutMs()), if the peer did not send its
+ * first reply in the same time after the connect, or if it got no data in repl-timeout. The first reply needs no work of the
+ * peer, so a peer without it does not run now (a process that is stopped, a proxy in front of a node that is down). Such a
+ * failure does not count (mmMergeSessionFail()), so also a peer that was only slow loses nothing: its request goes to the
+ * end of the queue, the others continue, and its next session starts when its turn comes, not 5 seconds after the start of
+ * this one. */
 static void mmMergeSessionCheckTimeout(void) {
-    if (mm_merge->state == MM_MERGE_CONNECTING &&
+    int connecting = mm_merge->state == MM_MERGE_CONNECTING;
+    if ((connecting || !mm_merge->answered) &&
         (long long)(getMonotonicUs() / 1000) - mm_merge->connect_ms > mmConnectTimeoutMs()) {
-        if (mm_repair_queue) {
-            listIter li;
-            listNode *ln;
-            listRewind(mm_repair_queue, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                mmRepairRequest *r = listNodeValue(ln);
-                if (r->port == mm_merge->port && !strcasecmp(r->host, mm_merge->host)) r->last_switch = 0;
-            }
+        listNode *ln = mm_repair_queue ? listFirst(mm_repair_queue) : NULL;
+        mmRepairRequest *r = ln ? listNodeValue(ln) : NULL;
+        if (r && r->port == mm_merge->port && !strcasecmp(r->host, mm_merge->host)) {
+            r->last_switch = 0;
+            r->late = 1;
+            mmRepairQueueRotate();
         }
-        mmMergeSessionFail("connect timeout");
+        mmMergeSessionFail(connecting ? "connect timeout" : "no reply");
     } else if (server.unixtime - mm_merge->lastio > server.repl_timeout) {
         mmMergeSessionFail("timeout");
     }
@@ -38118,6 +38200,7 @@ static int mmFirstContactMergeCron(void) {
         return 1;
     }
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return 0;
+    if (mmRepairOtherIsUp()) mmRepairQueueRotate();
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
     if (!r->session || (mmIsPrimaryAt(r->host, r->port) && !r->primary_session)) return 0;
@@ -38156,6 +38239,7 @@ static int mmFirstContactMergeCron(void) {
         return 1;
     }
     if (mmClockAheadPeerWaits(r->host, r->port)) {
+        r->late = 1;
         mmRepairQueueRotate();
         return 1;
     }
@@ -48390,7 +48474,8 @@ static void upstreamRuntimeFrameRejected(valkeyUpstreamRuntime *runtime, const c
 /* Multi-master (spec 005 "Merge push"): a merge with changes brought writes that are not frames, so they do not go on
  * the forward links of this node. Each upstream to which this node relays frames of other origins can lack them: ask it
  * to merge from this node (mmMergePushAsk()). Not the node that sent the merged RDB (it has the values that the merge
- * took), not a replica of this node (it does a full sync), not during a restart repair (its step 2 asks each upstream),
+ * took), not a replica of this node (it does a full sync), not in step 1 of a restart repair (step 2 asks each upstream; an
+ * upstream that this node asked before step 2 gets a new ask, mmRestartRepairAskEarly()),
  * not with multi-master-no-forward (this node relays no frames). In cluster mode the push goes to the peer clusters to
  * which this node relays the origin of the merged RDB (mmClusterMergePush(), 008 C14). The merge of the upstream is a
  * merge like this one: if it changes its data, it asks its own upstreams in turn, and a merge without a change asks
@@ -48401,7 +48486,6 @@ static void mmMergePushPeers(void) {
         if (mm_merge_session_load && mm_merge) mmClusterMergePush(mm_merge_sender, mm_merge->host, mm_merge->port);
         return;
     }
-    if (server.mm_restart_repair != 0) return;
     const char *shost = mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host;
     int sport = mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port;
     listIter li;
@@ -48412,6 +48496,10 @@ static void mmMergePushPeers(void) {
         if (runtime->host == NULL) continue;
         if (shost && runtime->port == sport && !strcasecmp(runtime->host, shost)) continue;
         if (mm_merge_sender[0] && runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, mm_merge_sender)) continue;
+        if (server.mm_restart_repair == 1) {
+            runtime->restart_asked = 0;
+            continue;
+        }
         if (mmMergePushIsReplica(runtime) || !mmMergePushRelays(runtime, mm_merge_sender)) continue;
         mmMergePushAsk(runtime);
     }

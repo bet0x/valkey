@@ -2047,6 +2047,7 @@ typedef struct valkeyUpstreamRuntime {
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
     int restart_merge;                           /* 1 while the repair request is only for the frames that a new process of this upstream can lack (+MMDATAFRESH). */
+    int restart_asked;                           /* Step 1 of the restart repair of this node: 1 after the ask to merge from this node (mmRestartRepairAskEarly()). */
     sds restart_cover;                           /* The covers of the data that this process can lack (REPLCONF mm-restart-cover), or NULL. */
     time_t restart_cover_at;                     /* Time of the last REPLCONF mm-restart-cover on this link. */
     int restart_lacks;                           /* Replies in a row that tell that the upstream lacks data and that no merge comes. */
