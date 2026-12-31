@@ -11,6 +11,13 @@ proc mmt_used {n} {
     expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes] + [status $n mvcc_element_record_bytes]}
 }
 
+# Wait until the replica b has the values of the primary a: it gets what the GC of the primary removed up to 250 ms later.
+proc mmt_wait_replica {a b fields} {
+    foreach f $fields {
+        wait_for_condition 100 50 {[status $a $f] == [status $b $f]} else {fail "$f: primary [status $a $f], replica [status $b $f]"}
+    }
+}
+
 # Keys of each type: deleted, deleted and made again, expired, and with deleted elements.
 proc mmt_writes {n tag} {
     for {set i 0} {$i < 50} {incr i} {$n set $tag:k:$i v}
@@ -149,17 +156,20 @@ start_server [list overrides $mmt_overrides] {
         mmt_check [list $A]
     }
 
+    # The number of the records is not fixed: the record of the key "set" uses 0 or 32 KB of their limit. The GC stops when
+    # the state is below the limit, so the clocks of the last hashes can stay.
     test {MM tombstones: the records of the elements that the GC removed the clocks of use at most half of the limit} {
         for {set k 0} {$k < 30} {incr k} {
             $A eval {for i = 1, 20 do for f = 1, 50 do redis.call('hset', KEYS[1] .. i, f, 'v') end end} 1 hash:$k:
         }
         after 5000
         $A set tick v
-        wait_for_condition 100 100 {[status $A mvcc_element_clocks] == 0} else {fail "[status $A mvcc_element_clocks] element clocks"}
-        wait_for_condition 100 100 {[mmt_used $A] <= 409600} else {fail "[mmt_used $A] bytes"}
-        assert_morethan [status $A mvcc_element_records] 100
+        wait_for_condition 100 100 {[mmt_used $A] <= 409600 && [status $A mvcc_element_records_refused] > 0} else {
+            fail "[mmt_used $A] bytes, refused [status $A mvcc_element_records_refused]"
+        }
+        assert_morethan [status $A mvcc_element_record_bytes] 150000
         assert_lessthan_equal [status $A mvcc_element_record_bytes] 204800
-        assert_morethan [status $A mvcc_element_records_refused] 0
+        assert_lessthan_equal [status $A mvcc_element_clocks] 2000
         assert_equal 50 [$A hlen hash:0:1]
         mmt_check [list $A]
     }
@@ -185,9 +195,7 @@ start_server {overrides {save {} mvcc-tombstone-max-memory 1kb}} {
         assert_equal 36 [status $B mvcc_tombstones]
         # The replica keeps an empty element entry with the tombstone of an expired key, so the bytes of the element
         # clocks are not equal.
-        foreach f {mvcc_tombstones mvcc_tombstone_bytes mvcc_element_clocks} {
-            assert_equal [status $A $f] [status $B $f] $f
-        }
+        mmt_wait_replica $A $B {mvcc_tombstones mvcc_tombstone_bytes mvcc_element_clocks}
         # The limit of the replica itself does nothing.
         after 2500
         assert_equal 36 [status $B mvcc_tombstones]
@@ -200,7 +208,7 @@ start_server {overrides {save {} mvcc-tombstone-max-memory 1kb}} {
         }
         wait_for_ofs_sync $A $B
         mmt_check [list $A $B]
-        assert_equal [status $A mvcc_element_clocks] [status $B mvcc_element_clocks]
+        mmt_wait_replica $A $B mvcc_element_clocks
         assert_equal 0 [status $B mvcc_tombstone_limit_cuts]
     }
 }
