@@ -3146,6 +3146,59 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     $cb close
 }
 
+# The new owner of a slot has no progress of the owner in the other cluster before their link is up. An expire on the new
+# owner in that time must go to the other cluster: a newer write there that waits for the link is older than the expire,
+# so the new owner drops it, and the other cluster kept the key.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+
+    test "MM cluster: an expire on the new owner of a slot goes to the other cluster, also before their link is up" {
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        lassign [mm_tag_on 0] tag slot
+        R 0 SET "{$tag}:k" 1
+        # The slot goes to R1 and back, so R1 and R2 did their first contact merges before the test.
+        foreach {from to} {0 1 1 0} {
+            R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
+            wait_for_condition 200 50 {[mm_slot_owner_port $from $slot] == [srv -$to port]} else {fail "the slot did not move to R$to"}
+            wait_for_condition 200 100 {
+                [mm_origin_field $to [mm_origin_id_of 2] epoch] eq {match} && [mm_origin_field 2 [mm_origin_id_of $to] epoch] eq {match}
+            } else {
+                fail "R$to and R2 have no link that compares epochs"
+            }
+        }
+        wait_for_condition 200 100 {
+            [s -1 active_upstream_runtime_links] == 1 && [s -2 active_upstream_runtime_links] == 1 &&
+            [mm_origin_field 1 [mm_origin_id_of 2] clock] eq {}
+        } else {
+            fail "the link of R1 and R2 stays"
+        }
+        # R1 cannot link to R2 (a password), and R2 does not see the new owner, so its write waits.
+        test_defer {R 2 DEBUG MM-MAP-PAUSE 0; R 2 CONFIG SET requirepass ""}
+        R 2 DEBUG MM-MAP-PAUSE 1
+        R 2 CONFIG SET requirepass mmtestpass
+        R 1 DEBUG SET-ACTIVE-EXPIRE 0
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {[mm_slot_owner_port 1 $slot] == [srv -1 port]} else {fail "the slot did not move"}
+        R 1 SET "{$tag}:k" r1 PX 200
+        after 50
+        R 2 SET "{$tag}:k" r2
+        after 2500
+        assert_equal {} [R 1 GET "{$tag}:k"]
+        assert_equal 1 [R 2 EXISTS "{$tag}:k"]
+        R 1 DEBUG SET-ACTIVE-EXPIRE 1
+        R 2 DEBUG MM-MAP-PAUSE 0
+        R 2 CONFIG SET requirepass ""
+        wait_for_condition 200 100 {[mm_origin_field 2 [mm_origin_id_of 1] epoch] eq {match}} else {
+            fail "R1 and R2 are different: key on R1 [R 1 EXISTS "{$tag}:k"], on R2 [R 2 EXISTS "{$tag}:k"], epoch state [mm_origin_field 2 [mm_origin_id_of 1] epoch]"
+        }
+        assert_equal {0 0} [list [R 1 EXISTS "{$tag}:k"] [R 2 EXISTS "{$tag}:k"]]
+    }
+}
+
 # A slot migration A0 -> A1 makes the new link A1-B0 and its first contact merges. Cluster A: R0 and R1, cluster B: R2
 # and R3, same layout before the migration. B0 has the log entries of a counter in a slot that does not move (GC paused, low floor), and A1
 # has a GC floor above these entries. A1 does not own the slot of the counter, so the merge of B0 from A1 must keep the

@@ -675,6 +675,7 @@ static int mmMergeSessionCover(client *c, sds cover, sds tags);
 static char mm_merge_sender[CONFIG_RUN_ID_SIZE + 1]; /* The origin ID of the node whose RDB the merge loads, "" if not known. */
 static int mm_merge_session_load = 0;                /* 1 while the merge of the RDB of a merge session runs (mmMergeSessionLoad()). */
 static uint64_t mmEpochWriteClock(struct serverCommand *cmd, robj **argv, int argc, uint64_t ts);
+static int mmClusterSlotFramesKnown(robj *keyobj, uint64_t clock);
 int replicaIsInHandshakeState(void);
 static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
@@ -17718,11 +17719,13 @@ void replicationMVCCKeyExpireDeleted(int dbid, robj *keyobj, long long when) {
  * each node deletes the key at the clock of the expire (mmExpireClock()). A node can expire a key before a TTL write of
  * a peer that is older than the expire arrives (a TTL write that makes the TTL later): without the frame the peers keep
  * the key, and the later writes of each node go to keys with other elements. No frame if this node applied all frames of
- * each origin up to the expire (a closed mesh): each node then has the same TTL and expires the key at the same time.
+ * each origin up to the expire (a closed mesh): each node then has the same TTL and expires the key at the same time. In
+ * cluster mode this must also hold for the owners of the slot in the peer clusters (mmClusterSlotFramesKnown()).
  * No frame for an MMEXPIRED of a peer that this node applies as its own expire at the same time. */
 void replicationMMExpireSend(int dbid, robj *keyobj, long long when) {
     if (when < 0 || dbid < 0 || !server.active_replica || !server.multi_master || server.mm_expire_same_when == when) return;
-    if (mmOriginProgressMeshIsClosed() && mmOriginProgressLocalMin() >= mmExpireClock(when)) {
+    if (mmOriginProgressMeshIsClosed() && mmOriginProgressLocalMin() >= mmExpireClock(when) &&
+        (!mmClusterProto() || mmClusterSlotFramesKnown(keyobj, mmExpireClock(when)))) {
         server.mm_expire_skipped++;
         return;
     }
@@ -30566,6 +30569,25 @@ static int mmEpochPeerComplete(valkeyUpstreamRuntime *runtime, uint64_t boundary
     mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
     return p != NULL && p->heartbeat && !p->gap && p->clock >= boundary && mmClusterSyncedHas(runtime->peer_origin_id) &&
            mmRelayClaimsComplete(runtime->peer_origin_id, boundary);
+}
+
+/* Cluster mode: return 1 if this node has all frames for the slot of the key up to clock: in each peer cluster the owner
+ * of the slot has all its frames here (mmEpochPeerComplete()), and the map is newer than clock, so no other node owned
+ * the slot before clock without this node knowing it. After a slot migration the new owner has no progress of the owner
+ * in the peer cluster up to their first link, and the writes of that owner wait there. */
+static int mmClusterSlotFramesKnown(robj *keyobj, uint64_t clock) {
+    if (server.mm_peer_clusters == NULL) return 1;
+    int slot = keyHashSlot(objectGetVal(keyobj), (int)sdslen(objectGetVal(keyobj)));
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        int o = pc->owner ? pc->owner[slot] : -1;
+        if (o < 0 || o >= pc->nodes_count || (uint64_t)pc->map_time * 1000000 <= clock + 1000000) return 0;
+        if (!mmEpochPeerComplete(pc->nodes[o].runtime, clock)) return 0;
+    }
+    return 1;
 }
 
 /* Cluster mode: the slots of this node, as a bitmap in bits, with all frames with a clock lower than boundary (the cut
