@@ -693,6 +693,41 @@ start_server {overrides {save {}}} {
         }
     }
 
+    # XDEL does not remove an empty stream, so the merge must remove a stream that a DEL of the peer left without entries.
+    # An XDEL of a newer entry, or a newer XGROUP CREATE, leaves an empty stream that all nodes have.
+    test {MM streams: a full sync with merge removes a stream that a newer DEL left empty, an empty stream with a newer write stays} {
+        foreach k {a b keepa keepb groupa groupb} {$A xadd mms:gone:$k 1-1 f a}
+        wait_for_digest_match [list $A $B $R]
+        $A replicaof remove $B_host $B_port
+        $B replicaof remove $A_host $A_port
+        foreach k {a keepa groupa} {$A xadd mms:gone:$k 2-1 f a}
+        foreach k {b keepb groupb} {$B xadd mms:gone:$k 2-1 f a}
+        after 2
+        foreach k {a keepa groupa} {$B del mms:gone:$k}
+        foreach k {b keepb groupb} {$A del mms:gone:$k}
+        after 2
+        $A xadd mms:gone:keepa 3-1 f a
+        $B xadd mms:gone:keepb 3-1 f a
+        $A xgroup create mms:gone:groupa g 0
+        $B xgroup create mms:gone:groupb g 0
+        after 2
+        $A xdel mms:gone:keepa 3-1
+        $B xdel mms:gone:keepb 3-1
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 50 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [$A xlen mms:gone:keepa] == 0 && [$B exists mms:gone:keepa]
+        } else {
+            fail "the merge did not end"
+        }
+        wait_for_digest_match [list $A $B $R]
+        foreach n [list $A $B $R] {
+            assert_equal {mms:gone:groupa mms:gone:groupb mms:gone:keepa mms:gone:keepb} [lsort [$n keys mms:gone:*]]
+            foreach k {keepa keepb} {assert_equal {0 3-1} [list [$n xlen mms:gone:$k] [dict get [$n xinfo stream mms:gone:$k] last-generated-id]]}
+            foreach k {groupa groupb} {assert_equal {0 0-0} [list [$n xlen mms:gone:$k] [dict get [$n xinfo stream mms:gone:$k] last-generated-id]]}
+        }
+    }
+
     # A node without the stream takes the stream of the peer in a full sync with merge, with its last-ID register: an
     # old DEL then gives the same last ID on all nodes.
     test {MM streams: a full sync with merge that takes the stream of the peer takes its last-ID register} {

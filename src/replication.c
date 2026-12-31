@@ -22403,12 +22403,26 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
     }
 }
 
+/* Return 1 if the element 0-0 of a stream (XGROUP CREATE, XSETID) is newer than its reset clock. */
+static int mvccMergeStreamMade(const mvccKeyElems *e) {
+    sds zero = sdsnew("0-0");
+    dictEntry *de = dictFind(e->elems, zero);
+    mvccClock *c = de ? dictGetVal(de) : NULL;
+    int made = (c && mvccClockIsNewer(c->ts, c->tie_break, &e->reset)) || mvccAgesAfter(e, zero, e->reset.ts, e->reset.tie_break, 0);
+    sdsfree(zero);
+    return made;
+}
+
 /* The end of the merge of a stream key: the last-ID registers and the last ID. The register gets the writes of both
  * registers that are newer than the merged reset clock. The last ID is the highest of these writes and of the last ID
  * of each side whose reset clock is the merged reset clock (its base is the newest write of the full key). Thus the
  * merge gives the last ID of the clock order of the writes of both sides, as an old DEL does. The stream is made
- * (empty) if it is missing and the register keeps a write. A merge runs with multi-master only. */
-static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, mvccKeyElems *pe, mvccKeyElems *le, int had_local, streamID *local_last, mvccClock *local_reset) {
+ * (empty) if it is missing and the register keeps a write, or if the peer has it and its element 0-0 is newer than a
+ * delete here (mvccMergeStreamMade()). A merge runs with multi-master only.
+ * XDEL does not remove an empty stream. If the peer deleted the key (peer_deleted) after the last write of the full key
+ * here, and the merge left no entry, the key goes as with an old DEL (mvccStreamApplyOldDelete()), if no element 0-0 and
+ * no write of the register is newer than the delete. */
+static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, int peer_deleted, mvccKeyElems *pe, mvccKeyElems *le, int had_local, streamID *local_last, mvccClock *local_reset) {
     int changed = 0;
     for (uint32_t i = 0; i < pe->nlasts; i++)
         if (mvccClockIsNewer(pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break, &le->reset))
@@ -22421,8 +22435,15 @@ static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, mvccKeyElems
         last = ((stream *)objectGetVal(peer))->last_id;
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (o && o->type != OBJ_STREAM) return;
-    if (o == NULL && le->nlasts == 0) return;
+    if (o == NULL && le->nlasts == 0 && !(peer && mvccMergeStreamMade(le))) return;
     stream *s = o ? objectGetVal(o) : NULL;
+    if (s && s->length == 0 && le->nlasts == 0 && peer_deleted && mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, local_reset) &&
+        !mvccMergeStreamMade(le)) {
+        mvccMergeNoteChange();
+        mvccGroupClocksRelease(le);
+        mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
+        return;
+    }
     if (s && streamCompareID(&last, &s->last_id) == 0) return;
     mvccMergeNoteChange();
     mvccStreamSetLastId(dbid, keyobj, &last, s ? &s->max_deleted_entry_id : &(streamID){0, 0});
@@ -22742,7 +22763,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     else if (ages)
         mvccAgesFree(le);
     mvccTtlSideFree(&ls);
-    if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, pe, le, local != NULL, &local_last, &local_reset);
+    if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, peer == NULL && (peer_since == 0 || pe->reset.ts > peer_since), pe, le, local != NULL, &local_last, &local_reset);
     zfree(local_reset.tie_break);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
 }
