@@ -5655,12 +5655,18 @@ proc mmo_dr_turn_start {r} {
     $r latency reset
 }
 
-# The longest turn of the event loop in mm-eventloop since mmo_dr_turn_start, in ms, less the time without a CPU in between: on
-# a loaded host a turn without much work is long too.
-proc mmo_dr_max_turn {r} {
+# The part of the longest turn of the event loop in the time of all its turns since mmo_dr_turn_start (mm-eventloop), in percent,
+# less the time without a CPU. A slow host makes all turns longer, so a limit in ms tells the load too. With slices it
+# is about 8. If one turn applies all keys that are pending when a client waits for them, it is about 37.
+proc mmo_dr_turn_share {r} {
     set max 0
-    foreach e [$r latency history mm-eventloop] {if {[lindex $e 1] > $max} {set max [lindex $e 1]}}
-    expr {$max - ([mmo_dr_cpu_wait $r] - $::mmo_dr_wait)}
+    set sum 0
+    foreach e [$r latency latest] {
+        if {[lindex $e 0] eq {mm-eventloop}} {lassign [lrange $e 3 4] max sum}
+    }
+    set wait [expr {[mmo_dr_cpu_wait $r] - $::mmo_dr_wait}]
+    if {$max <= $wait} {return 0}
+    expr {100 * ($max - $wait) / ($sum - $wait)}
 }
 
 # Late frames on many keys with logs wait to apply (mm_ops_pending_keys). A client polls DBSIZE, SCAN, KEYS and
@@ -5707,7 +5713,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set info [$cl read]
         mm_peer_acks $c $rids
         $c close
-        set max1 [mmo_dr_max_turn $M]
+        set share1 [mmo_dr_turn_share $M]
         set pc1 [$M latency history mm-pending-client]
         set waits1 [s mm_ops_drain_waits]
         assert_equal $nk $size
@@ -5730,7 +5736,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         mm_peer_acks $c $rids
         $c close
         $cl close
-        set max2 [mmo_dr_max_turn $M]
+        set share2 [mmo_dr_turn_share $M]
         set pc2 [$M latency history mm-pending-client]
         set waits2 [s mm_ops_drain_waits]
         assert_equal $nk $size
@@ -5740,8 +5746,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal {} $pc1
         assert_equal {} $pc2
         if {!$::valgrind} {
-            assert_lessthan $max1 50
-            assert_lessthan $max2 50
+            assert_lessthan $share1 25
+            assert_lessthan $share2 25
         }
         assert_equal 1 [expr {$waits1 - $waits}]
         assert_equal 1 [expr {$waits2 - $waits1}]
@@ -5828,7 +5834,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             end}
         }
         set late {{15 100 z} {25 110 y}}
-        set maxes {}
+        set shares {}
         set pcs {}
         set wds {}
 
@@ -5843,7 +5849,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set info [$cl read]
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal $nk $size
@@ -5861,7 +5867,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         lassign [$cl read] v0 size scan
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]0"}]] $v0
@@ -5880,7 +5886,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         lassign [lindex [$cl read] 0] size scan keys
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal $nk $size
@@ -5896,7 +5902,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         lassign [$cl read] v0 size
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]0"}]] $v0
@@ -5913,7 +5919,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set size [$cl read]
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal $nk $size
@@ -5927,7 +5933,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set v0 [$cl read]
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]0"}]] $v0
@@ -5941,7 +5947,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set v0 [$cl read]
         mm_peer_acks $c $rids
         $c close
-        lappend maxes [mmo_dr_max_turn $M]
+        lappend shares [mmo_dr_turn_share $M]
         lappend pcs [$M latency history mm-pending-client]
         lappend wds [expr {[s mm_ops_drain_waits] - $waits}]
         assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]0"}]] $v0
@@ -5967,7 +5973,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_morethan $getonly_pending 0
         assert_equal 0 $pending1
         if {!$::valgrind} {
-            foreach max $maxes {assert_lessthan $max 50}
+            foreach share $shares {assert_lessthan $share 25}
         }
         for {set k 0} {$k < $nk} {incr k} {
             assert_equal [mmo_sl_want $n [lmap l $late {list {*}[lrange $l 0 1] "[lindex $l 2]$k"}]] [$M get o:dr$k]
@@ -5995,7 +6001,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         for {set i 1} {$i <= 40000} {incr i} {lappend frames "[expr {$::mmo_sl_t + 10 * $i}] OP APPEND x"}
         mmo_apply_bulk o:drh0 $frames
         set go [expr {$::mmo_sl_t + 1000000}]
-        set maxes {}
+        set shares {}
         set pcs {}
         set results {}
         set mwaits {}
@@ -6024,7 +6030,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             wait_for_condition 100 10 {[lindex [$M mmmod.dbsizeresult] 0] == $calls + 1} else {fail "the $where did not run"}
             mm_peer_acks $c $rids
             $c close
-            lappend maxes [mmo_dr_max_turn $M]
+            lappend shares [mmo_dr_turn_share $M]
             lappend pcs [$M latency history mm-pending-client]
             lappend results [list [lindex [$M mmmod.dbsizeresult] 1] [$M dbsize]]
             lappend mwaits [expr {[mmo_counter mm_ops_module_waits] - $mw}]
@@ -6043,8 +6049,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 1 [lindex $mwaits 0]
         assert_morethan_equal [lindex $dwaits 2] 1
         if {!$::valgrind} {
-            assert_lessthan [lindex $maxes 0] 50
-            assert_lessthan [lindex $maxes 2] 50
+            assert_lessthan [lindex $shares 0] 25
+            assert_lessthan [lindex $shares 2] 25
         }
         wait_for_condition 100 50 {[catch {$M debug mm-ops-check} err] == 0 || ![string match "*lazy free thread*" $err]} else {fail $err}
         assert_equal OK $err
