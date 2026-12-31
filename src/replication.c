@@ -1651,6 +1651,18 @@ static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime) {
 
 static int clientIsRReplayPeerLink(const client *c);
 
+/* Return 1 if the node at host:port is an online replica of this node now. */
+static int mmNodeIsOnlineReplica(const char *host, int port) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data && replica->repl_data->repl_state == REPLICA_STATE_ONLINE && replicaIsNode(replica, host, port)) return 1;
+    }
+    return 0;
+}
+
 /* Set replicates_from_us of each upstream: the upstream is an online replica of this node (same address and port).
  * Set links_to_us of each upstream: a forward link of the upstream (same origin ID) is connected to this node, so the
  * upstream has this node as upstream and can merge from this node.
@@ -1677,14 +1689,8 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime->host == NULL) continue;
-        int seen = 0;
+        int seen = mmNodeIsOnlineReplica(runtime->host, runtime->port);
         int up_long = upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->link_client->ctime > 60;
-        listRewind(server.replicas, &ri);
-        while (!seen && (rn = listNext(&ri)) != NULL) {
-            client *replica = listNodeValue(rn);
-            if (replica->repl_data == NULL || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
-            seen = replicaIsNode(replica, runtime->host, runtime->port);
-        }
         if (linked && runtime->peer_origin_id && dictFind(linked, runtime->peer_origin_id)) {
             runtime->links_to_us = 1;
             runtime->links_to_us_seen = server.unixtime;
@@ -1766,6 +1772,29 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
     return 1;
 }
 
+#define MM_PRIMARY_LINKS_CHECK_MS 10
+
+static client *mmPeerLinkOf(const char *origin);
+
+/* Return 1 if the primary of runtime replicates from this node or has it as upstream. The cron sets the flags of this
+ * each second (upstreamRuntimeUpdateReplicatesFromUs()), so after a new link they come late: while both are 0, look at
+ * the replicas and the links of this node, at most each MM_PRIMARY_LINKS_CHECK_MS. */
+static int upstreamRuntimeHasUsAsUpstream(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replicates_from_us || runtime->links_to_us) return 1;
+    long long now = getMonotonicUs() / 1000;
+    if (runtime->host == NULL || (runtime->links_checked_ms && now - runtime->links_checked_ms < MM_PRIMARY_LINKS_CHECK_MS)) return 0;
+    runtime->links_checked_ms = now;
+    if (mmNodeIsOnlineReplica(runtime->host, runtime->port)) {
+        runtime->replicates_from_us = 1;
+        runtime->replicates_from_us_seen = server.unixtime;
+    }
+    if (runtime->peer_origin_id && mmPeerLinkOf(runtime->peer_origin_id)) {
+        runtime->links_to_us = 1;
+        runtime->links_to_us_seen = server.unixtime;
+    }
+    return runtime->replicates_from_us || runtime->links_to_us;
+}
+
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
  * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, and a primary
  * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject, also after
@@ -1777,10 +1806,9 @@ int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
     if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
-    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us || runtime->links_to_us ||
-        runtime->replay_fullsync_required)
-        return 0;
-    return (unsigned long long)upstreamRuntimeUnapplied(runtime) >= (unsigned long long)server.rreplay_pending_max_entries;
+    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replay_fullsync_required) return 0;
+    if ((unsigned long long)upstreamRuntimeUnapplied(runtime) < (unsigned long long)server.rreplay_pending_max_entries) return 0;
+    return !upstreamRuntimeHasUsAsUpstream(runtime);
 }
 
 static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, const size_t *argv_lens);

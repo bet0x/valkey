@@ -1969,6 +1969,7 @@ typedef struct valkeyUpstreamRuntime {
     time_t replicates_from_us_seen;              /* Last time this upstream was seen as an online replica of this node. */
     int links_to_us;                             /* 1 if this upstream was seen with a forward link to this node (it has this node as upstream). */
     time_t links_to_us_seen;                     /* Last time this upstream was seen with a forward link to this node. */
+    long long links_checked_ms;                  /* Last look for both roles between two crons (monotonic ms), upstreamRuntimeHasUsAsUpstream(). */
     unsigned long long replay_dropped_inflight;  /* Sent frames dropped by the queue cap that still wait for an ACK. */
     uint64_t replay_dropped_clock;               /* Highest clock of an own frame among them (standalone multi-master). */
     unsigned long long replay_dropped_unapplied; /* Of these, the frames without +MMAPPLIED (the last ones). */

@@ -388,3 +388,36 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# A node of a mesh does not reject writes when the queue of its primary is full, also in the first second of the link,
+# before its cron sets the flags of the upstream.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-flow-control no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-flow-control no}} {
+    test {MM link down: no reject in a mesh when the queue of a new primary link fills at once} {
+        set a [srv -1 client]
+        set b [srv 0 client]
+        $b replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[s 0 master_link_status] eq {up} && [s 0 active_upstream_runtime_links] == 1} else {fail "no link of B"}
+        for {set round 1} {$round <= 20} {incr round} {
+            $a replicaof add [srv 0 host] [srv 0 port]
+            wait_for_condition 500 10 {[s -1 active_upstream_runtime_links] == 1 && [s -1 master_link_status] eq {up}} else {fail "no link of A"}
+            $a debug pause-cron 1
+            if {[string match {*replicates_from_us=0,links_to_us=0,*} [s -1 master_0]]} break
+            $a debug pause-cron 0
+            $a replicaof remove [srv 0 host] [srv 0 port]
+        }
+        assert_lessthan $round 21
+        $a config set rreplay-pending-max-entries 10
+        set sleeper [valkey_deferring_client]
+        $sleeper debug sleep 1
+        after 100
+        for {set i 1} {$i <= 40} {incr i} {$a set mm:new:$i v$i}
+        $a debug pause-cron 0
+        assert_equal OK [$sleeper read]
+        $sleeper close
+        $a config set rreplay-pending-max-entries 50000
+        wait_for_condition 300 100 {[$b get mm:new:40] eq {v40}} else {fail "B did not get the writes"}
+        wait_for_digest_match [list $a $b]
+    }
+}
+}
