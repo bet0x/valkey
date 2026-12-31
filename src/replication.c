@@ -154,6 +154,7 @@ static void mmSlotAppliedImport(sds value);
 static sds mmSlotAppliedEncode(const unsigned char *slots, const char *skip);
 static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
+static int mmClusterLinkGcState(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *cutoff, uint64_t *removed);
 static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned char *own, unsigned char *sbits);
 static uint64_t *mmClusterSlotGcCutoffs(void);
 static int mmClusterPeerUnknown(void);
@@ -7407,12 +7408,21 @@ static int mmDigestPairBusy(const mmOriginProgress *p) {
  * node removed and the other node keeps makes the digests different at the same progress, while the GC of the two
  * nodes has no work (mvccGcBusy()). Not settled: the origin removed a key clock that is not older than the cutoff of
  * this node (this node keeps it), or this node removed one that is not older than the cutoff of the origin. Settled
- * (no change) if the origin did not send REPLCONF mm-gc in the last seconds (an older version), and in cluster mode
- * (the owners of a slot remove the key clocks below a common cutoff, mmClusterSlotGcCutoffs()). */
-static int mmDigestGcSettled(const mmOriginProgress *p) {
-    if (mmClusterProto() || p->peer_gc_seen == 0 || server.unixtime - p->peer_gc_seen > MM_DIGEST_VERDICT_TTL) return 1;
+ * (no change) if the origin did not send REPLCONF mm-gc in the last seconds (an older version).
+ * In cluster mode the values are of the common slots of the link (mmClusterLinkGcState()). The owners of a slot use a common
+ * cutoff (mmClusterSlotGcCutoffs()), but not at the same time: the cutoff of one owner can go to 0 before its scan (a third
+ * node waits for a merge, so the mesh of this owner is not closed), while the other owner removed the key clocks. */
+static int mmDigestGcSettled(sds origin, const mmOriginProgress *p) {
+    if (p->peer_gc_seen == 0 || server.unixtime - p->peer_gc_seen > MM_DIGEST_VERDICT_TTL) return 1;
     uint64_t cutoff, removed;
-    mvccGcDigestState(&cutoff, &removed);
+    if (mmClusterProto()) {
+        unsigned char own[CLUSTER_SLOTS / 8];
+        valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+        mmClusterOwnSlots(own);
+        if (runtime == NULL || !mmClusterLinkGcState(runtime, own, &cutoff, &removed)) return 1;
+    } else {
+        mvccGcDigestState(&cutoff, &removed);
+    }
     return (p->peer_gc_removed == 0 || p->peer_gc_removed < cutoff) && (removed == 0 || removed < p->peer_gc_cutoff);
 }
 
@@ -7460,7 +7470,7 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
         return 0;
     }
     if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy() || mmDigestPairBusy(p) ||
-        !mmDigestGcSettled(p)) {
+        !mmDigestGcSettled(origin, p)) {
         p->differ_since = server.unixtime;
         p->differ_applied = applied;
         if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_DIFFER;
@@ -7606,8 +7616,8 @@ static int mmDigestHeartbeat(client *c, sds value) {
     return mmDigestCompare(origin, p, mmAppliedDigest(), mmNodeDigest());
 }
 
-/* REPLCONF mm-gc <cutoff>:<removed> on the forward link of an origin, before mm-digest (not in cluster mode): the GC
- * state of the origin (mvccGcDigestState()), in decimal. The check at the same progress uses it in mmDigestGcSettled().
+/* REPLCONF mm-gc <cutoff>:<removed> on the forward link of an origin, before mm-digest: the GC state of the origin
+ * (mvccGcDigestState(), in cluster mode mmClusterLinkGcState()), in decimal. The check at the same progress uses it in mmDigestGcSettled().
  * Return 0, or -1 if the value is not valid. */
 static int mmDigestGcHeartbeat(client *c, sds value) {
     if (!isdigit((unsigned char)value[0])) return -1;
@@ -10928,6 +10938,14 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
                 size_t elens[] = {8, 8, (size_t)lepoch_len};
                 queueUpstreamForwardCommand(runtime->link_client, 3, eargv, elens);
             }
+            uint64_t gc_cutoff, gc_removed;
+            if (!runtime->mm_gc_unsupported && mmClusterLinkGcState(runtime, own, &gc_cutoff, &gc_removed)) {
+                char lgc[48];
+                int lgc_len = snprintf(lgc, sizeof(lgc), "%llu:%llu", (unsigned long long)gc_cutoff, (unsigned long long)gc_removed);
+                const char *gargv[] = {"REPLCONF", "mm-gc", lgc};
+                size_t glens[] = {8, 5, (size_t)lgc_len};
+                queueUpstreamForwardCommand(runtime->link_client, 3, gargv, glens);
+            }
             uint64_t progress, sdigest;
             char cvalue[96];
             int cvalue_len;
@@ -11880,7 +11898,7 @@ sds replicationMMOriginProgressInfo(sds info) {
                             mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state),
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
-                            mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(p),
+                            mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(dictGetKey(de), p),
                             (unsigned long long)p->dcover, (unsigned long long)(tag ? tag->gen : 0), tag ? tag->boot : 0ULL,
                             p->relays, p->relay_synced);
     }
@@ -17865,6 +17883,21 @@ static struct {
     unsigned long long elems_removed;
 } mvcc_gc;
 
+/* Cluster mode: each slot has its own cutoff, so done_cutoff and removed of mvcc_gc have a value for each slot here
+ * (mvccGcSlotsState()). low: the lowest cutoff of the slot in the steps of the current scan of the key clocks. gen: the
+ * number of the cutoffs of now (replicationMVCCTombstoneCron()), scan_gen: of the last ones in low, one_gen: all steps of
+ * the scan had these, done_gen: done has them. other: the slots that another node had since this node had them last. */
+static struct {
+    uint64_t *low;
+    uint64_t *done;
+    uint64_t *removed;
+    uint64_t gen;
+    uint64_t scan_gen;
+    uint64_t done_gen;
+    int one_gen;
+    unsigned char other[CLUSTER_SLOTS / 8];
+} mvcc_gc_slots;
+
 /* A key of the element GC with more than MVCC_GC_ELEMS_KEY_STEP element clocks and field TTL registers: its scan goes in
  * steps. e: its element entry when the scan started (a new element entry of the key starts the scan again). phase 0:
  * the element clocks, 1: the field TTL registers. resumed: a step of it ran. */
@@ -17920,6 +17953,91 @@ int mvccGcBusy(void) {
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed) {
     *cutoff = mvcc_gc.done_cutoff;
     *removed = mvcc_gc.removed;
+}
+
+/* Cluster mode: the GC state of the slots of the bitmap slots, as in mvccGcDigestState(): the lowest done cutoff and the
+ * highest removed clock of these slots. */
+static void mvccGcSlotsState(const unsigned char *slots, uint64_t *cutoff, uint64_t *removed) {
+    uint64_t low = UINT64_MAX;
+    *cutoff = *removed = 0;
+    if (mvcc_gc_slots.done == NULL) return;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+        if (mvcc_gc_slots.done[slot] < low) low = mvcc_gc_slots.done[slot];
+        if (mvcc_gc_slots.removed[slot] > *removed) *removed = mvcc_gc_slots.removed[slot];
+    }
+    if (low != UINT64_MAX) *cutoff = low;
+}
+
+static void mvccGcSlotsCreate(void) {
+    if (mvcc_gc_slots.low) return;
+    mvcc_gc_slots.low = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    mvcc_gc_slots.done = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    mvcc_gc_slots.removed = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+}
+
+/* The state of slot is not known (this node got it): its old owner can have removed any key clock up to now, and the slot
+ * can have key clocks below the old done cutoff of this node. */
+static void mvccGcSlotsUnknown(int slot, uint64_t now) {
+    mvcc_gc_slots.low[slot] = 0;
+    mvcc_gc_slots.done[slot] = 0;
+    mvcc_gc_slots.removed[slot] = now;
+}
+
+/* Cluster mode: this node is a new primary. A replica has no GC of its own, so the state of all slots is not known, also
+ * if this node was a primary before. */
+static void mvccGcSlotsPromoted(void) {
+    uint64_t now = ustime();
+    mvccGcSlotsCreate();
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) mvccGcSlotsUnknown(slot, now);
+}
+
+/* Cluster mode: note the owners of the slots each second, also while the GC has no cutoff. The state of a slot that this node
+ * got from another node is not known. The state of the other slots starts empty, as in standalone mode: a process that
+ * starts as a primary, and the first slots of a new cluster. While this node is a replica no owner is noted: the state of
+ * all slots is then not known at the promotion (mvccGcSlotsPromoted()). */
+static void mvccGcSlotsOwners(void) {
+    clusterNode *me = getMyClusterNode();
+    uint64_t now = ustime();
+    mvccGcSlotsCreate();
+    for (int slot = 0; me && slot < CLUSTER_SLOTS; slot++) {
+        unsigned char *byte = &mvcc_gc_slots.other[slot / 8], bit = 1 << (slot % 8);
+        clusterNode *owner = getNodeBySlot(slot);
+        if (owner != NULL && owner != me) {
+            *byte |= bit;
+        } else if (owner == me && (*byte & bit)) {
+            *byte &= ~bit;
+            mvccGcSlotsUnknown(slot, now);
+        }
+    }
+}
+
+/* Cluster mode: the slots have new cutoffs (mmClusterSlotGcCutoffs()). */
+static void mvccGcSlotsCutoffs(void) {
+    mvccGcSlotsCreate();
+    mvcc_gc_slots.gen++;
+}
+
+/* Cluster mode: a step of the scan of the key clocks starts (start: the first step of a scan). Note the cutoffs of the
+ * slots, only when they changed. */
+static void mvccGcSlotsScanStep(int start) {
+    if (mvcc_gc.slot_cutoffs == NULL || mvcc_gc_slots.low == NULL) return;
+    if (mvcc_gc_slots.scan_gen == mvcc_gc_slots.gen && (!start || mvcc_gc_slots.one_gen)) return;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        uint64_t cutoff = mvcc_gc.slot_cutoffs[slot] > mvcc_gc.age_cutoff ? mvcc_gc.slot_cutoffs[slot] : mvcc_gc.age_cutoff;
+        if (start || cutoff < mvcc_gc_slots.low[slot]) mvcc_gc_slots.low[slot] = cutoff;
+    }
+    mvcc_gc_slots.scan_gen = mvcc_gc_slots.gen;
+    mvcc_gc_slots.one_gen = start;
+}
+
+/* Cluster mode: a full scan of the key clocks that removed ended. */
+static void mvccGcSlotsScanDone(void) {
+    if (mvcc_gc.slot_cutoffs == NULL || mvcc_gc_slots.low == NULL) return;
+    if (mvcc_gc_slots.one_gen && mvcc_gc_slots.done_gen == mvcc_gc_slots.scan_gen) return;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
+        if (mvcc_gc_slots.low[slot] > mvcc_gc_slots.done[slot]) mvcc_gc_slots.done[slot] = mvcc_gc_slots.low[slot];
+    mvcc_gc_slots.done_gen = mvcc_gc_slots.one_gen ? mvcc_gc_slots.scan_gen : 0;
 }
 
 /* The key clock table of the node is a new table (mmMergeBulkStart()): the scan of the GC starts again on it. */
@@ -18421,6 +18539,10 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
             mvccKeyClockEntry *e = mvccKcFind(d, mvcc_key);
             uint64_t h = e ? mvccKcTerm(e) : 0;
             if (h && e->clock > mvcc_gc.removed) mvcc_gc.removed = e->clock;
+            if (h && mvcc_gc.slot_cutoffs && mvcc_gc_slots.removed) {
+                int slot = mvccComposedKeySlot(mvcc_key);
+                if (e->clock > mvcc_gc_slots.removed[slot]) mvcc_gc_slots.removed[slot] = e->clock;
+            }
             mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0, e ? mvccKcWindow(e) : 0, 0);
             mvccDigestToggle(mvcc_key, h);
         }
@@ -18608,6 +18730,7 @@ static void mvccGcKeyClockStep(int count_only, long long deadline) {
     if (mvcc_gc.clock_cursor == 0 || mvcc_gc.tomb_cutoff < mvcc_gc.scan_cutoff) mvcc_gc.scan_cutoff = mvcc_gc.tomb_cutoff;
     if (mvcc_gc.clock_cursor == 0) mvcc_gc.scan_counted = 0;
     if (count_only) mvcc_gc.scan_counted = 1;
+    mvccGcSlotsScanStep(mvcc_gc.clock_cursor == 0);
     mvcc_gc.clock_cursor = mvccGcScanStep(server.mvcc_key_clock, mvcc_gc.clock_cursor, mvccGcKeyClockScan, &scan, deadline,
                                           NULL, server.mvcc_key_elems);
     mvcc_gc.clock_found += scan.found;
@@ -18616,6 +18739,7 @@ static void mvccGcKeyClockStep(int count_only, long long deadline) {
     mvcc_gc.clock_found = 0;
     mvcc_gc.clock_scans++;
     if (!mvcc_gc.scan_counted && mvcc_gc.scan_cutoff > mvcc_gc.done_cutoff) mvcc_gc.done_cutoff = mvcc_gc.scan_cutoff;
+    if (!mvcc_gc.scan_counted) mvccGcSlotsScanDone();
 }
 
 /* Clear the GC state: multi-master is off, or no cutoff is known. */
@@ -18835,6 +18959,7 @@ int replicationMVCCTombstoneCheck(char **err) {
  * exist go by progress. The other state (element clocks, logs of partial writes, list state) goes only by age: a merge
  * drops the writes of the returning node that are older than the removed state of a key (a counter, a set). */
 void replicationMVCCTombstoneCron(void) {
+    if (server.cluster_enabled && server.multi_master) mvccGcSlotsOwners();
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
         mm_cluster_unknown = 0;
@@ -18870,6 +18995,7 @@ void replicationMVCCTombstoneCron(void) {
     if (cutoff > mm_gc_high) mm_gc_high = cutoff;
     mvcc_gc.age_cutoff = age_cutoff;
     mvcc_gc.slot_cutoffs = mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL;
+    if (mvcc_gc.slot_cutoffs) mvccGcSlotsCutoffs();
     if (mvcc_gc.slot_cutoffs) mmProofGc(mvcc_gc.slot_cutoffs, age_cutoff, cutoff);
     if (server.debug_mm_gc_pause || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     mmFuncGc(cutoff);
@@ -29479,6 +29605,15 @@ static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned cha
         count++;
     }
     return count;
+}
+
+/* The GC state of the common slots of the link to a peer node (mvccGcSlotsState()). Return 0 if there are none, or the map
+ * is not known. */
+static int mmClusterLinkGcState(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *cutoff, uint64_t *removed) {
+    unsigned char slots[CLUSTER_SLOTS / 8];
+    if (!mmClusterLinkSlots(runtime, own, slots)) return 0;
+    mvccGcSlotsState(slots, cutoff, removed);
+    return 1;
 }
 
 /* Cluster mode: the view of this node of the owners of each slot for the epoch digest (mm_epoch.c): for each slot a
@@ -45254,6 +45389,7 @@ void replicationMMUpdateActive(void) {
         serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a %s %s.", active ? "active" : "not active",
                   server.cluster_enabled ? "cluster" : "standalone", active ? "primary" : "replica");
     if (mmClusterProto() && active && mm_cluster_started) {
+        mvccGcSlotsPromoted();
         mmClusterSyncedClear();
         server.mm_restart_repair = 1;
         mm_restart_repair_since = time(NULL);

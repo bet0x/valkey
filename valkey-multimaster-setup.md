@@ -2854,7 +2854,15 @@ Rules and limits:
 7. The convergence check works on each peer link, also with different layouts. The two nodes compare the clock digest
    of their common slots (`digest=` on the `mm_origin_N` line of the peer node). They compare it when they processed
    the same frames with writes into these slots. A tombstone in a common slot stays until each owner of the slot in all
-   clusters can remove it. So the digests stay equal. `gc_cutoff=` is the GC progress clock that the peer node sends.
+   clusters can remove it. `gc_cutoff=` is the GC progress clock that the peer node sends. One owner can remove its
+   tombstones before the other owner, for example when the GC of the other owner stops during the merge of a third node.
+   The state is then `differ` with `gc_settled=0`, not `diverged`, until both owners removed the same tombstones.
+   A peer node of an older version does not send this state on a cluster link. The check of its link then does not wait.
+   A node that gets a slot from another node (a slot migration or a failover) does not know the state of the slot. If the
+   digests of that link are different, the state stays `differ` with `gc_settled=0` until the GC of the two nodes passes
+   that time. After a failover this takes up to `repl-timeout` longer, while the origin of the old primary holds the GC.
+   While another node is away it can take until `mvcc-tombstone-max-age` (with 0 there is no such limit). In that time
+   this check reports no divergence of the link, also not a real one. The epoch check does not use this state.
 
    The RDB keeps the progress values of the check (AUX `mm-slot-applied`). The merges after a restart or a failover
    bring these values. So the state is `match` again without new writes. An atomic slot migration moves the values of

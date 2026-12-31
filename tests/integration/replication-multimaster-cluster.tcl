@@ -2773,6 +2773,143 @@ mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
     }
 } 0
 
+# A0 (R 0) waits for a merge from B0 (R 2), whose RDB is slow. The mesh of B0 is then not closed, and its GC stops, also
+# for the slots of A1 (R 1). A1 removed tombstones up to the clock that B0 sent before.
+mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"} overrides {save {} mvcc-tombstone-max-age 0 mm-divergence-confirm-time 1}} {
+    test "MM cluster: no divergence while the GC of one node stops before the tombstones that the other owner removed" {
+        foreach {a tag} [list 0 [mm_key_in_slot gcw: 100] 1 [mm_key_in_slot gcw: 12000]] {
+            for {set i 0} {$i < 100} {incr i} {R $a SET "{$tag}:$i" v}
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 3] && [R 2 DBSIZE] == 200 && [mm_cluster_no_tombstones 0 3] && [mm_links_digest {1 2 2 1 0 2 2 0} match]
+        } else {
+            fail "the clusters are not equal"
+        }
+        R 2 DEBUG MM-GC-PAUSE 1
+        for {set i 0} {$i < 10} {incr i} {R 1 DEL "{$tag}:$i"}
+        wait_for_condition 100 100 {[R 2 DBSIZE] == 190 && [mm_cluster_no_tombstones 1 1]} else {fail "A1 did not remove its tombstones"}
+        assert_equal 0 [mm_cluster_no_tombstones 2 1]
+
+        R 2 CONFIG SET rdb-key-save-delay 50000
+        R 2 CONFIG SET rreplay-pending-max-entries 5
+        R 0 CONFIG SET requirepass other
+        R 0 CLIENT KILL TYPE normal
+        wait_for_condition 100 50 {[s -2 active_upstream_runtime_links] == 1} else {fail "the link to A0 is up"}
+        set lost [mm_key_in_slot gcw: 100]
+        for {set i 0} {$i < 20} {incr i} {R 2 SET "{$lost}:$i" w}
+        R 0 CONFIG SET requirepass {}
+        wait_for_condition 100 50 {[s -2 mvcc_gc_progress_clock] == 0 && [s 0 mm_repair_queue] == 1} else {fail "the mesh of B0 is closed"}
+        after 1500
+        R 2 DEBUG MM-GC-PAUSE 0
+        after 4000
+        assert_equal 0 [s -2 mvcc_gc_progress_clock]
+        assert_equal 0 [s -2 mvcc_gc_busy]
+        assert_equal 0 [mm_cluster_no_tombstones 2 1]
+        assert_equal {0 0} [list [s -1 mm_divergence_detected] [s -2 mm_divergence_detected]]
+        assert_equal 1 [mm_links_digest {1 2 2 1} differ]
+        assert_equal {0 0} [list [mm_origin_field 1 [mm_origin_id_of 2] gc_settled] [mm_origin_field 2 [mm_origin_id_of 1] gc_settled]]
+        wait_for_condition 300 100 {
+            [mm_cluster_no_tombstones 0 3] && [mm_links_digest {1 2 2 1 0 2 2 0} match] &&
+            [mm_origin_field 1 [mm_origin_id_of 2] gc_settled] == 1 && [mm_origin_field 2 [mm_origin_id_of 1] gc_settled] == 1
+        } else {
+            fail "the nodes are not equal after the merge"
+        }
+        assert_equal {0 0 0} [list [s 0 mm_divergence_detected] [s -1 mm_divergence_detected] [s -2 mm_divergence_detected]]
+    }
+}
+
+# R 2 is the replica of A0 (R 0). The merge of A1 (R 1) from B0 (R 3) waits, so the GC of B0 is stopped. The new primary
+# does not know which tombstones the old primary removed. The origin of the old primary holds the GC up to repl-timeout.
+mm_start_two_clusters 2 1 1 0 {tags {"repl external:skip cluster"} overrides {save {} mvcc-tombstone-max-age 0 mm-divergence-confirm-time 1 repl-timeout 10}} {
+    test "MM cluster: a new primary does not know the GC state of its slots until the GC of the peer node passes the failover" {
+        set tag [mm_key_in_slot gcf: 100]
+        for {set i 0} {$i < 100} {incr i} {R 0 SET "{$tag}:$i" v}
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 3 1] && [R 3 DBSIZE] == 100 && [R 2 DBSIZE] == 100 && [mm_links_digest {0 3 3 0} match]
+        } else {
+            fail "the clusters are not equal"
+        }
+        R 3 DEBUG MM-GC-PAUSE 1
+        for {set i 0} {$i < 10} {incr i} {R 0 DEL "{$tag}:$i"}
+        wait_for_condition 100 100 {[R 3 DBSIZE] == 90 && [mm_cluster_no_tombstones 0 1] && [mm_cluster_no_tombstones 2 1]} else {fail "A0 did not remove its tombstones"}
+
+        R 1 DEBUG MM-REPAIR-PAUSE 1
+        R 3 CONFIG SET rreplay-pending-max-entries 5
+        R 1 CONFIG SET requirepass other
+        R 1 CLIENT KILL TYPE normal
+        wait_for_condition 100 50 {[s -3 active_upstream_runtime_links] == 1} else {fail "the link to A1 is up"}
+        set lost [mm_key_in_slot gcf: 12000]
+        for {set i 0} {$i < 20} {incr i} {R 3 SET "{$lost}:$i" w}
+        R 1 CONFIG SET requirepass {}
+        wait_for_condition 100 50 {[s -3 mvcc_gc_progress_clock] == 0 && [s -1 mm_repair_queue] == 1} else {fail "the mesh of B0 is closed"}
+        after 1500
+        R 3 DEBUG MM-GC-PAUSE 0
+        R 2 CLUSTER FAILOVER
+        wait_for_condition 200 100 {
+            [s -2 multi_master] == 1 && [mm_cluster_merges_done 2 2] && [mm_links_digest {2 3 3 2} match]
+        } else {
+            fail "the merges after the failover did not complete"
+        }
+        assert_equal 0 [s -3 mvcc_gc_progress_clock]
+        assert_equal {0 0} [list [mm_origin_field 2 [mm_origin_id_of 3] gc_settled] [mm_origin_field 3 [mm_origin_id_of 2] gc_settled]]
+        assert_equal {0 0} [list [s -2 mm_divergence_detected] [s -3 mm_divergence_detected]]
+        R 1 DEBUG MM-REPAIR-PAUSE 0
+        wait_for_condition 600 100 {
+            [mm_cluster_no_tombstones 1 3] && [mm_links_digest {1 3 3 1 2 3 3 2} match] &&
+            [mm_origin_field 2 [mm_origin_id_of 3] gc_settled] == 1 && [mm_origin_field 3 [mm_origin_id_of 2] gc_settled] == 1
+        } else {
+            fail "the GC does not go on after the merge of A1"
+        }
+        assert_equal {0 0 0} [list [s -1 mm_divergence_detected] [s -2 mm_divergence_detected] [s -3 mm_divergence_detected]]
+    }
+}
+
+# The merge of A1 (R 1) from B0 (R 2) waits, so the GC of A1 has no cutoff while a slot goes to A0 (R 0) and comes back.
+mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"} overrides {save {} mvcc-tombstone-max-age 0 mm-divergence-confirm-time 1}} {
+    test "MM cluster: a slot that leaves and comes back while the GC has no cutoff has an unknown GC state" {
+        set slot 12000
+        set tag [mm_key_in_slot gco: $slot]
+        for {set i 0} {$i < 20} {incr i} {R 1 SET "{$tag}:$i" v}
+        for {set i 0} {$i < 10} {incr i} {R 1 DEL "{$tag}:$i"}
+        set a1 [mm_origin_id_of 1]
+        set b0 [mm_origin_id_of 2]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 3] && [R 2 DBSIZE] == 10 && [mm_cluster_no_tombstones 0 3] && [mm_links_digest {1 2 2 1} match] &&
+            [mm_origin_field 1 $b0 gc_settled] == 1 && [mm_origin_field 2 $a1 gc_settled] == 1
+        } else {
+            fail "the GC did not remove the tombstones"
+        }
+
+        R 1 DEBUG MM-REPAIR-PAUSE 1
+        R 2 CONFIG SET rreplay-pending-max-entries 5
+        R 1 CONFIG SET requirepass other
+        R 1 CLIENT KILL TYPE normal
+        wait_for_condition 100 50 {[s -2 active_upstream_runtime_links] == 1} else {fail "the link to A1 is up"}
+        for {set i 0} {$i < 20} {incr i} {R 2 SET "{$tag}:$i" w}
+        R 1 CONFIG SET requirepass {}
+        wait_for_condition 100 50 {[s -1 mvcc_gc_progress_clock] == 0 && [s -1 mm_repair_queue] == 1} else {fail "the mesh of A1 is closed"}
+        after 1500
+        assert_equal {1 1} [list [mm_origin_field 1 $b0 gc_settled] [mm_origin_field 2 $a1 gc_settled]]
+        foreach {from to} {1 0 0 1} {
+            R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
+            mm_wait_migration_state $from $slot success
+            wait_for_condition 100 50 {[mm_slot_taken $to $slot [srv -$to port] {0 1}]} else {fail "R$to does not have the slot"}
+            after 1500
+        }
+        assert_equal 0 [s -1 mvcc_gc_progress_clock]
+        after 2000
+        assert_equal {0 0} [list [mm_origin_field 1 $b0 gc_settled] [mm_origin_field 2 $a1 gc_settled]]
+        R 1 DEBUG MM-REPAIR-PAUSE 0
+        wait_for_condition 600 100 {
+            [mm_cluster_no_tombstones 0 3] && [mm_links_digest {0 2 2 0 1 2 2 1} match] &&
+            [mm_origin_field 1 $b0 gc_settled] == 1 && [mm_origin_field 2 $a1 gc_settled] == 1
+        } else {
+            fail "the GC does not go on after the merge of A1"
+        }
+        assert_equal {0 0 0} [list [s 0 mm_divergence_detected] [s -1 mm_divergence_detected] [s -2 mm_divergence_detected]]
+    }
+}
+
 # Two clusters of a primary and a replica each (A: R0 and R1, B: R2 and R3): the convergence check after a restart and after a merge, without new writes.
 # A restart after a shutdown save does no merge: the progress values of the check come from the own RDB.
 mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
