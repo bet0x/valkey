@@ -1441,6 +1441,7 @@ typedef struct ClientReplicationData {
     off_t repldbsize;                        /* Replication DB file size. */
     sds replpreamble;                        /* Replication DB preamble. */
     struct mmSyncFile *mm_sync_file;         /* The growing file of the full sync of this replica (mm_sync_file.c), or NULL. */
+    int mm_sync_before_merge;                /* 1 if a merge with changes ended the history of the RDB that this replica gets: no stream after it. */
     size_t mm_sync_file_refused;             /* The length of the last write from it that the link did not take, or 0. */
     long long read_reploff;                  /* Read replication offset if this is a primary. */
     long long reploff;                       /* Applied replication offset if this is a primary. */
@@ -2991,6 +2992,7 @@ struct valkeyServer {
     unsigned long long mm_sync_file_no_space;                    /* Full syncs that used fork because the disk had too little free space for the file. */
     unsigned long long mm_sync_file_failed;                      /* Full syncs without a fork that stopped with an error. */
     unsigned long long mm_sync_file_disk_full;                   /* Of mm_sync_file_failed: the disk became full. */
+    unsigned long long mm_merge_kept_syncs;                      /* Full syncs to multi-master peers that a merge with changes of this node did not stop. */
     unsigned long long mm_merge_dropped_syncs;                   /* Replicas whose full sync a merge with changes of this node stopped. */
     int mm_sync_use_fork;                                        /* The next full sync uses fork: the last one without a fork failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */

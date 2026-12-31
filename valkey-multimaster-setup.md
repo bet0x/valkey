@@ -963,6 +963,9 @@ Other fields (not a complete list):
   `mm_sync_file_disk_full`: the full syncs of this node without a fork, by a temporary file (see "A node can save without
   a fork")
 - `mm_merge_dropped_syncs`: replicas whose full sync stopped because a merge changed the data of this node. They sync again.
+  If it grows, see "A plain replica does not end its full sync" below the notes about full syncs.
+- `mm_merge_kept_syncs`: full syncs to other multi-master nodes that continued through such a merge. The node gets the data
+  from before the merge, and then the merged data with a second sync.
 - `mm_merge_not_in_aof_sec`: seconds since the first merge with changes that the AOF does not have yet, or -1. A merge
   puts its changes in the AOF with an AOF rewrite, so a value of 0 or more is normal until that rewrite ends. If the
   value grows and `aof_last_bgrewrite_status` is `err`, the rewrite fails: see the AOF notes below.
@@ -2612,8 +2615,23 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       the EOF capability. So plan the memory for a fork if one of them can occur. `INFO multimaster`: `mm_sync_files` (full syncs without a fork),
       `mm_sync_files_open` and `mm_sync_files_bytes` (now), `mm_sync_file_no_space`, `mm_sync_file_failed` and, of these,
       `mm_sync_file_disk_full`. A file size limit of the process (`ulimit -f`) is a write error of the save, and the node goes on.
-      `mm_merge_dropped_syncs` counts the replicas whose full sync a merge of this node
-      stopped, because the merge changed the data: they sync again.
+    - A merge that changes the data of the node does not stop a full sync that the node gives to another multi-master node
+      (`mm_merge_kept_syncs`). That node gets the data from before the merge, and then the merged data with a second sync.
+      In most cases the second sync has only the keys that the node does not have. It has all keys if the node does not know one of
+      the origins yet (`mm_merge_filter_refused`). The merge does not wait for the full sync. While a fork child sends to a slow
+      node, an AOF rewrite and the next full sync wait for the child, as in Valkey without multi-master. These full syncs
+      still stop (`mm_merge_dropped_syncs`) and start again: to a plain replica, to a node that merges from this node but
+      is not an upstream of it, with `multi-master-no-forward yes` for a node that merges and keeps its primary, with replies that wait for the AOF
+      while the save runs, and from a fork child if the node loads a large RDB and the host does not have the memory for both.
+    - A plain replica does not end its full sync. What you see: the replica has `master_link_status:down` for a long time or
+      again and again, and on its primary `mm_merge_dropped_syncs`, `mm_merge_replid_changes` and `sync_full` grow together. The cause: each
+      merge that changes the data of the primary stops the full sync to a plain replica, and an online plain
+      replica does a full sync again. If a full sync takes longer than the time between two such merges, the replica gets no
+      data until the merges stop. What to do: make merges rare. A merge repairs a link that lost frames, so give the queues and the
+      backlog the space for the longest outage of a link: a larger `rreplay-pending-max-memory` and `rreplay-pending-max-entries` (the lower
+      limit counts) and a larger `repl-backlog-size`, on each multi-master node. Look for a link that goes up
+      and down (`replay_pending_dropped` of the upstream lines in `INFO multimaster`). To add a plain replica, wait until
+      `mm_merge_replid_changes` of its primary is constant.
     - A full sync without a fork takes longer: in a test with 1.6 GB of data, 6.5 to 10 s, and with a fork 4 s. The longest PING of
       the node was 13 to 32 ms, and with a fork 55 to 80 ms.
     - The writes of the clients during a full sync go to the output buffer of the peer. At 3/4 of the limit the node holds

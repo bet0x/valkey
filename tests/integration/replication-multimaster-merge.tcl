@@ -2485,6 +2485,150 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# S merges changes while it gives a slow full sync to R. The sync continues with the data before the merge, and then R gets
+# the merged data: a new key is there, and a key that the merge deleted does not come back. S gets a large RDB from its new
+# primary P, so the merge keeps the RDB child only because R uses it.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+    set S [srv -2 client]
+    set P [srv -1 client]
+    set R [srv 0 client]
+    set h [srv 0 host]
+
+    test {MM merge: the full sync of a peer continues through a merge of the sender, then the peer gets the merged data} {
+        $S set gone s
+        $S eval {for i=0,499 do server.call('set','old:'..i,'v'..i) end} 0
+        after 10
+        $P set gone p
+        $P del gone
+        $P config set rdbcompression no
+        $P eval {for i=0,1999 do server.call('set','new:'..i,string.rep('n',1000)) end} 0
+        $S config set rdb-key-save-delay 20000
+        $R replicaof add $h [srv -2 port]
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1} else {fail "S did not start the full sync"}
+        $S replicaof add $h [srv -1 port]
+        wait_for_condition 100 80 {[$S dbsize] == 2500 && [status $S mm_merge_in_progress] == 0} else {fail "S did not merge from P"}
+        assert_equal 0 [$S exists gone]
+        assert_equal 0 [status $S mm_merge_dropped_syncs]
+        assert_equal 1 [status $S mm_merge_kept_syncs]
+        assert_equal 1 [status $S mm_merge_kept_rdb_children]
+        assert_equal 1 [status $S rdb_bgsave_in_progress]
+        $S config set rdb-key-save-delay 0
+        wait_for_log_messages -2 {"*loaded the data before the last merge*"} 0 300 100
+        wait_for_condition 300 100 {[$R dbsize] == 2500 && [status $R master_link_status] eq {up}} else {fail "R did not get the merged data"}
+        assert_equal 0 [$R exists gone]
+        assert_equal v499 [$R get old:499]
+        wait_for_digest_match [list $S $P $R]
+    }
+}
+}
+}
+
+# The RDB of the full sync to R goes to the disk of S, and S merges from P while the child writes it. C asks S for a full
+# sync then. It must not use that RDB: it would get the replication ID after the merge with the data before it. R and C
+# send no data covers, because the RDB for a node with covers never goes to the disk.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync no repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync no repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync no repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync no repl-diskless-load disabled}} {
+    set S [srv -3 client]
+    set P [srv -2 client]
+    set R [srv -1 client]
+    set C [srv 0 client]
+    set h [srv 0 host]
+
+    test {MM merge: a new node does not get the RDB from before a merge that the sender keeps for another node} {
+        $S set gone s
+        $S eval {for i=0,499 do server.call('set','old:'..i,'v'..i) end} 0
+        after 10
+        $P set gone p
+        $P del gone
+        $P set new:0 n
+        foreach n [list $R $C] {$n debug mm-merge-cover-off 1}
+        $S config set rdb-key-save-delay 20000
+        $R replicaof add $h [srv -3 port]
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1} else {fail "S did not start the full sync"}
+        $S replicaof add $h [srv -2 port]
+        wait_for_condition 100 80 {[$S exists new:0] == 1 && [status $S mm_merge_in_progress] == 0} else {fail "S did not merge from P"}
+        assert_equal 1 [status $S mm_merge_kept_syncs]
+        assert_equal 1 [status $S rdb_bgsave_in_progress]
+        $C replicaof add $h [srv -3 port]
+        wait_for_log_messages -3 {"*Can't attach the replica to the current BGSAVE*"} 0 100 50
+        $S config set rdb-key-save-delay 0
+        foreach n [list $C $R] {
+            wait_for_condition 300 100 {[status $n master_link_status] eq {up} && [$n dbsize] == 501 && [$n exists new:0] == 1} else {
+                fail "a node did not get the merged data: [$n dbsize]"
+            }
+            assert_equal 0 [$n exists gone]
+        }
+        wait_for_digest_match [list $S $P $R $C]
+    }
+}
+}
+}
+}
+
+# The same for a merge session: R has the primary X and merges from S. P has the primary Y and loses frames to S, so S
+# merges from P.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set S [srv -4 client]
+    set P [srv -3 client]
+    set Y [srv -2 client]
+    set X [srv -1 client]
+    set R [srv 0 client]
+    set h [srv 0 host]
+    set sp [srv -4 port]
+
+    test {MM merge: a merge session of a peer continues through a merge of the sender, then the peer gets the merged data} {
+        $S set gone s
+        $S eval {for i=0,499 do server.call('set','old:'..i,'v'..i) end} 0
+        $P replicaof add $h [srv -2 port]
+        wait_for_condition 100 100 {[status $P master_link_status] eq {up}} else {fail "P did not connect to Y"}
+        $P replicaof add $h $sp
+        $R replicaof add $h [srv -1 port]
+        wait_for_condition 100 100 {[status $P active_upstream_runtime_links] == 2 && [status $R master_link_status] eq {up}} else {
+            fail "P and R did not connect"
+        }
+        $P set known p
+        wait_for_condition 100 50 {[$S get known] eq {p} && [status $S rdb_bgsave_in_progress] == 0} else {fail "S did not get the write of P"}
+        $S config set rdb-key-save-delay 40000
+        $R replicaof add $h $sp
+        $S replicaof add $h [srv 0 port]
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1 && [status $S master_link_status] eq {up} && [status $S active_upstream_runtime_links] == 1} else {
+            fail "S did not start the merge session of R"
+        }
+        $P config set rreplay-pending-max-entries 5
+        $S config set requirepass keptpass
+        $S client kill type normal skipme yes
+        set dropped [mm_upstream_line_field $P $h $sp replay_pending_dropped]
+        $P set gone p
+        $P del gone
+        for {set k 0} {$k < 50} {incr k} {$P set new:$k n$k}
+        mm_wait_lost_frames $P $h $sp $dropped
+        $S config set requirepass ""
+        wait_for_condition 100 80 {[$S get new:0] eq {n0} && [status $S mm_merge_in_progress] == 0} else {fail "S did not merge from P"}
+        assert_equal 0 [$S exists gone]
+        assert_equal 0 [status $S mm_merge_dropped_syncs]
+        assert_equal 1 [status $S mm_merge_kept_syncs]
+        assert_equal 1 [status $S rdb_bgsave_in_progress]
+        $S config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[$R dbsize] == 551 && [$R get new:49] eq {n49} && [$R exists gone] == 0} else {fail "R did not get the merged data"}
+        assert_equal v499 [$R get old:499]
+        assert_equal [srv -1 port] [status $R master_port]
+        assert_morethan [status $R mm_merge_filtered_skipped] 400
+        wait_for_digest_match [list $S $R]
+    }
+}
+}
+}
+}
+}
+
 # A full sync with merge of many keys into a node without data, with slow merge steps (multi-master-merge-step-delay):
 # the load of the key clocks (AUX) and the steps after the load take seconds. A client writes new keys and keys of the
 # peer RDB during the whole merge: no write waits for a phase of the merge, and LWW keeps each client write. The keys
