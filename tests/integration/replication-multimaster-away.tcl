@@ -848,7 +848,7 @@ proc mma_heal_first {net first A P} {
 # P writes n1 during the cut, then A deletes the key and writes it again with a1. In the keys *:later P writes n2 after that. The
 # GC of both nodes removes all these clocks. A never had n1, so it must stay on both nodes in each order of the merges, also
 # with a repair. A list keeps the clock of the delete, so its n1 is a deleted element. Keys incr: f has a partial write of P in
-# place of n1.
+# place of n1. The cut waits for the GC of the first writes: else the log of P keeps the clocks of f and g during the cut.
 if {[mm_net_supported]} {
 foreach {first repair} {1 no 0 no 1 yes} {
 mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair $repair] {
@@ -877,7 +877,7 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             }
             $P config set mvcc-tombstone-max-age 2
             wait_for_condition 100 100 {[status $P mvcc_element_clocks] <= 2} else {fail "[status $P mvcc_element_clocks] element clocks"}
-        }
+        } {mma_wait_settled [list $A $P]}
         mma_heal_first $net $first $A $P
         wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
         after 5000
