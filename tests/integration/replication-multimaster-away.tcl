@@ -1234,6 +1234,53 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         foreach n $nodes {$n debug mm-tombstone-check}
     }
 }
+
+# P loses the DEL and its own newer partial write in a crash: it saved its RDB before the DEL came. The partial write made
+# the key again on A, and the GC of A removed the tombstone, so the key has no clock there. The old value of P must not win.
+foreach first {P A} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    test "MM away: a deleted key that a partial write made again does not get its old value from a node that lost the DEL in a crash, node $first merges first" {
+        lassign $nodes A P
+        $P config set rreplay-pending-max-entries 10000
+        $A set str 5
+        $A hset hash f 5 g 5
+        $A zadd zset 5 f 5 g
+        mma_wait_settled $nodes
+        mm_net_cut $net {0} {1} drop
+        $A del str hash zset
+        after 20
+        $P incr str
+        $P hincrby hash f 1
+        $P zincrby zset 1 f
+        $P save
+        mm_net_heal $net
+        wait_for_condition 200 100 {[lsort -unique [lmap n $nodes {list [$n get str] [$n hgetall hash] [$n zrange zset 0 -1 withscores]}]] eq {{1 {f 1} {f 1}}}} else {
+            fail "no convergence before the crash"
+        }
+        # The DEL leaves the queue and the backlog of A.
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {$A set pad $pad}
+        wait_for_condition 200 100 {[status $A mvcc_tombstones] == 0 && [status $A mm_ops_entries] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        assert_match {*clock 0 *} [$A multimaster keyinfo str]
+        $P config rewrite
+        mm_net_cut $net {0} {1} reject
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set P [srv 0 client]
+        set nodes [list $A $P]
+        mm_net_control [lindex $net [expr {$first eq {P} ? 0 : 1}]] "heal *"
+        after 4000
+        mm_net_heal $net
+        wait_for_condition 300 100 {[status $P mm_restart_repair] == 0 && [status $P mm_mesh_closed] == 1 && [status $A mm_mesh_closed] == 1} else {fail "no repair after the restart"}
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence: [lmap n $nodes {$n get str}]"}
+        after 3000
+        foreach n $nodes {
+            assert_equal {1 {f 1} {f 1}} [list [$n get str] [$n hgetall hash] [$n zrange zset 0 -1 withscores]]
+            $n debug mm-tombstone-check
+        }
+    }
+}
+}
 }
 }
 

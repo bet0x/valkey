@@ -13587,6 +13587,7 @@ struct mvccKeyElems;
 static int mmPartialHad(int in, sds mk, const struct mvccKeyElems *e, sds name, uint64_t base, uint64_t held);
 static int mmPartialHeldPlain(int in, sds mk, uint64_t since);
 static void mvccMergeNoteOwnMark(sds mk);
+static int mmAwayWasDeleted(int in, sds mk, uint64_t ts, const char *tie_break);
 static int mmPartialThirdNode(void);
 static uint64_t mmAwayOpsOf(const mmAwaySide *side, sds mk);
 static void mvccMergeHeldEnd(const char *peer);
@@ -23108,6 +23109,8 @@ static mvccClock mvccMergeExactReset(const mvccKeyElems *e) {
  * the key has a partial write that is older than the new reset clock (exact), each element gets its clock as its element
  * clock, and the reset clock goes back to its value before the GC, so that mmOpsMergeEnd() applies the entry on the
  * overwrite. The record stays for the removed elements (mvccAgesJoin()). Both nodes do the same.
+ * If only one side has a key clock (made_again), an element that both sides have can be a value that the other side
+ * deleted before a partial write made the key again (mvccMergeMadeAgain()): the other side then gives the element.
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
@@ -23181,6 +23184,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         sdsfree(mk);
     }
 
+    int made_again = !ops || away_mk == NULL || peer == NULL || local == NULL || local_since || peer_since ? 0 : (peer_ts == 0) - (mvccGetOwnKeyClock(dbid, keyobj) == 0);
     sds partial_mk = ops && (local_since || peer_since) ? mvccComposeKey(dbid, keyobj) : NULL;
     int local_held = partial_mk && mmPartialHeldPlain(0, partial_mk, local_since), peer_held = partial_mk && mmPartialHeldPlain(1, partial_mk, peer_since);
     int flushed = partial_mk && peer && local == NULL && local_since == 0 && mvccGetOwnKeyClock(dbid, keyobj) == 0 &&
@@ -23219,6 +23223,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (side) peer_wins = side > 0;
             if (flushed && pp.has) peer_wins = 1;
         }
+        if (made_again && (made_again > 0 ? pc->ts == 0 && lc->ts : lc->ts == 0 && pc->ts) && mvccHasElement(peer, name) && mvccHasElement(local, name) &&
+            (made_again > 0 ? mmAwayWasDeleted(0, away_mk, lc->ts, lc->tie_break) : mmAwayWasDeleted(1, away_mk, pc->ts, pc->tie_break)))
+            peer_wins = made_again > 0;
         if (ops && !complete && (pe_de || clocks) && !mvccHasElement(peer, name) && mvccAgesNewer(le, name, pc->ts) && mvccHasElement(local, name))
             peer_wins = 0;
         else if (ops && !complete && (le_de || clocks) && !mvccHasElement(local, name) && mvccAgesNewer(pe, name, lc->ts) && mvccHasElement(peer, name))
@@ -24053,6 +24060,21 @@ static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const 
     return floor > 0;
 }
 
+/* Both sides of a merge have the key mk, and only one has a key clock. A partial write does not set the key clock, so the
+ * side without a clock can have deleted the key, and a newer partial write made it again; the GC then removed the
+ * tombstone. A node that lost the delete (a crash after its last save) still has the old value with its clock. Return 1 if
+ * the old value is on this node, -1 if it is on the peer, 0 if it is not proved that the other side deleted it
+ * (mmAwayWasDeleted()). The side without the clock then gives the value, and the key gets the old clock on both nodes. The
+ * partial writes in the logs apply on it as in each merge. */
+static int mvccMergeMadeAgain(int dbid, robj *keyobj, sds mk, const rdbSaveInfo *rsi) {
+    if (dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) == NULL || mvccPartialGet(mk) || mvccPeerPartialGet(rsi, mk)) return 0;
+    uint64_t local = mvccGetOwnKeyClock(dbid, keyobj), peer = rdbInfoMVCCKeyClock(rsi, mk);
+    if ((local == 0) == (peer == 0)) return 0;
+    mvccTieBuf buf;
+    if (peer == 0) return mmAwayWasDeleted(0, mk, local, mvccGetKeyTieBreak(dbid, keyobj, &buf));
+    return -mmAwayWasDeleted(1, mk, peer, rdbInfoMVCCKeyTieBreak(rsi, mk, &buf));
+}
+
 /* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
  * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
  * If both sides have the key and the value clocks are equal (no clock, or a divergence), the side with the higher GC
@@ -24060,11 +24082,17 @@ static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const 
  * nodes keep the same value, and the TTL goes with the value if the TTL clocks are equal too.
  * A key without a key clock has the flush clock of its side (mvccPeerFlushClock()) in the compare.
  * If one side can lack older writes of the key (mvccMergePartialSide()), the other side gives the value.
+ * If the clock of one side is of a value that the other side deleted (mvccMergeMadeAgain()), the other side gives it.
  * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. The key object is on the heap:
  * the delete of the local key can give it to code that takes a reference (a client blocked on the key). */
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
     robj *keyobj = createStringObject(key, sdslen(key));
     sds mvcc_key = mvccComposeKey(db->id, keyobj);
+    int again = mvccMergeMadeAgain(db->id, keyobj, mvcc_key, rsi);
+    if (again < 0) {
+        mvccTieBuf again_buf;
+        mvccSetKeyClockAndTieBreak(db->id, keyobj, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &again_buf));
+    }
     mvccClock pv, pm, lv, lm;
     mvccTieBuf peer_buf, local_buf;
     long long pexp, lexp, preg, lreg;
@@ -24074,15 +24102,22 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, &lm, lreg, 1);
     mvccTtlSideInit(&ps, pe, &pm, preg, 0);
-    int unclocked = pv.ts == 0 && pm.ts == 0;
+    int unclocked = pv.ts == 0 && pm.ts == 0 && !again;
     if (unclocked) pv.ts = pm.ts = mvccPeerFlushClock(rsi, db->id, key);
+    char *again_tb = again > 0 && lv.tie_break ? zstrdup(lv.tie_break) : NULL;
+    if (again > 0) {
+        pv = (mvccClock){lv.ts, again_tb};
+        pm = lm;
+    }
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
     mvccClock fold = {0, NULL};
     int side = mvccMergePartialSide(db->id, keyobj, rsi, pv.ts, lv.ts, local != NULL,
                                     local != NULL && local->type == OBJ_STRING && val->type == OBJ_STRING && equalStringObjects(local, val));
-    if (side) {
+    if (again) {
+        value_peer = ttl_peer = again > 0;
+    } else if (side) {
         value_peer = side > 0;
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     } else if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
@@ -24109,6 +24144,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
         mvccTtlSideFree(&ls);
         if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, 0, 1);
         zfree(fold.tie_break);
+        zfree(again_tb);
         decrRefCount(keyobj);
         return 0;
     }
@@ -24125,6 +24161,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccMergeTakePeerValue(db->id, keyobj, pe, 0, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1, &ls, &ps);
     mvccTtlSideFree(&ls);
     zfree(mtb);
+    zfree(again_tb);
     mvccMergeTakePeerList(db->id, keyobj, val, rsi);
     if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, local == NULL, 1);
     zfree(fold.tie_break);
@@ -44137,6 +44174,13 @@ static int mmPartialHadClock(const mmAwaySide *side, sds mk, uint64_t ts, const 
     memcpy(origin, tie_break, CONFIG_RUN_ID_SIZE);
     origin[CONFIG_RUN_ID_SIZE] = '\0';
     return mmPartialHadOne(side, mk, ts, origin) > 0;
+}
+
+/* A write of the key mk with the clock (ts, tie_break) is in the data of one node of the merge, the peer with in, and the
+ * other node has the key or the element without a clock. Return 1 if the other node had that write and each partial write
+ * of the key without a log: it deleted the key after the write. A key that it lost without a delete is in a gap. */
+static int mmAwayWasDeleted(int in, sds mk, uint64_t ts, const char *tie_break) {
+    return mmPartialHad(in, mk, NULL, NULL, 0, 0) > 0 && mmPartialHadClock(in ? &mm_away.in : &mm_away.out, mk, ts, tie_break);
 }
 
 /* Return 1 if the entry e (NULL: none) of a key without a key clock has only the record of partial writes. */
