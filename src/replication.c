@@ -14692,12 +14692,13 @@ static void mmMergeTouchedAddDict(dict *d) {
 }
 
 /* At the start of a merge: return 1 if the keys with local state are few (MM_MERGE_LOCAL_KNOWN_MAX entries at most in
- * the keys, key clocks, tie-breaks and element entries, no list state, no log of partial writes, no flush clock, not
+ * the keys, key clocks, tie-breaks and element entries, no list state, no log of partial writes (also none that
+ * mmOpsMergeBegin() took: its key can be missing now, and the peer value is not the only one), no flush clock, not
  * in cluster mode), for example on a node that starts without data before its first full sync. Their composed keys
  * then go to mm_merge_touched, with the keys that clients write during the merge (mmMergeNoteTouched()), and the merge
  * looks up the local state of a peer key only if it is there (mvccMergeNoLocalState()). */
 static int mvccMergeLocalKnown(void) {
-    if (server.cluster_enabled || mmListStateCount() != 0 || mmOpsKeyCount() != 0) return 0;
+    if (server.cluster_enabled || mmListStateCount() != 0 || mmOpsKeyCount() != 0 || mmOpsMergeKeyCount() != 0) return 0;
     unsigned long long total = replicationMMKeyClockCount(server.mvcc_key_clock) +
                                replicationMMKeyTieBreakCount(server.mvcc_key_clock) +
                                (server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0) + (mvcc_partial ? dictSize(mvcc_partial) : 0);

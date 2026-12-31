@@ -1141,6 +1141,61 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
 }
 }
 
+# During an outage A deletes strings, and then P does a partial write on its old value of each one (1 + 5). The GC removes the
+# partial writes from the log of P and the tombstones of A. After the heal the partial writes make the keys again on A: 5.
+proc mma_strings_made_again {A P net} {
+    set keys {}
+    foreach {op cmd} {del {$A del $k} unlink {$A unlink $k} expire {$A pexpire $k 1} getdel {$A getdel $k}} {
+        foreach i {1 2 3} {
+            lappend keys $op:$i
+            set cmds($op:$i) $cmd
+            $A set $op:$i 1
+        }
+    }
+    wait_for_condition 100 100 {[mma_equal [list $A $P]]} else {fail "no convergence before the cut"}
+    mma_wait_covered [list $A $P]
+    mm_net_cut $net {1} {0} reject
+    wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+    foreach k $keys {eval $cmds($k)}
+    after 50
+    foreach k $keys {$P incrby $k 5}
+    foreach n [list $A $P] {$n config set mvcc-tombstone-max-age 2}
+    wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
+        fail "[status $P mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
+    }
+    foreach n [list $A $P] {$n config set mvcc-tombstone-max-age 86400}
+    return $keys
+}
+
+proc mma_wrong_strings {names keys} {
+    set bad {}
+    foreach {name n} $names {foreach k $keys {
+        set v [$n get $k]
+        if {$v ne {5}} {lappend bad "$name $k $v"}
+    }}
+    return $bad
+}
+
+# A has few keys, no flush clock and no list. Its keys exist only through their logs, which the merge takes away at its start: A
+# must not take the old value of P (6) as for a key without local state. The digests would then be equal, so no repair follows. The
+# third node, which A does not see during the outage, makes the GC of A keep the logs.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
+    lassign $nodes A P
+    [srv [expr {-$size}] client] replicaof {*}[mm_net_addr $net 1]
+    test "MM away: a merge into a node with few keys compares a key that only its log of partial writes has" {
+        set keys [mma_strings_made_again $A $P $net]
+        $A config set mm-divergence-repair no
+        mm_net_heal $net
+        wait_for_condition 300 100 {[count_log_message -1 "MM merge from peer .* completed"] > 0} else {fail "no merge of A"}
+        assert_equal {} [mma_wrong_strings [list A $A] $keys]
+        assert_equal 1 [count_log_message -1 "MM merge: applied 12 partial writes"]
+    }
+}
+}
+}
+
 # The same with a fixed order: both nodes have all frames, and no log has a partial write any more. P has the elements from
 # before the delete, and the record of its GC has a partial write that is newer than the delete. A had all writes, so A gives
 # the elements. A merges first: a node that starts to repair makes the other node merge. The GC of A goes on until its log

@@ -6287,6 +6287,11 @@ int mmOpsMergeHasLog(sds mk) {
     return mmo.merge != NULL && dictFind(mmo.merge, mk) != NULL;
 }
 
+/* The number of keys with kept entries of the current merge (mmOpsMergeBegin()). */
+unsigned long mmOpsMergeKeyCount(void) {
+    return mmo.merge ? dictSize(mmo.merge) : 0;
+}
+
 /* mmOpsMergeHasLog() with the database and the name of the key. */
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
     if (mmo.merge == NULL) return 0;

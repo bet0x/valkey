@@ -116,6 +116,7 @@ int mmOpsBitfieldSpan(struct serverObject **in, int inc, uint64_t *lo, uint64_t 
 void mmOpsDropState(const char *mvcc_key, size_t len);
 int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
 unsigned long mmOpsKeyCount(void);
+unsigned long mmOpsMergeKeyCount(void);
 
 void mmOpsMergeBegin(void);
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len, uint64_t floor);
