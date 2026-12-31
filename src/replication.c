@@ -17123,8 +17123,8 @@ static void mmMissingUpTo(uint64_t clock);
  * not make a key, so the peer has each of its keys that is missing here. If this node has no tombstone of the key, it
  * lost the key without a delete: the write raises the clock of the key on the peer, but the missing key still proves no
  * delete. Only on a node that ever lost a key (mvcc_removed_clock): else the remove of an element came before its add, and
- * the peer can have no key too. A stamp of the write (mvccStampCommandKeys()) gives the missing key the same clock, which then is no delete
- * too (mvccPartialGet()). */
+ * the peer can have no key too. A stamp of the write (mvccStampCommandKeys()) gives the missing key the same clock, which
+ * then is no delete too (mvccPartialGet()). */
 static void mvccNoteWriteOfMissing(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (!server.active_replica || !server.multi_master || ts == 0 || dbid < 0 || mvccIsKeyDeleteCommand(cmd)) return;
     if (mvcc_removed_clock == 0) return;
@@ -18711,6 +18711,48 @@ uint64_t replicationMMKeyClockWindowClock(sds mk) {
     return e->clock;
 }
 
+static uint64_t mvccLimitCutoffNow(void);
+
+/* Return 1 if the GC by age (mvcc-tombstone-max-age) keeps the tombstone with the clock ts of the missing key mk, and its
+ * element entry: a peer can lack the delete (its clock is newer than the progress of all nodes), so a write that is older
+ * than the delete can still come, in a frame or in a merge. Without the tombstone it makes the key again. The tombstones
+ * then use at most mvcc-tombstone-max-memory, or MVCC_AGES_MAX_BYTES. What the memory limit removes goes. A key that this
+ * node removed without a delete has no tombstone. A node without peers keeps none. */
+static int mvccGcHoldsTomb(sds mk, uint64_t ts) {
+    if (!server.mm_hold_tombstones || ts <= mvcc_ages.safe || ts <= server.mvcc_gc_progress_clock || ts < mvccLimitCutoffNow()) return 0;
+    if (!mvcc_ages.safe && !(server.upstream_runtime && listLength(server.upstream_runtime))) return 0;
+    unsigned long long tombs, elems = 0, ages = 0, count;
+    replicationMVCCTombstones(&count, &tombs);
+    if (server.mvcc_tombstone_max_memory) {
+        replicationMVCCElemState(&count, &elems);
+        replicationMVCCAges(&count, &ages, &count);
+    }
+    if (tombs + elems + ages > (server.mvcc_tombstone_max_memory ? server.mvcc_tombstone_max_memory : MVCC_AGES_MAX_BYTES)) return 0;
+    return mvccPartialGet(mk) == 0;
+}
+
+/* mvccGcHoldsTomb() of the missing key mk: its list state stays with its tombstone. Without it, the clock of a pop that
+ * emptied the list is a write of the full key for a later frame. */
+int replicationMMHoldsTombstone(sds mk) {
+    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mk);
+    return e && mvccGcHoldsTomb(mk, e->clock);
+}
+
+/* The GC keeps the key clock ts of mk, which is below its cutoff, so its scan is not done up to ts (mmDigestGcSettled()): a
+ * peer can have removed this clock, and the digests are then different with equal data. The done cutoff also goes down: a
+ * late delete can make a tombstone below it. In cluster mode the same for the slot of mk. The next scan sets the cutoffs of
+ * the slots again, also if they did not change (mvccGcSlotsScanStep()): the hold can have ended. */
+static void mvccGcKeyClockHeld(sds mk, uint64_t ts) {
+    if (ts < mvcc_gc.scan_cutoff) mvcc_gc.scan_cutoff = ts;
+    if (ts < mvcc_gc.done_cutoff) mvcc_gc.done_cutoff = ts;
+    if (mvcc_gc.slot_cutoffs == NULL || mvcc_gc_slots.low == NULL) return;
+    int slot = mvccComposedKeySlot(mk);
+    if (ts < mvcc_gc_slots.low[slot]) mvcc_gc_slots.low[slot] = ts;
+    if (ts < mvcc_gc_slots.done[slot]) mvcc_gc_slots.done[slot] = ts;
+    mvcc_gc_slots.one_gen = 0;
+    mvcc_gc_slots.done_gen = 0;
+}
+
 static void mvccGcKeyClockScan(void *privdata, void *entry) {
     const mvccKeyClockEntry *e = entry;
     mvccGcScan *gc = privdata;
@@ -18725,6 +18767,10 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
     if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || e->clock >= gc->cutoff
                                         : mvccGcKeepsTtlRegister(mvcc_key, cutoff))
         return;
+    if (!mvccComposedKeyExists(mvcc_key) && mvccGcHoldsTomb(mvcc_key, e->clock)) {
+        mvccGcKeyClockHeld(mvcc_key, e->clock);
+        return;
+    }
     gc->found++;
     if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
@@ -18937,6 +18983,8 @@ static int mvccGcLasts(sds mk, mvccKeyElems *e, robj *o) {
     return mvccStreamLastPrune(e, cutoff, NULL, 1) || changed;
 }
 
+/* The element GC of one entry. The entry of a missing key goes after its tombstone (mvccGcKeyClockScan()), not before: a
+ * tombstone without an entry is a delete of the full key, and the last remove of an element is not. */
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     const dictEntry *de = entry;
     mvccGcScan *gc = privdata;
@@ -18948,6 +18996,10 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         return;
     }
     int passed = e->key.ts < gc->cutoff;
+    if ((passed || gc->cutoff > mvcc_ages.safe) && !mvccComposedKeyExists(mvcc_key)) {
+        mvccKeyClockEntry *kc = mvccKcClock(server.mvcc_key_clock, mvcc_key);
+        if (kc && kc->clock == e->key.ts && (mvccGcHoldsTomb(mvcc_key, kc->clock) || (passed && !mvccGcKeepsTtlRegister(mvcc_key, gc->cutoff)))) return;
+    }
     robj *o = mvccAgesValue(mvcc_key, e);
     if (passed && !o && (mvccComposedKeyExists(mvcc_key) || !mvccGcKeepsTtlRegister(mvcc_key, gc->cutoff))) {
         listAddNodeTail(gc->victims, sdsdup(mvcc_key));
@@ -19395,6 +19447,10 @@ static struct {
     unsigned long long cuts;
     long long logged;
 } mvcc_limit;
+
+static uint64_t mvccLimitCutoffNow(void) {
+    return mvcc_limit.cutoff;
+}
 
 /* The limit never passes the state of the last 2 seconds: the frames of a healthy link are in flight. */
 #define MVCC_LIMIT_MIN_AGE_US 2000000
@@ -23361,6 +23417,8 @@ static mvccClock mvccMergeExactReset(const mvccKeyElems *e) {
  * If only one side has a key clock (made_again), an element that both sides have can be a value that the other side
  * deleted before a partial write made the key again (mvccMergeMadeAgain()): the other side then gives the element.
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
+ * A missing key with a key clock and no element entry is a delete of the full key: it removes each older element. A remove
+ * of set members with add-wins leaves an element entry with the members that it saw.
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
     mvccMarkKey(dbid, keyobj);
@@ -23376,7 +23434,11 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     int valid = pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb);
     uint64_t base_ts = peer_ts == 0 && !valid && peer ? peer_flush : peer_ts;
     if (!valid && !(pe && pe->key.ts == base_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb))) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
+    int local_deleted = local == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL;
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+    uint64_t local_flush = mvccKeyFlushClock(dbid, keyobj), peer_deleted = peer == NULL && synthetic ? base_ts : 0;
+    if (local_deleted && le->reset.ts > local_flush) local_flush = le->reset.ts;
+    if (peer_deleted > peer_flush) peer_flush = peer_deleted;
     int ages = mvccAgesValid(le);
     if (type == OBJ_HASH && replicationMMRules()) {
         mvccFieldTtlsBack(le, local, 0, NULL);
@@ -23491,7 +23553,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             }
         } else if (away_mk && le_de == NULL && mvccHasElement(peer, name) && !mvccHasElement(local, name)) {
             uint64_t clock;
-            int lost = mmAwayElemLost(&mm_away.in, away_mk, pe, name, pe_de ? pc : NULL, ops, &le->reset, local_since, mvccKeyFlushClock(dbid, keyobj), &clock);
+            int lost = mmAwayElemLost(&mm_away.in, away_mk, pe, name, pe_de ? pc : NULL, ops, &le->reset, local_since, local_flush, &clock);
             if (lost > 0 && peer_wins) away_refused++;
             if (lost) peer_wins = lost < 0;
         }

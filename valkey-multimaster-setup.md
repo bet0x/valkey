@@ -1410,8 +1410,16 @@ valkey-server --port 7851 --dir /tmp/evidence --active-replica yes --multi-maste
 
 ### A node that comes back after a long outage
 
-While a node is down, its peers keep a tombstone for each deleted key. The tombstones go after `mvcc-tombstone-max-age`,
-or above `mvcc-tombstone-max-memory`. When the node comes back later than this, it still has the deleted keys. The merge
+While a node is down, its peers keep a tombstone for each deleted key. They keep it also after `mvcc-tombstone-max-age`,
+as long as a node can lack the delete and the memory has room: `mvcc-tombstone-max-memory`, or 64 MB of tombstones if it
+is 0 (a tombstone uses about 40 bytes and the name of the key). With the tombstones the result is exact: a write that is
+older than the delete does not bring the key back, also a write that only the node that was away has.
+
+While a node keeps such tombstones, the check of the full digest at the same progress can wait until the node that is
+away comes back: if a peer already removed the clock of a newer deleted or evicted key, the two nodes can have different
+tombstones, and that is not a divergence.
+
+Above the memory limit the tombstones go. When the node comes back then, it still has the deleted keys. The merge
 finds these keys: each node knows up to which clock it has all writes of each origin (`data_cover=` on `mm_origin_N`; in
 cluster mode, clock ranges for each origin). If a peer had each write of a key, does not have the key, and its GC removed
 the tombstones of that time, then the peer deleted the key.
@@ -1460,7 +1468,7 @@ In doubt, the key stays on all nodes:
 
 - **A write that only the node that came back has stays.** The nodes cannot know if the key is new, or if another node
   deleted it later. So a key that was written on the node during the outage and deleted on another node after that can
-  come back on all nodes. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
+  come back on all nodes, if the other node has no tombstone of it. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
 - A node that evicted keys, that ran a script with `server.set_repl(server.REPL_NONE)` that wrote, that lost data in a crash, that started from an AOF without a clean shutdown, or that had
   multi-master off: its missing keys up to that time are not deletes.
   If a peer later writes such a missing key with a command that does not make a key (`EXPIRE`, `PERSIST`, `HDEL`, `SREM`,
@@ -1674,6 +1682,13 @@ this node as upstream, the node keeps the queue and rejects client writes with `
 The clocks of deleted and evicted keys (tombstones) count for `maxmemory`. They stay until all peers are in sync or until
 `mvcc-tombstone-max-age`. So in a long outage of a peer they slowly take the place of keys: about 110 bytes for each
 evicted key with a short name. `mvcc-tombstone-max-memory` limits them.
+
+The clocks of deleted keys can stay longer than `mvcc-tombstone-max-age`: until each peer that can lack the delete is back
+(see "A node that comes back after a long outage"). They use about 50 bytes for each key with a short name, and at most
+`mvcc-tombstone-max-memory`, or 64 MB if it is 0. A node with `maxmemory` evicts keys to keep them. For a small
+`maxmemory`, set `mvcc-tombstone-max-memory` to a value that is a small part of it, for example 5 percent. A peer that does
+not come back also keeps this memory in use: remove it from the mesh. The clocks of evicted keys always go at
+`mvcc-tombstone-max-age`.
 
 ### The convergence check with evictions
 

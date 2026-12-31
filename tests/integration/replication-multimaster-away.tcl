@@ -37,7 +37,8 @@ proc mma_count_covered {n clock} {
     return $count
 }
 
-# Start size nodes behind the proxies in a full mesh, and run body with nodes, net and size.
+# Start size nodes behind the proxies in a full mesh, and run body with nodes, net and size. The GC by age removes the
+# tombstones also while a peer can lack the deletes (mm-hold-tombstones no), as it does above the memory limit.
 proc mma_mesh {size overrides body} {
     set code {
         set levels {}
@@ -55,7 +56,7 @@ proc mma_mesh {size overrides body} {
         wait_for_condition 100 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1} else {fail "the mesh did not close"}
     }
     append code $body "\nmm_net_stop \$net\n"
-    set overrides [concat {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384 mm-divergence-confirm-time 2} $overrides]
+    set overrides [concat {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384 mm-divergence-confirm-time 2 mm-hold-tombstones no} $overrides]
     for {set i 0} {$i < $size} {incr i} {
         set code [list start_server [list tags {"repl external:skip"} overrides $overrides] $code]
     }
@@ -2251,5 +2252,101 @@ mma_mesh 3 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
         wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "lost [lmap n $nodes {mma_count $n lost:*}]"}
         foreach n $nodes {assert_equal $state [mma_lost_state $n]}
     }
+}
+}
+
+# Writes of A during a cut and a later DEL of P: {name start write later}. later: a write of A after the DEL.
+set ::mma_held_kinds {
+    string  {set $k 0}         {set $k 100}      {}
+    append  {set $k 0}         {append $k 1}     {}
+    incr    {set $k 5}         {incr $k}         {}
+    hash    {hset $k f 0}      {hset $k f 100}   {}
+    hash2   {hset $k f 0}      {hset $k f 100}   {hset $k g 7}
+    hincr   {hset $k f 0}      {hincrby $k f 1}  {}
+    set     {sadd $k a}        {sadd $k b}       {}
+    set2    {sadd $k a}        {sadd $k b}       {sadd $k c}
+    zset    {zadd $k 1 a}      {zadd $k 2 b}     {}
+    list    {rpush $k a}       {rpush $k b}      {}
+    list2   {rpush $k a}       {rpush $k b}      {rpush $k c}
+    stream2 {xadd $k 1-1 f v}  {xadd $k 2-1 f v} {xadd $k 3-1 f v}
+    stream  {xadd $k 1-1 f v}  {xadd $k 2-1 f v} {}
+}
+
+# During a cut A writes keys, then P deletes them, then A writes some of them again. The age of the tombstones passes on P,
+# but A can lack the deletes, so P keeps the tombstones (mm-hold-tombstones, the default). The older writes of A must not
+# make the keys again: late frames (lost 0), or a merge after lost frames (lost 1). P restarts with an RDB (no) or an
+# AOF (yes). Keys that P emptied with HDEL and LPOP get only the elements that P did not remove. When all nodes have the
+# deletes, the tombstones go. The last kind is not in the cases with a restart: a merge leaves an empty stream there. With limit, the tombstones are above the memory limit and go at once.
+if {[mm_net_supported]} {
+foreach {lost repair restart limit} {0 no {} 0 0 no no 0 0 yes yes 0 1 no {} 0 1 yes no 0 0 no {} 1} {
+set pending [expr {$lost ? 10 : 100000}]
+mma_mesh 2 [list rreplay-pending-max-entries $pending repl-backlog-size 10mb multi-master-flow-control no mm-divergence-repair no mm-hold-tombstones yes appendonly [expr {$restart eq {yes} ? {yes} : {no}}]] {
+    test "MM away: a write that is older than a delete does not bring the key back after the age of the tombstone, lost frames $lost, repair $repair, AOF of the restart {$restart}, above the memory limit $limit" {
+        lassign $nodes A P
+        set kinds $::mma_held_kinds
+        if {$restart ne {}} {set kinds [lrange $kinds 0 end-4]}
+        foreach {name start write later} $kinds {
+            set k late:$name
+            $A {*}[subst -nocommands $start]
+        }
+        $A hset late:part f 1 g 1
+        $A rpush late:lpart a b
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        foreach {name start write later} $kinds {
+            set k late:$name
+            $A {*}[subst -nocommands $write]
+        }
+        $A hset late:part h 1
+        $A rpush late:lpart c
+        after 20
+        foreach {name start write later} $kinds {$P del late:$name}
+        $P hdel late:part f g
+        $P lpop late:lpart 2
+        after 20
+        foreach {name start write later} $kinds {
+            set k late:$name
+            if {$later ne {}} {$A {*}[subst -nocommands $later]}
+        }
+        $A set late:new 1
+        if {$lost} {
+            set pad [string repeat x 500]
+            for {set i 0} {$i < 60} {incr i} {
+                $A set pad $pad
+                $P set padp $pad
+            }
+        }
+        if {$restart ne {}} {
+            $P config set save "3600 1"
+            $P config rewrite
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+        }
+        if {$limit} {$P config set mvcc-tombstone-max-memory 1}
+        $P config set mvcc-tombstone-max-age 2
+        after 5000
+        if {$limit} {
+            wait_for_condition 100 100 {[status $P mvcc_tombstones] == 0} else {fail "[status $P mvcc_tombstones] tombstones"}
+        } else {
+            assert_equal [expr {[llength $kinds] / 4 + 2}] [status $P mvcc_tombstones]
+            assert_equal OK [$P debug mm-tombstone-check]
+        }
+        foreach n $nodes {$n config set mm-divergence-repair $repair}
+        mm_net_heal $net
+        if {$limit} {
+            wait_for_condition 300 100 {[$P exists late:string] && ![$A exists late:string]} else {fail "the late write did not come"}
+        } else {
+            wait_for_condition 300 100 {[mma_equal $nodes] && [$P exists late:new]} else {fail "A [lsort [$A keys *]], P [lsort [$P keys *]]"}
+            foreach n $nodes {
+                assert_equal {late:hash2 late:list2 late:lpart late:new late:part late:set2 late:stream2} [lsort [$n keys late:*]]
+                assert_equal {{g 7} c c c {h 1} 3-1} [list [$n hgetall late:hash2] [$n smembers late:set2] [$n lrange late:list2 0 -1] [$n lrange late:lpart 0 -1] [$n hgetall late:part] [lindex [$n xrange late:stream2 - +] 0 0]]
+                wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0} else {fail "[status $n mvcc_tombstones] tombstones stay"}
+            }
+        }
+    }
+}
 }
 }

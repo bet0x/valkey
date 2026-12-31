@@ -2818,6 +2818,39 @@ mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"} overrides {sa
     }
 }
 
+# The link of B0 (R 2) to A0 (R 0) is down, so B0 keeps the tombstones that A0 can lack also after their age. The other
+# owner of the slot, A1 (R 1), has no link to A0 and removes them.
+mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"} overrides {save {} mvcc-tombstone-max-age 0 mm-divergence-confirm-time 1}} {
+    test "MM cluster: no divergence while a node keeps the tombstones that a peer can lack and the other owner removed them" {
+        set tag [mm_key_in_slot gch: 12000]
+        for {set i 0} {$i < 100} {incr i} {R 1 SET "{$tag}:$i" v}
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 3] && [R 2 DBSIZE] == 100 && [mm_cluster_no_tombstones 0 3] && [mm_links_digest {1 2 2 1 0 2 2 0} match]
+        } else {
+            fail "the clusters are not equal"
+        }
+        R 0 CONFIG SET requirepass other
+        R 0 CLIENT KILL TYPE normal
+        wait_for_condition 100 50 {[s -2 active_upstream_runtime_links] == 1} else {fail "the link to A0 is up"}
+        foreach i {1 2} {R $i CONFIG SET mvcc-tombstone-max-age 1}
+        for {set i 0} {$i < 10} {incr i} {R 1 DEL "{$tag}:$i"}
+        wait_for_condition 100 100 {[R 2 DBSIZE] == 90 && [mm_cluster_no_tombstones 1 1]} else {fail "A1 did not remove its tombstones"}
+        after 4000
+        assert_equal 10 [s -2 mvcc_tombstones]
+        assert_equal {0 0} [list [s -1 mm_divergence_detected] [s -2 mm_divergence_detected]]
+        assert_equal 1 [mm_links_digest {1 2 2 1} differ]
+        assert_equal {0 0} [list [mm_origin_field 1 [mm_origin_id_of 2] gc_settled] [mm_origin_field 2 [mm_origin_id_of 1] gc_settled]]
+        R 0 CONFIG SET requirepass {}
+        wait_for_condition 300 100 {
+            [mm_cluster_no_tombstones 0 3] && [mm_links_digest {1 2 2 1 0 2 2 0} match] &&
+            [mm_origin_field 1 [mm_origin_id_of 2] gc_settled] == 1 && [mm_origin_field 2 [mm_origin_id_of 1] gc_settled] == 1
+        } else {
+            fail "the nodes are not equal after the link is up"
+        }
+        assert_equal {0 0 0} [list [s 0 mm_divergence_detected] [s -1 mm_divergence_detected] [s -2 mm_divergence_detected]]
+    }
+}
+
 # R 2 is the replica of A0 (R 0). The merge of A1 (R 1) from B0 (R 3) waits, so the GC of B0 is stopped. The new primary
 # does not know which tombstones the old primary removed. The origin of the old primary holds the GC up to repl-timeout.
 mm_start_two_clusters 2 1 1 0 {tags {"repl external:skip cluster"} overrides {save {} mvcc-tombstone-max-age 0 mm-divergence-confirm-time 1 repl-timeout 10}} {

@@ -3734,6 +3734,7 @@ standardConfig static_configs[] = {
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 1, NULL, NULL),
     createBoolConfig("mm-remove-deleted-keys", NULL, MODIFIABLE_CONFIG, server.mm_remove_deleted_keys, 1, NULL, updateMMRemoveDeletedKeys),
+    createBoolConfig("mm-hold-tombstones", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.mm_hold_tombstones, 1, NULL, NULL),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, NULL, updateMultiMasterNoForward),
     createBoolConfig("multi-master-flow-control", NULL, MODIFIABLE_CONFIG, server.mm_flow_control, 1, NULL, NULL),
     createIntConfig("multi-master-merge-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.mm_merge_step_delay, 0, INTEGER_CONFIG, NULL, NULL),

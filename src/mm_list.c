@@ -4383,7 +4383,8 @@ static int mmlEvictedStateNeeded(sds mk, const mmListState *st, int d) {
 }
 
 /* Add the state st of mk to the victims if it holds nothing that a frame can use: no element, no tombstone and no
- * pending set, an older base clock, and no list key. An evicted state stays while the key has its key clock. */
+ * pending set, an older base clock, and no list key or tombstone that stays. An evicted state stays while the key has its
+ * key clock. */
 static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
     if (st->pending || st->len || st->base.ts >= gc->cutoff) return;
     if ((st->tombs && dictSize(st->tombs)) || (st->psets && dictSize(st->psets))) return;
@@ -4392,7 +4393,7 @@ static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
     sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
     robj *o = server.db[d] ? dbFind(server.db[d], name) : NULL;
     sdsfree(name);
-    if (o && o->type == OBJ_LIST) return;
+    if (o ? o->type == OBJ_LIST : replicationMMHoldsTombstone(mk)) return;
     if (st->evicted && mmlEvictedStateNeeded(mk, st, d)) return;
     listAddNodeTail(gc->victims, sdsdup(mk));
 }

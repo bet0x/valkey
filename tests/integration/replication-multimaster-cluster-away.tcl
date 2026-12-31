@@ -2,6 +2,8 @@
 # The keys that the peer cluster deleted stay deleted, and the writes that only the returning cluster has stay. A
 # missing key is a delete only if the node without the key had each write of it. In doubt the key stays: a slot that
 # moved, an evicted key, a new primary, a node that lost data. See val-specs/specs/027-cluster-deleted-keys.md.
+# The GC by age removes the tombstones also while a peer can lack the deletes (mm-hold-tombstones no), as it does above
+# the memory limit.
 
 # Return hash tags of slots that node idx (R index) owns.
 proc mmca_tags {idx count} {
@@ -137,6 +139,10 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
     set A {0 1}
     set B {3 4}
     foreach i {0 1 2 3 4 5} {R $i CONFIG SET repl-ping-replica-period 1}
+    foreach i {0 1 2 3 4 5} {
+        R $i CONFIG SET mm-hold-tombstones no
+        R $i CONFIG REWRITE
+    }
     set tag0 [lindex [mmca_tags 0 1] 0]
     set tag1 [lindex [mmca_tags 1 1] 0]
     set tags [list $tag0 $tag1]
@@ -437,6 +443,40 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal {b c} [R 1 LRANGE "{$tag1}zz:ll:3" 0 -1]
         assert {[R 1 TTL "{$tag1}zz:le:3"] > 8000 && [R 1 TTL "{$tag1}zz:ls:3"] == -1}
         assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+    }
+
+    test "MM cluster away: with the tombstones that a peer can lack, a write that is older than a delete does not bring the key back" {
+        foreach i {0 1 2 3 4 5} {R $i CONFIG SET mm-hold-tombstones yes}
+        foreach lost {0 1} {
+            set p "{$tag0}hold$lost"
+            for {set i 0} {$i < 10} {incr i} {
+                R 0 SET $p:s:$i 0
+                R 0 HSET $p:h:$i f 0
+                R 0 RPUSH $p:l:$i a
+            }
+            wait_for_condition 100 100 {[mmca_count $B *hold$lost:*] == 30} else {fail "the keys did not reach cluster B"}
+            after 2100
+            mmca_cut {0 1 2} {3 4 5}
+            if {!$lost} {foreach i {0 1 2 3 4 5} {R $i CONFIG SET rreplay-pending-max-entries 1000}}
+            for {set i 0} {$i < 10} {incr i} {
+                R 3 SET $p:s:$i 1
+                R 3 HSET $p:h:$i f 1
+                R 3 RPUSH $p:l:$i b
+            }
+            after 20
+            for {set i 0} {$i < 10} {incr i} {R 0 DEL $p:s:$i $p:h:$i $p:l:$i}
+            after 20
+            R 3 HSET $p:h:0 g 1
+            mmca_pad [concat {0 1} $B]
+            foreach i {0 1} {R $i CONFIG SET mvcc-tombstone-max-age 2}
+            after 5000
+            assert_equal 30 [s 0 mvcc_tombstones]
+            mmca_heal {0 1 2} {3 4 5}
+            mmca_converged $A $B
+            foreach c [list $A $B] {assert_equal 1 [mmca_count $c *hold$lost:*]}
+            foreach i {0 3} {assert_equal {g 1} [R $i HGETALL $p:h:0]}
+        }
+        foreach i {0 1 2 3 4 5} {R $i CONFIG SET mm-hold-tombstones no}
     }
 
     test "MM cluster away: with mm-remove-deleted-keys no on one cluster the keys come back on both clusters" {
