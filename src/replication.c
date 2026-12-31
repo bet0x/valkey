@@ -5834,7 +5834,8 @@ typedef struct mmOriginProgress {
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
     uint64_t dclamped;                /* The highest data cover before a new process of the origin lowered it (mmDataCoverClamp()). */
-    uint64_t dmerged;                 /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
+    uint64_t dmerged;                 /* Highest clock that a merge gave for the origin, of a write or of a data cover (mmDataRunsMerged()): no write that came with a merge is newer. */
+    uint64_t dwritten;                /* As dmerged, only the clocks of writes: 0 if no merge brought a write of the origin. */
     uint64_t dlost;                   /* Lowest clock of a frame of the origin that a forward link or the stream of the primary sent, this node rejected and skipped, and no merge brought yet; 0 if none (mmDataCoverLinkLost()). */
     unsigned long long dlost_seq;     /* The mm_dlost_seq of the last such skip, or of the load of the lost clock. */
     char dlost_sender[CONFIG_RUN_ID_SIZE + 1]; /* The peer whose link or stream sent those frames, "" if more than one. */
@@ -9593,13 +9594,15 @@ static void mmDataRunsRaise(const char *origin, uint64_t clock, valkeyUpstreamRu
  * (forgotten: an entry of its mm-forgotten) without progress on this node gets no progress: mmForgottenLoad() noted it
  * as forgotten here, and the base of its data runs reads that entry (mmDataRunBase()). A new progress entry is not
  * direct, so this node is not closed until it goes, and a retired origin never sends a frame that raises its cover.
- * first: the writes are all of the process of the origin that this node knows (mmDataFirstRdb()). */
-static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip, int forgotten, int first) {
+ * first: the writes are all of the process of the origin that this node knows (mmDataFirstRdb()).
+ * written: clock is the clock of a write (dwritten), not a data cover: an origin that wrote nothing has a data cover too. */
+static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, int written, valkeyUpstreamRuntime *skip, int forgotten, int first) {
     if (strlen(origin) != CONFIG_RUN_ID_SIZE || !mmLinkIdIsValid(origin, CONFIG_RUN_ID_SIZE) || !strcasecmp(origin, server.mm_origin_id)) return;
     if (clock && !first) mmDataFirstEnd(origin);
     sds key = sdsnew(origin);
     mmOriginProgress *p = mmOriginProgressLookup(key, !forgotten);
     uint64_t dcover = p ? p->dcover : mmForgottenDataCover(key);
+    if (p && written && clock > p->dwritten) p->dwritten = clock;
     if (dcover > clock) clock = dcover;
     if (p && clock > p->dmerged) p->dmerged = clock;
     mmDataRunsRaise(key, clock, skip);
@@ -9608,14 +9611,14 @@ static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUps
 
 /* A completed merge of the RDB rsi can bring own writes of this node back (writes of an earlier process that the save
  * of this node does not have): raise the frame clock to the highest clock of an own write in the RDB, the entry of this
- * node in its mm-cover (max-clock), mm-data-merged and mm-forgotten lists. An RDB of a multi-master node of an older
- * version without mm-cover can have them up to its clock. If the RDB has only own writes of this process, they are not
- * writes of an earlier process (mm_dcover.own_old). */
+ * node in its mm-cover (max-clock), mm-data-written (mm-data-merged of an older version) and mm-forgotten lists. An RDB of
+ * a multi-master node of an older version without mm-cover can have them up to its clock. If the RDB has only own writes of
+ * this process, they are not writes of an earlier process (mm_dcover.own_old). */
 static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
     if (rsi == NULL || !server.active_replica || !server.multi_master || server.mm_origin_id[0] == '\0') return;
     int first = !mmClusterProto() && mmDataFirstRdb(rsi, server.mm_origin_id);
     if (rsi->mm_cover_aux == NULL && rsi->mm_origin_id[0] != '\0') mmFrameClockRaise(rsi->mvcc_clock);
-    const sds lists[] = {rsi->mm_cover_aux, rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
+    const sds lists[] = {rsi->mm_cover_aux, rsi->mm_data_written_aux ? rsi->mm_data_written_aux : rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
     for (int l = 0; l < 3; l++) {
         if (lists[l] == NULL) continue;
         const char *from = lists[l];
@@ -9655,7 +9658,9 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
  * writes did not go on the links of this node, and the merge can raise data covers. For each origin of the RDB, the
  * highest clock of its writes: the max_clock of the mm-cover and mm-forgotten entries, the data cover of the
  * mm-data-cover entry, the merged clock of the mm-data-merged entry, and the frame clock of the sender for its own
- * writes. The run floor of the sender, or the clock of an RDB without mm-cover or mm-data-merged (an older version),
+ * writes. A data cover is not the clock of a write, and the merged clock can come from one: the mm-data-written entry has
+ * the clock of a write. Without that list (an older version) the merged clock counts as a write.
+ * The run floor of the sender, or the clock of an RDB without mm-cover or mm-data-merged (an older version),
  * raises all runs. The runs of the link of the sender then count on the process that served the RDB: if that process
  * is not known, they do not stay over a new link. */
 static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
@@ -9663,7 +9668,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (skip && skip->mm_relay_boot == 0) skip->mm_relay_runs_left = 1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
-    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), skip, 0, mmDataFirstRdb(rsi, rsi->mm_origin_id));
+    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), 1, skip, 0, mmDataFirstRdb(rsi, rsi->mm_origin_id));
     int nparts = 0, cover = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     if (parts && nparts == 3) {
@@ -9675,7 +9680,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             cover = 1;
             memcpy(origin, entries[i], CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip, 0, mmDataFirstRdb(rsi, origin));
+            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], 1, skip, 0, mmDataFirstRdb(rsi, origin));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -9691,8 +9696,9 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
         mmDataRunsRaise(NULL, floor, skip);
         mmDataFirstEnd(NULL);
     }
-    const sds lists[] = {rsi->mm_forgotten_aux, rsi->mm_data_cover_aux, rsi->mm_data_merged_aux};
-    for (int l = 0; l < 3; l++) {
+    const sds lists[] = {rsi->mm_forgotten_aux, rsi->mm_data_cover_aux, rsi->mm_data_merged_aux, rsi->mm_data_written_aux};
+    const int written[] = {1, 0, rsi->mm_data_written_aux == NULL, 1};
+    for (int l = 0; l < 4; l++) {
         if (lists[l] == NULL) continue;
         sds value = lists[l];
         const char *from = value;
@@ -9718,7 +9724,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             if (*end != '\0' || errno != 0) continue;
             memcpy(origin, e, CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            mmDataRunsMergedOrigin(origin, clock, skip, l == 0, mmDataFirstRdb(rsi, origin));
+            mmDataRunsMergedOrigin(origin, clock, written[l], skip, l == 0, mmDataFirstRdb(rsi, origin));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -10611,31 +10617,63 @@ sds replicationMMDataMergedAux(void) {
     return out;
 }
 
-/* Take the merged clocks (mm-data-merged) of the RDB of this node at startup. */
-static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
-    mm_dcover.run_floor = 0;
+/* The mm-data-written AUX value: "|<origin>:<dwritten>,...". It has no entry for an origin without a write from a merge. NULL
+ * if not a standalone multi-master node. */
+sds replicationMMDataWrittenAux(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_origin_progress == NULL) return NULL;
+    sds out = sdsnew("|");
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) ((mmOriginProgress *)dictGetVal(de))->dmerged = 0;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        sds origin = dictGetKey(de);
+        if (p->dwritten == 0 || !strcasecmp(origin, server.mm_origin_id) || sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
+        out = sdscatprintf(out, "%s%s:%llu", sdslen(out) > 1 ? "," : "", origin, (unsigned long long)p->dwritten);
+    }
     dictReleaseIterator(di);
-    sds value = rsi->mm_data_merged_aux;
-    const char *bar = value ? strchr(value, '|') : NULL;
-    if (bar == NULL) return;
-    mm_dcover.run_floor = mmClockStrtoull(value, NULL);
+    return out;
+}
+
+/* Take the merged clocks of an AUX value of the RDB of this node at startup: mm-data-merged, or mm-data-written (written). An
+ * RDB of an older version has no mm-data-written: the merged clocks count as writes. */
+static void mmDataMergedLoadList(const char *entries, int merged, int written) {
     int count = 0;
-    sds *entries = sdssplitlen(bar + 1, strlen(bar + 1), ",", 1, &count);
-    for (int i = 0; entries && i < count; i++) {
-        sds e = entries[i];
+    sds *parts = sdssplitlen(entries, strlen(entries), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds e = parts[i];
         if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
         char *end;
         errno = 0;
         unsigned long long clock = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 1, &end);
         if (*end != '\0' || errno != 0) continue;
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
-        if (strcasecmp(origin, server.mm_origin_id)) mmOriginProgressLookup(origin, 1)->dmerged = clock;
+        if (strcasecmp(origin, server.mm_origin_id)) {
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+            if (merged) p->dmerged = clock;
+            if (written) p->dwritten = clock;
+        }
         sdsfree(origin);
     }
-    if (entries) sdsfreesplitres(entries, count);
+    if (parts) sdsfreesplitres(parts, count);
+}
+
+/* Take the merged clocks (mm-data-merged, mm-data-written) of the RDB of this node at startup. */
+static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
+    mm_dcover.run_floor = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        p->dmerged = p->dwritten = 0;
+    }
+    dictReleaseIterator(di);
+    sds value = rsi->mm_data_merged_aux;
+    const char *bar = value ? strchr(value, '|') : NULL;
+    if (bar == NULL) return;
+    mm_dcover.run_floor = mmClockStrtoull(value, NULL);
+    const char *written = rsi->mm_data_written_aux ? strchr(rsi->mm_data_written_aux, '|') : NULL;
+    mmDataMergedLoadList(bar + 1, 1, written == NULL);
+    if (written) mmDataMergedLoadList(written + 1, 0, 1);
 }
 
 /* The first merge from a peer changed the data of a process that lost own writes of an earlier process, after this
@@ -22319,6 +22357,7 @@ static void mmAofDataCoverLoad(sds value) {
     rdbSaveInfo m = RDB_SAVE_INFO_INIT;
     m.mm_data_cover_aux = sdsdup(value);
     m.mm_data_merged_aux = replicationMMDataMergedAux();
+    m.mm_data_written_aux = replicationMMDataWrittenAux();
     mmDataCoverLoad(&m, 1, 0);
     rdbFreeSaveInfo(&m);
     mm_dcover.aof_loaded++;
@@ -44271,7 +44310,7 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
             sds origin = dictGetKey(de);
             if (sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
             const mmOriginProgress *p = dictGetVal(de);
-            ok = mmRdbFilterCoverOk(origin, p->max_clock > p->dmerged ? p->max_clock : p->dmerged, gc, &why_origin, why_clocks);
+            ok = mmRdbFilterCoverOk(origin, p->max_clock > p->dwritten ? p->max_clock : p->dwritten, gc, &why_origin, why_clocks);
         }
         dictReleaseIterator(di);
         if (ok && mm_forgotten) {
@@ -44359,28 +44398,33 @@ void replicationMMRdbFilterEnd(void) {
     mm_rdb_filter.n = 0;
 }
 
-/* The data covers and the highest clocks of the writes of each origin in the data of one node, for mmAwayStart(). */
+/* The data covers and the highest clocks of each origin in the data of one node, for mmAwayStart(). max: no write of the origin is
+ * newer, it is not below the data cover. written: the highest clock of a write, UINT64_MAX if it is not known (only this node
+ * knows it). */
 typedef struct mmAwayNode {
     struct {
         char id[CONFIG_RUN_ID_SIZE + 1];
         uint64_t cover;
         uint64_t max;
+        uint64_t written;
     } *o;
     int n;
     uint64_t gc;
     const char *own;
 } mmAwayNode;
 
-static void mmAwayNote(mmAwayNode *node, const char *origin, uint64_t cover, uint64_t max) {
+static int mmAwayNote(mmAwayNode *node, const char *origin, uint64_t cover, uint64_t max) {
     int i = 0;
     while (i < node->n && strncasecmp(node->o[i].id, origin, CONFIG_RUN_ID_SIZE)) i++;
     if (i == node->n) {
         node->o = zrealloc(node->o, sizeof(*node->o) * ++node->n);
         memset(&node->o[i], 0, sizeof(*node->o));
         memcpy(node->o[i].id, origin, CONFIG_RUN_ID_SIZE);
+        node->o[i].written = UINT64_MAX;
     }
     if (cover > node->o[i].cover) node->o[i].cover = cover;
     if (max > node->o[i].max) node->o[i].max = max;
+    return i;
 }
 
 static uint64_t mmAwayCover(const mmAwayNode *node, const char *origin) {
@@ -44400,7 +44444,9 @@ static void mmAwayNodeSelf(mmAwayNode *node) {
         sds origin = dictGetKey(de);
         if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id)) continue;
         uint64_t cover = mmDataCoverOf(origin), max = p->max_clock > p->dmerged ? p->max_clock : p->dmerged;
-        mmAwayNote(node, origin, cover, max > cover ? max : cover);
+        uint64_t written = p->max_clock > p->dwritten ? p->max_clock : p->dwritten, gone = mmForgottenMaxClock(origin);
+        int i = mmAwayNote(node, origin, cover, max > cover ? max : cover);
+        node->o[i].written = written > gone ? written : gone;
     }
     dictReleaseIterator(di);
     if (mm_forgotten == NULL) return;
@@ -44491,6 +44537,7 @@ static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwa
     side->whole = 1;
     for (int i = 0; i < has->n; i++) {
         uint64_t need = has->o[i].cover < mm_gaps.missed ? has->o[i].cover : mm_gaps.missed;
+        if (has->o[i].written < need) need = has->o[i].written;
         if (strcasecmp(has->o[i].id, has->own) && mmAwayCover(lacks, has->o[i].id) < need) side->whole = 0;
     }
     if (!passed || lacks->gc == 0) return;

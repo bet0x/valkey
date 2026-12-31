@@ -1551,6 +1551,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_data_cover_aux = NULL;
     sdsfree(rsi->mm_data_merged_aux);
     rsi->mm_data_merged_aux = NULL;
+    sdsfree(rsi->mm_data_written_aux);
+    rsi->mm_data_written_aux = NULL;
     sdsfree(rsi->mm_data_clamped_aux);
     rsi->mm_data_clamped_aux = NULL;
     sdsfree(rsi->mm_link_data_aux);
@@ -1988,6 +1990,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         if (dmerged) {
             int ret = rdbSaveAuxField(rdb, "mm-data-merged", 14, dmerged, sdslen(dmerged));
             sdsfree(dmerged);
+            if (ret == -1) return -1;
+        }
+        sds dwritten = replicationMMDataWrittenAux();
+        if (dwritten) {
+            int ret = rdbSaveAuxField(rdb, "mm-data-written", 15, dwritten, sdslen(dwritten));
+            sdsfree(dwritten);
             if (ret == -1) return -1;
         }
         sds forgotten = replicationMMForgottenAux();
@@ -4591,6 +4599,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_data_clamped_aux);
             rsi->mm_data_clamped_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-written")) {
+        if (rsi) {
+            sdsfree(rsi->mm_data_written_aux);
+            rsi->mm_data_written_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-merged")) {
         if (rsi) {

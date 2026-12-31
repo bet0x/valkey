@@ -2181,6 +2181,7 @@ typedef struct rdbSaveInfo {
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
     sds mm_data_cover_aux;                         /* mm-data-cover AUX value: "<flags>|<origin>:<data cover>,..." (replicationMMDataCoverAux()). */
     sds mm_data_clamped_aux;                       /* mm-data-clamped AUX value: "<origin>:<clock>,..." (replicationMMDataClampedAux()). */
+    sds mm_data_written_aux;                       /* mm-data-written AUX value: "|<origin>:<clock>,..." (replicationMMDataWrittenAux()). */
     sds mm_data_merged_aux;                        /* mm-data-merged AUX value: "<run floor>|<origin>:<clock>,..." (replicationMMDataMergedAux()). */
     sds mm_link_data_aux;                          /* mm-link-data AUX value: the data state of each upstream link (replicationMMLinkDataAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
@@ -4619,6 +4620,7 @@ sds replicationMMAwayUnshownAux(void);
 int replicationMMAwayUnshownParse(const char *value, uint64_t *clock, int *compared, uint64_t *known);
 sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
+sds replicationMMDataWrittenAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataEpochNew(void);
 void replicationMMRefStreamTell(void);
