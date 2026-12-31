@@ -1664,6 +1664,17 @@ the same, so remove a cluster that is gone from `multi-master-peers`.
 
 ### Memory of a node with maxmemory
 
+A multi-master node obeys its `maxmemory`, also when it has a primary (each node of a mesh has one). It evicts keys with
+its `maxmemory-policy`, or its clients get OOM with `noeviction`. `replica-ignore-maxmemory` has no effect on it. That
+setting operates as in upstream Valkey on a replica in cluster mode and on a plain replica of a multi-master node: with the
+default `yes`, the replica does not evict.
+
+**Before an upgrade:** in an older version, a node with a primary ignored `maxmemory` with the default
+`replica-ignore-maxmemory yes`. If `maxmemory` is set on such a node, compare it with `used_memory` first. After the
+upgrade, a node above its `maxmemory` starts to evict keys at once, or gives OOM to client writes with `noeviction` (the
+default policy). The writes of the peers still come in. Set a sufficient `maxmemory`, or `maxmemory 0`, before the
+upgrade.
+
 Two parts of the multi-master memory do not count for `maxmemory`, as the output buffers of the replicas. An eviction
 cannot free them, so a node must not remove keys for them:
 
@@ -3443,7 +3454,7 @@ The recommendations:
 
 | Workload | Commands or type | Two nodes write at the same time | Recommendation |
 |---|---|---|---|
-| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`, but a node that has a primary (each node of a mesh) does this only with `replica-ignore-maxmemory no`: with the default `yes` it ignores `maxmemory`, and its memory grows. An eviction does not go to the other multi-master nodes, so the nodes hold different keys and the convergence check does not work between them (see "The convergence check with evictions"). The replay queues do not count in `maxmemory`, the clocks of deleted and evicted keys do (see "Memory of a node with maxmemory"). | Fits. Set `replica-ignore-maxmemory no`, and keep free memory for a full queue of each upstream (`rreplay-pending-max-memory`) |
+| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`. An eviction does not go to the other multi-master nodes, so the nodes hold different keys and the convergence check does not work between them (see "The convergence check with evictions"). The replay queues do not count in `maxmemory`, the clocks of deleted and evicted keys do (see "Memory of a node with maxmemory"). | Fits. Keep free memory for a full queue of each upstream (`rreplay-pending-max-memory`) |
 | Sessions | One string, or a hash | String: the newer `SET` replaces the full session. Hash: writes of different fields stay. If a `DEL` (logout) is older than an `HSET` on another node, the hash comes back with only the fields of that `HSET`, and without its TTL. | With care: send a user to one node. Treat a session without its user field as deleted. Set the TTL again after each write |
 | User profile | Hash fields (`HSET`, `HDEL`) | Different fields: both stay. The same field: the newer write wins. | Fits. Do not keep the profile in one string: then one of the two changes is lost |
 | Counters | `INCR`, `INCRBY`, `HINCRBY`, `ZINCRBY` | All increments count (note 12). Two nodes can give the same reply. An `INCR` that is older than a `SET`, `DEL` or `GETDEL` of the counter is lost, also if `GETDEL` did not return it. | Fits for totals. Does not fit for unique numbers (note 17). Do not reset a counter: use a new key for each period |

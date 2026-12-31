@@ -817,3 +817,47 @@ start_server [list overrides $mme_overrides] {
     }
 }
 }
+
+# The nodes of a mesh have a primary, and replica-ignore-maxmemory has its default yes. R is a plain replica of A.
+start_server [list tags {"repl external:skip"} overrides [concat $mme_overrides {replica-ignore-maxmemory yes}]] {
+start_server [list overrides [concat $mme_overrides {replica-ignore-maxmemory yes}]] {
+start_server [list overrides {save {} replica-ignore-maxmemory yes}] {
+    set A [srv -2 client]
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $A replicaof add [srv -1 host] [srv -1 port]
+    $P replicaof add [srv -2 host] [srv -2 port]
+    $R replicaof [srv -2 host] [srv -2 port]
+    wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1 && [status $R master_link_status] eq {up}} else {fail "the links are not up"}
+    set modules [file exists $mme_module]
+    if {$modules} {foreach n [list $A $R] {$n module load $mme_module}}
+    mme_load $A c 3000 3000 1000
+    wait_for_condition 100 100 {[mme_same $A $P] && [$R dbsize] == 3000} else {fail "no convergence"}
+
+    test {MM maxmemory: a node of a mesh obeys maxmemory with the default replica-ignore-maxmemory yes, a plain replica does not} {
+        assert_equal slave [status $A role]
+        foreach {n level} [list $A -2 $R 0] {
+            $n config set maxmemory-policy allkeys-random
+            $n config set maxmemory [expr {[s $level used_memory] - [s $level mem_not_counted_for_evict] - 500000}]
+        }
+        assert_equal 0 [mme_load $A c 100 100 1000]
+        assert_morethan [s -2 evicted_keys] 100
+        after 500
+        assert_equal 0 [s 0 evicted_keys]
+        assert_equal 0 [s -1 evicted_keys]
+        if {$modules} {
+            assert_equal {1 1} [$A mmmod.memflags]
+            assert_equal {0 0} [$R mmmod.memflags]
+        }
+    }
+
+    test {MM maxmemory: with noeviction a client of a node of a mesh gets OOM, and the writes of the peer come in} {
+        $A config set maxmemory-policy noeviction maxmemory [expr {[s -2 used_memory] - [s -2 mem_not_counted_for_evict] - 500000}]
+        assert_error {*OOM*} {$A set o:client 1}
+        $P set o:peer 1
+        wait_for_condition 50 100 {[$A get o:peer] eq {1}} else {fail "the write of the peer did not come"}
+        assert_equal {} [$P get o:client]
+    }
+}
+}
+}

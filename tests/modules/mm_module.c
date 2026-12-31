@@ -6,6 +6,7 @@
  *                     <notifications with VALKEYMODULE_CTX_FLAGS_MERGING>]
  * mmmod.keyevents     one entry for each keyspace notification: <event>:<db>:<key>:<1 if VALKEYMODULE_CTX_FLAGS_MERGING else 0>
  * mmmod.flagsall      1 if ValkeyModule_GetContextFlagsAll() has VALKEYMODULE_CTX_FLAGS_MERGING, else 0
+ * mmmod.memflags      [<1 if VALKEYMODULE_CTX_FLAGS_MAXMEMORY else 0> <1 if VALKEYMODULE_CTX_FLAGS_EVICT else 0>]
  * mmmod.loads         one entry for each loading event: <subevent>:<1 if VALKEYMODULE_CTX_FLAGS_MERGE_LOADING else 0>
  * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>), each FLUSHDB server event
  *                     (flushdb_start:<db> and flushdb_end:<db>) and each MULTIMASTER_FLUSH server event
@@ -380,6 +381,16 @@ static int MMFlagsAll_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     return ValkeyModule_ReplyWithLongLong(ctx, (ValkeyModule_GetContextFlagsAll() & VALKEYMODULE_CTX_FLAGS_MERGING) != 0);
 }
 
+/* Reply with the context flags for maxmemory and for its eviction. */
+static int MMMemFlags_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    int flags = ValkeyModule_GetContextFlags(ctx);
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithLongLong(ctx, (flags & VALKEYMODULE_CTX_FLAGS_MAXMEMORY) != 0);
+    return ValkeyModule_ReplyWithLongLong(ctx, (flags & VALKEYMODULE_CTX_FLAGS_EVICT) != 0);
+}
+
 /* Reply with the loading events, each as <subevent>:<merge flag>. */
 static int MMLoads_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
@@ -517,6 +528,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.clock", MMClock_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyevents", MMKeyEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.memflags", MMMemFlags_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.flagsall", MMFlagsAll_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizein", MMDbsizeIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||

@@ -5407,6 +5407,7 @@ void evictionPoolAlloc(void);
 #define EVICT_RUNNING 1
 #define EVICT_FAIL 2
 int performEvictions(void);
+int replicaIgnoresMaxmemory(void);
 void startEvictionTimeProc(void);
 
 /* Keys hashing/comparison functions for dict.c and hashtable.c hash tables. */

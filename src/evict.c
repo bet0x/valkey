@@ -352,6 +352,13 @@ void startEvictionTimeProc(void) {
     }
 }
 
+/* Return 1 if this node ignores maxmemory: a replica with replica-ignore-maxmemory yes. A node on which multi-master is
+ * active takes writes of its own clients, also when it has a primary (one of its peers), so it obeys maxmemory. A
+ * replica of a cluster and a plain replica of a multi-master node are not such nodes. */
+int replicaIgnoresMaxmemory(void) {
+    return server.primary_host && server.repl_replica_ignore_maxmemory && !(server.active_replica && server.multi_master);
+}
+
 /* Check if it's safe to perform evictions.
  *   Returns 1 if evictions can be performed
  *   Returns 0 if eviction processing should be skipped
@@ -363,7 +370,7 @@ static int isSafeToPerformEvictions(void) {
 
     /* By default replicas should ignore maxmemory
      * and just be primaries exact copies. */
-    if (server.primary_host && server.repl_replica_ignore_maxmemory) return 0;
+    if (replicaIgnoresMaxmemory()) return 0;
 
     /* If 'evict' action is paused, for whatever reason, then return false */
     if (isPausedActionsWithUpdate(PAUSE_ACTION_EVICT)) return 0;
