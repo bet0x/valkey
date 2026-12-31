@@ -1390,6 +1390,11 @@ full key, and after `HDEL`, `SREM`, `ZREM`, `XDEL`, `LREM` and the like. All nod
 such a key comes back with its old elements. A plain replica of an older version answers an error to
 the removes of elements (`MVCCSTATE ELEMREM`) and keeps the old elements: upgrade the replicas before their primary.
 
+A key that only partial writes made (`INCR`, `INCRBYFLOAT`, `APPEND`, `SETRANGE`, `SETBIT`, `PFADD`, `HINCRBY`,
+`HINCRBYFLOAT`, `ZINCRBY`) has no clock of its own. The nodes compare their data all the time (`mm_digest`). Such a key is a
+delete if the nodes had equal data before the outage, and the peer has all writes that no clock shows. If one of the
+two nodes has no such proof, all these keys stay.
+
 - The peer does not add such a key (`mm_away_keys_refused`) or element (`mm_away_elements_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
   `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,
@@ -1398,6 +1403,8 @@ the removes of elements (`MVCCSTATE ELEMREM`) and keeps the old elements: upgrad
 - INFO multimaster: `mm_away_keys_removed`, `mm_away_elements_removed`, `mm_away_keys_pending` (keys that wait for the
   save, also those that lose only elements), `mm_away_saves`,
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
+  `mm_data_cover_compared`: 1 if this node had equal data with all members after its last such range (a few seconds after
+  the links are up). It is for keys that only partial writes made.
 - In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
   In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
   clock ranges that this node had completely), `mm_cluster_known_floor` (missing keys with a clock up to it prove nothing),
@@ -1451,6 +1458,13 @@ In doubt, the key stays on all nodes:
   limit. If the tombstone GC of the peer removed the clock of a deleted key or element, or of an expired hash field, the
   value has also the part from before the delete.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
+- A key that only partial writes made, if it has a TTL, if a node was not equal with all members before the outage
+  (`mm_data_cover_compared:0`, for example when a third node was down too), if one of the two nodes got or lost data without
+  a frame after that (an eviction, a write of a script with `REPL_NONE`), or if one of the two started from an AOF without
+  a clean shutdown. A clean restart keeps the proof.
+- A key that was written less than about one second before the links went down.
+- With three or more nodes, if the nodes merge at different times: a node that did not merge yet with the node that
+  deleted the key gives the key back.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
 - Cluster mode: the keys of a slot that moved to another node, and of a node that became a primary (a failover), in one of

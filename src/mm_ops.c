@@ -6078,6 +6078,21 @@ void mmOpsMergePeerHad(sds mk) {
     for (size_t i = 0; k && i < k->n; i++) mmoAt(k, i)->peer_had = 1;
 }
 
+/* Return 1 if all kept entries of the key mk in the current merge are of the local log. names (or NULL) gets the elements of
+ * these entries. */
+int mmOpsMergeLocalElems(sds mk, dict *names) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    for (size_t i = 0; k && i < k->n; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        if (!(en->flags & MMO_LOCAL_KEPT)) return 0;
+        if (names == NULL || en->kind == MMO_STRING || en->elem == NULL) continue;
+        sds name = sdsdup(en->elem);
+        if (dictAdd(names, name, NULL) != DICT_OK) sdsfree(name);
+    }
+    return k != NULL;
+}
+
 /* Return 1 if fn returns 1 for each entry of the encoded log state of the key mk, 0 also if the log is not valid. */
 int mmOpsLogAll(sds mk, const char *state, size_t len, int (*fn)(sds mk, uint64_t ts, const char *tb)) {
     size_t n;

@@ -1656,3 +1656,149 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 }
+
+# A key that only partial writes made has no clock, in no state of a node.
+proc mma_partial_make {n p} {
+    $n incr $p:incr
+    $n incrbyfloat $p:incrbyfloat 1.5
+    $n append $p:append aa
+    $n setrange $p:setrange 0 aa
+    $n setbit $p:setbit 1 1
+    $n pfadd $p:pfadd a
+    foreach e {f g} {
+        $n hincrby $p:hincrby $e 1
+        $n hincrbyfloat $p:hincrbyfloat $e 1.5
+        $n zincrby $p:zincrby 1 $e
+    }
+}
+
+if {[mm_net_supported]} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a key that only partial writes made stays deleted after a long outage, and in doubt it stays" {
+        lassign $nodes A P
+        foreach {round first} {a 1 b 0 lost 1} {
+            mma_partial_make $A $round:old
+            mma_partial_make $A $round:own
+            $A hincrby $round:part f 1
+            $A hincrby $round:part2 f 1
+            if {$round eq {b}} {
+                # The logs of P still have the writes at the cut, and they hold the clocks of two elements.
+                mma_wait_covered $nodes
+            } else {
+                mma_wait_settled $nodes
+            }
+            foreach n $nodes {
+                wait_for_condition 200 100 {[status $n mm_data_cover_compared] ne 0} else {fail "the nodes did not compare their data"}
+            }
+            if {$round eq {b}} {assert_morethan [status $P mm_ops_entries] 0}
+            mm_net_cut $net {1} {0} reject
+            wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+            # The writes that A never has: partial writes, new keys, and elements with a clock in a key without one.
+            $P incr $round:own:incr
+            $P append $round:own:append bb
+            $P hincrby $round:own:hincrby f 5
+            $P zincrby $round:own:zincrby 5 f
+            $P incr $round:new:incr
+            $P hset $round:new:hash f 1
+            $P sadd $round:new:set m
+            $P zadd $round:new:zset 1 m
+            $P rpush $round:new:list m
+            $P xadd $round:new:stream 1-1 f v
+            $P hset $round:part n 1
+            $P hset $round:part2 n 1
+            $P hdel $round:part2 n
+            after 10
+            if {$round eq {lost}} {
+                # A loses the keys, no node deletes them.
+                $A eval {server.set_repl(server.REPL_NONE); server.call('del', unpack(server.call('keys', 'lost:*')))} 0
+            } else {
+                $A del {*}[$A keys $round:*]
+            }
+            if {$round eq {b}} {
+                # A clean restart of the node that is away keeps the proof.
+                $P config set save "3600 1000000"
+                $P config rewrite
+                restart_server 0 true false 1 save
+                set P [srv 0 client]
+                set nodes [list $A $P]
+            }
+            $A del pad padp
+            $P del pad padp
+            set pad [string repeat x 500]
+            for {set i 0} {$i < 60} {incr i} {
+                $A set pad $pad
+                $P set padp $pad
+            }
+            foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+            foreach n $nodes {
+                wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0 && [status $n mvcc_element_clocks] <= 2 * ($round eq {b})} else {fail "the GC did not remove the clocks"}
+            }
+            mma_heal_first $net $first $A $P
+            wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [mma_equal $nodes] && [status $P mm_away_keys_pending] == 0} else {
+                fail "no convergence: $round [lsort [$A keys *]] / [lsort [$P keys *]]"
+            }
+            if {$round eq {a}} {
+                # P removes the keys only after a save.
+                assert_equal 1 [status $P mm_away_saves]
+                assert_equal 1 [llength [glob -directory [lindex [$P config get dir] 1] mm-removed-*.rdb]]
+            }
+            foreach n $nodes {
+                if {$round eq {lost}} {
+                    assert_equal 9 [mma_count $n lost:old:*]
+                } else {
+                    assert_equal {} [$n keys $round:old:*]
+                    assert_equal [lsort [lmap k {incr append hincrby zincrby} {string cat $round:own:$k}]] [lsort [$n keys $round:own:*]]
+                    assert_equal {f 6} [$n hgetall $round:own:hincrby]
+                    assert_equal {f 6} [$n zrange $round:own:zincrby 0 -1 withscores]
+                }
+                assert_equal {2 aabb} [list [$n get $round:own:incr] [$n get $round:own:append]]
+                assert_equal 6 [mma_count $n $round:new:*]
+                assert_equal 1 [$n hget $round:part n]
+                $n debug mm-tombstone-check
+                $n config set mvcc-tombstone-max-age 3600
+            }
+        }
+    }
+}
+# A does not get the partial writes of C, but B does. The GC of B then removes their log entries, so nothing shows them.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    test "MM away: a key that only partial writes of a third node made stays when a node that never had it merges" {
+        lassign $nodes A B C
+        mma_partial_make $A old
+        mma_wait_settled $nodes
+        foreach n $nodes {
+            wait_for_condition 200 100 {[status $n mm_data_cover_compared] ne 0} else {fail "the nodes did not compare their data"}
+        }
+        mm_net_cut $net {0} {1 2} reject
+        wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+        mma_partial_make $C new
+        wait_for_condition 100 100 {[mma_count $B new:*] == 9} else {fail "B did not get the writes of C"}
+        after 10
+        $A del {*}[$A keys old:*]
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $C set padp $pad
+            $B set padb $pad
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2 multi-master-ops-keep-memory 0}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0 && [status $B mm_ops_entries] == 0 && [status $C mm_ops_entries] == 0} else {
+            fail "the GC did not run: [status $B mm_ops_entries] and [status $C mm_ops_entries] entries"
+        }
+        # Only the links between A and B come back.
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 300 100 {[$A exists padb] && [$B exists pad] && [status $B mm_away_keys_pending] == 0} else {fail "A and B did not merge"}
+        after 3000
+        foreach n [list $A $B] {assert_equal {0 9} [list [mma_count $n old:*] [mma_count $n new:*]]}
+        mm_net_heal $net
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes]} else {
+            fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        foreach n $nodes {
+            assert_equal 9 [mma_count $n new:*]
+            $n debug mm-tombstone-check
+        }
+    }
+}
+}

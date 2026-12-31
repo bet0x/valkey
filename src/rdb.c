@@ -1586,6 +1586,10 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_away_elems = 0;
     rsi->mm_away_ages = 0;
     rsi->mm_away_ops_gone = 0;
+    rsi->mm_away_unshown_set = 0;
+    rsi->mm_away_unshown = 0;
+    rsi->mm_away_compared = 0;
+    rsi->mm_away_known = 0;
     rsi->mm_away_list_sets = 0;
 
     if (rsi->repl_runtime_entries) {
@@ -1933,6 +1937,10 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int ages_ret = rdbSaveAuxField(rdb, "mm-away-ages", 12, ages, sdslen(ages));
         sdsfree(ages);
         if (ages_ret == -1) return -1;
+        sds unshown = replicationMMAwayUnshownAux();
+        int unshown_ret = rdbSaveAuxField(rdb, "mm-away-unshown", 15, unshown, sdslen(unshown));
+        sdsfree(unshown);
+        if (unshown_ret == -1) return -1;
         sds dclamped = replicationMMDataClampedAux();
         if (dclamped) {
             int ret = rdbSaveAuxField(rdb, "mm-data-clamped", 15, dclamped, sdslen(dclamped));
@@ -4712,6 +4720,8 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-away-ages")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_away_ops_gone) != C_OK) return -1;
         if (rsi) rsi->mm_away_ages = 1;
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-away-unshown")) {
+        if (rsi) rsi->mm_away_unshown_set = replicationMMAwayUnshownParse(objectGetVal(auxval), &rsi->mm_away_unshown, &rsi->mm_away_compared, &rsi->mm_away_known);
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-removed-clock")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_removed_clock) != C_OK) return -1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {

@@ -249,6 +249,7 @@ static int mm_frame_clock_known = 0;    /* The load has the frame clock: AUX mm-
 static uint64_t mm_aof_ops_floor = 0;   /* The GC floor of the last MVCCSTATE OPSFLOOR item in the AOF. */
 static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE FRAME item in the AOF. */
 static uint64_t mm_aof_ops_gone = 0;    /* mvcc_ages.ops_gone of the last MVCCSTATE OPSGONE item in the AOF. */
+static int mm_unshown_known = 0;        /* The load has it: AUX mm-away-unshown or MVCCSTATE UNSHOWN. */
 static int mm_ops_gone_known = 0;       /* The load has it: AUX mm-away-ages or MVCCSTATE OPSGONE. */
 
 #define MM_DCOVER_EPOCH_LEN (CONFIG_RUN_ID_SIZE + 24)
@@ -328,6 +329,54 @@ typedef struct mmGaps {
 } mmGaps;
 static mmGaps mm_gaps;
 
+/* A key that only partial writes made has no clock. The proof that a peer had all its writes is for the node:
+ * - unshown: no write in the data that no key clock, log or GC mark shows is newer (mmUnshownClock() adds the GC floor of
+ *   the logs: the GC removes an entry without a mark only if all nodes had it)
+ * - compared: this node had the same digest as each member (mmGapsCheckCron()), and got no data without a clock after it.
+ *   So each such key that it has was on all members then, or came with a frame. It stays with the data in an RDB, and in an
+ *   AOF with the mark of a clean shutdown.
+ * - known: at that time this node had each key of the members, and after it no write up to this clock can be missing (a
+ *   new range of mm_gaps starts above it). So the older ranges say nothing about a key that this node does not have.
+ * The members of a merge share the proof: the lower values count (mmAwayEnd()).
+ * changed: unshown is higher, for the AOF. asked, seq: the wait for new results of the digest checks started, with this
+ * last match. epoch: the first epoch whose digest shows each write from before the start of the wait, as an epoch does not
+ * show the last second before its boundary. */
+static struct {
+    uint64_t unshown;
+    int compared;
+    uint64_t known;
+    int changed;
+    int asked;
+    unsigned long long seq;
+    long long epoch;
+} mm_unclocked;
+
+static void mmUnclockedLower(int compared, uint64_t known) {
+    mm_unclocked.asked = 0;
+    if (compared < mm_unclocked.compared) mm_unclocked.compared = compared;
+    if (known < mm_unclocked.known) mm_unclocked.known = known;
+}
+
+static void mmUnshownRaise(uint64_t clock) {
+    if (clock > mm_unclocked.unshown) {
+        mm_unclocked.unshown = clock;
+        mm_unclocked.changed = 1;
+    }
+    mmUnclockedLower(0, 0);
+}
+
+static int mmUnclockedCompared(void) {
+    return mm_unclocked.compared && mm_unclocked.known == MVCC_CLOCK_MAX;
+}
+
+/* Data without a clock comes into this node: a write on the primary link that is not in a frame, or a frame without a
+ * clock. */
+static void mmUnclockedDataNote(void) {
+    if (!server.active_replica || !server.multi_master) return;
+    uint64_t now = (uint64_t)ustime();
+    mmUnshownRaise(server.mvcc_clock > now ? server.mvcc_clock : now);
+}
+
 /* Add the clocks lo..hi. Ranges that touch become one range. With more than MM_GAPS_MAX ranges, the two nearest ranges
  * become one: a range that is too large only keeps more keys. */
 static void mmGapsAdd(mmGaps *g, uint64_t lo, uint64_t hi) {
@@ -355,6 +404,13 @@ static void mmGapsAdd(mmGaps *g, uint64_t lo, uint64_t hi) {
     g->r[near].hi = g->r[near + 1].hi;
     memmove(&g->r[near + 1], &g->r[near + 2], sizeof(g->r[0]) * (g->n - near - 2));
     g->n--;
+}
+
+/* Add a range to mm_gaps for writes that this node lost. */
+static void mmGapsAddOwn(uint64_t lo, uint64_t hi) {
+    if (lo > hi) return;
+    mmGapsAdd(&mm_gaps, lo, hi);
+    mmUnclockedLower(1, lo ? lo - 1 : 0);
 }
 
 static int mmGapsHas(const mmGaps *g, uint64_t clock) {
@@ -396,9 +452,10 @@ static int mmGapsParse(const char *value, mmGaps *g) {
 }
 
 /* The own missing keys with a clock up to clock prove nothing: an eviction, a time with multi-master off, data that this
- * node does not keep. */
+ * node does not keep. Its data can also have writes up to clock that nothing shows. */
 static void mmGapsAddUpTo(uint64_t clock) {
-    if (clock) mmGapsAdd(&mm_gaps, 0, clock);
+    if (clock) mmGapsAddOwn(0, clock);
+    mmUnshownRaise(clock);
 }
 
 static void mmGapsRaised(const char *origin, uint64_t from, uint64_t to, const mmGaps *peer);
@@ -483,7 +540,9 @@ static int mmProofOwnFrom(client *c, const char *value);
  * the rules for the elements of a key (mmAwayElemLost()), ages: and the records of a forced GC (mvccAges, AUX
  * mm-away-ages), and list_sets_gone: mmListSetsGone() of the peer. ops_gone: mvcc_ages.ops_gone of the peer. ops: the
  * elements with a partial write in a peer log that this node did not have, and that the merge puts in the value at
- * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()). */
+ * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()).
+ * known: the ranges do not count for a write without a known clock up to it (mm_unclocked). unclocked: a missing key
+ * without a key clock, whose writes in the logs the side had, is a delete. peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
 typedef struct mmAwaySide {
     uint64_t limit;
     uint64_t all;
@@ -493,6 +552,8 @@ typedef struct mmAwaySide {
     const mmProof *proof;
     unsigned char slots[CLUSTER_SLOTS / 8];
     uint64_t gc;
+    uint64_t known;
+    int unclocked;
 } mmAwaySide;
 
 static struct {
@@ -510,6 +571,9 @@ static struct {
     unsigned long elems_refused;
     int ages;
     uint64_t ops_gone;
+    uint64_t peer_unshown;
+    int peer_compared;
+    uint64_t peer_known;
     dict *ops;
     dict *kept;
 } mm_away;
@@ -1680,7 +1744,10 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
         c->flag.skip_stream_proxy = 1;
         return 1;
     }
-    if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand) return 0;
+    if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand) {
+        if (c->cmd->flags & CMD_WRITE) mmUnclockedDataNote();
+        return 0;
+    }
     mstime_t now = commandTimeSnapshot();
     if (c->cmd->proc == hdelCommand) {
         robj *o = dbFind(c->db, objectGetVal(c->argv[1]));
@@ -4949,7 +5016,8 @@ static void mmFrameClockLoadRdb(const rdbSaveInfo *rsi) {
 void replicationMMFrameClockFloor(void) {
     int unknown = mm_frame_clock_needed && !mm_frame_clock_known;
     if (mm_frame_clock_needed && !mm_ops_gone_known) replicationMMOpsGoneRaise(server.mvcc_clock);
-    mm_frame_clock_needed = mm_frame_clock_known = mm_ops_gone_known = 0;
+    if (mm_frame_clock_needed && !mm_unshown_known) mmUnshownRaise(server.mvcc_clock);
+    mm_frame_clock_needed = mm_frame_clock_known = mm_ops_gone_known = mm_unshown_known = 0;
     if (!unknown || !server.active_replica || !server.multi_master || server.mvcc_clock <= server.mm_frame_clock) return;
     server.mm_frame_clock = mm_dcover.own_old = server.mvcc_clock;
     serverLog(LL_NOTICE, "Multi-master: the loaded data has no frame clock (a save of an older version): the frame clock goes to the clock of the data, %llu.",
@@ -10165,6 +10233,9 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         mm_gaps = gaps;
         mm_gaps.loaded = has_gaps;
         if (!has_gaps) mm_gaps.n = 0;
+        mm_unclocked.compared = rsi->mm_away_compared;
+        mm_unclocked.known = has_gaps ? rsi->mm_away_known : 0;
+        mm_unclocked.asked = 0;
     }
     if (from_primary) mmDataEpochPrimary(NULL);
     if (!replace) {
@@ -10273,7 +10344,7 @@ static void replicationMMDataCoverMerged(const rdbSaveInfo *rsi, unsigned long l
 static void mmDataFromFloorResolve(void) {
     if (!mm_dcover.floor_unknown || server.mm_restart_repair == 1) return;
     mm_dcover.floor_unknown = 0;
-    mmGapsAdd(&mm_gaps, mm_dcover.own_loaded + 1, server.mvcc_clock);
+    mmGapsAddOwn(mm_dcover.own_loaded + 1, server.mvcc_clock);
     mm_dcover.floor = mm_dcover.own_old;
     if (mm_dcover.own_old && server.mm_frame_clock > mm_dcover.floor) mm_dcover.floor = server.mm_frame_clock;
     if (server.upstream_runtime) {
@@ -10332,7 +10403,7 @@ static void mmDataTagStartup(void) {
     if (!mm_gaps.loaded || (!server.mm_loaded_shutdown_save && server.aof_enabled))
         mmGapsAddUpTo(server.mvcc_clock);
     else if (mm_dcover.floor_unknown)
-        mmGapsAdd(&mm_gaps, mm_dcover.own_loaded + 1, server.mvcc_clock);
+        mmGapsAddOwn(mm_dcover.own_loaded + 1, server.mvcc_clock);
 }
 
 /* The origin ID of this process changes to id at the first CONFIG SET multi-master yes: the cover token and the data
@@ -10435,13 +10506,13 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\nmm_data_cover_stream_losses:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\nmm_data_cover_relay_runs_kept:%llu\r\n"
-                        "mm_data_cover_gaps:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n"
+                        "mm_data_cover_gaps:%d\r\nmm_data_cover_compared:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
                         "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises, mm_dcover.stream_losses,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.relay_runs_kept,
-                        mm_gaps.n, mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed,
+                        mm_gaps.n, mmUnclockedCompared(), mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed,
                         mm_dcover.aof_records, mm_dcover.aof_loaded,
                         mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
                         atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
@@ -13162,7 +13233,7 @@ static void mmAwayBegin(void);
 static void mmAwayCron(long long budget);
 static void mmAwayStart(const rdbSaveInfo *rsi);
 static int mmAwayActive(void);
-static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi);
+static int mmAwayRefuses(int dbid, sds key, long long expire, const rdbSaveInfo *rsi);
 static void mmAwayNoteElems(const rdbSaveInfo *rsi);
 static void mmAwayCollect(const rdbSaveInfo *rsi);
 static void mmAwayEnd(void);
@@ -13171,7 +13242,7 @@ struct mvccKeyElems;
 struct mmAwayKey;
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const struct mvccKeyElems *e, sds name, const struct mvccClock *own, int ops, const struct mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock);
 static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const struct mvccKeyElems *e, sds name, const struct mvccClock *c);
-static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi);
+static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi);
 static void mmAwayPruneStream(sds mk, robj *val, const rdbSaveInfo *rsi);
 static void mmAwayElemFound(struct mmAwayKey **k, sds mk, sds name, uint64_t clock);
 static void mmAwayElemsFoundEnd(struct mmAwayKey *k);
@@ -13568,8 +13639,8 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(key, (int)sdslen(key)))) return 0;
     unsigned long conflicts = mvcc_merge_type_conflicts ? listLength(mvcc_merge_type_conflicts) : 0;
     unsigned long pending = mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0;
-    if (mmAwayRefuses(db->id, key, rsi)) return 0;
-    sds split = mmAwaySplitKey(db, key, *valp, rsi);
+    if (mmAwayRefuses(db->id, key, *expire, rsi)) return 0;
+    sds split = mmAwaySplitKey(db, key, *valp, *expire, rsi);
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
     mmMergeBulkStart(rsi);
@@ -15480,6 +15551,11 @@ static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     mmListSetsGoneRaise(rsi->mm_away_elems ? rsi->mm_away_list_sets : replicationMMGcHigh());
     replicationMMOpsGoneRaise(rsi->mm_away_ages ? rsi->mm_away_ops_gone : replicationMMGcHigh());
     mm_ops_gone_known = 1;
+    mm_unclocked.unshown = rsi->mm_away_unshown;
+    mm_unclocked.compared = 0;
+    mm_unclocked.known = 0;
+    mm_unshown_known = rsi->mm_away_unshown_set;
+    if (!mm_unshown_known) mmUnshownRaise(rsi->mvcc_clock);
     if (mvccGcMarksAuxDecode(rsi->mm_partial_aux, mvccPartialLoadOne))
         serverLog(LL_WARNING, "Multi-master: the RDB has fields mm-partial that are not valid. A merge can take keys that this node evicted as complete.");
 }
@@ -19301,6 +19377,7 @@ static dictType mvccNameSetDictType = {
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark()). The AOF load and a plain replica remove the entries of
  *     its log up to ts
  *   OPSGONE <ts>: the newest partial write whose GC mark is gone (replicationMMOpMarkGone())
+ *   UNSHOWN <ts>: the clock unshown of mm_unclocked, only in the AOF
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
  *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
  *     ts 0 removes it (to the replicas: mvccStreamGroupChanged())
@@ -19703,6 +19780,13 @@ static void mvccStateRecordAddOpsGone(mvccStateRecord *r) {
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mvcc_ages.ops_gone));
 }
 
+/* Add the clock unshown of mm_unclocked (UNSHOWN item), as the last item: an older version stops at it. */
+static void mvccStateRecordAddUnshown(mvccStateRecord *r) {
+    if (r->argc == 0) mvccStateRecordAddClock(r);
+    mvccStateRecordAdd(r, createStringObject("UNSHOWN", 7));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mm_unclocked.unshown));
+}
+
 /* Add the frame clock of a multi-master node (FRAME item): the highest clock of an own write in the data. */
 static void mvccStateRecordAddFrame(mvccStateRecord *r) {
     if (r->argc == 0) mvccStateRecordAddClock(r);
@@ -19712,12 +19796,13 @@ static void mvccStateRecordAddFrame(mvccStateRecord *r) {
 }
 
 /* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF, then the
- * frame clock and the clock of OPSGONE if they moved. The own writes in the AOF after its base raise the frame clock at
- * the load (an AOF that a crash cut has no mark of a clean shutdown with the frame clock). */
+ * frame clock, the clock of OPSGONE and the clock of UNSHOWN if they changed. The own writes in the AOF after its base raise the
+ * frame clock at the load (an AOF that a crash cut has no mark of a clean shutdown with the frame clock). */
 void replicationMMAofFeed(void) {
     int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
     int gone = mvccAofTracking() && mvcc_ages.ops_gone > mm_aof_ops_gone;
-    if (!frame && !gone && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
+    int unshown = server.active_replica && server.multi_master && mvccAofTracking() && mm_unclocked.changed;
+    if (!frame && !gone && !unshown && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
     if (server.aof_state == AOF_OFF) {
         dictEmpty(mvcc_aof_dirty, NULL);
         return;
@@ -19728,6 +19813,10 @@ void replicationMMAofFeed(void) {
     if (gone) {
         mvccStateRecordAddOpsGone(&r);
         mm_aof_ops_gone = mvcc_ages.ops_gone;
+    }
+    if (unshown) {
+        mvccStateRecordAddUnshown(&r);
+        mm_unclocked.changed = 0;
     }
     mvccStateRecordWrite(&r, 0);
     zfree(r.argv);
@@ -20233,6 +20322,12 @@ void mvccstateCommand(client *c) {
             replicationMMOpsGoneRaise(clk);
             if (c->id == CLIENT_ID_AOF) mm_ops_gone_known = 1;
             j += 2;
+        } else if (!strcasecmp(item, "UNSHOWN") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
+            if (c->id == CLIENT_ID_AOF) {
+                mmUnshownRaise(clk);
+                mm_unshown_known = 1;
+            }
+            j += 2;
         } else if (!strcasecmp(item, "OPSFLOOR") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if ((c->id == CLIENT_ID_AOF || c->flag.primary) && clk > mmOpsGcFloor()) mmOpsSetGcFloor(clk);
             j += 2;
@@ -20409,6 +20504,7 @@ int replicationMMRewriteAof(rio *aof) {
         mvccStateRecordAdd(&r, createStringObject("OPSGC", 5));
         mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)mmOpsGcFloor()));
     }
+    if (ret == C_OK && server.active_replica && server.multi_master) mvccStateRecordAddUnshown(&r);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccStateRecordReset(&r);
     zfree(r.argv);
@@ -20493,6 +20589,8 @@ void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     replicationApplyRdbMVCCState(rsi, 0);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);
+    mm_unclocked.compared = 0;
+    mm_unclocked.known = 0;
 }
 
 /* A save before a shutdown of this node: its token (mm-shutdown-token) and the position in the stream of the primary
@@ -38778,6 +38876,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mvccExpireHoldEnd(&hold);
     server.cmd_time_snapshot = time_snapshot;
     if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 0);
+    if (mvcc_ts == 0) mmUnclockedDataNote();
     if (seen_argv)
         mvccStampCommandKeys(seen_cmd, seen_argv, seen_argc, dbid, mvcc_ts, replay_tie_break, NULL);
     else
@@ -41647,6 +41746,8 @@ void replicationMMLoadDropState(int aof) {
     mm_gc_high = 0;
     server.mm_frame_clock = mm_dcover.own_old = 0;
     mm_frame_clock_needed = mm_frame_clock_known = mm_ops_gone_known = 0;
+    mm_unshown_known = 0;
+    memset(&mm_unclocked, 0, sizeof(mm_unclocked));
     mvcc_ages.ops_gone = 0;
     server.mm_ops_tracking = 0;
     if (server.rreplay_seen_order) listEmpty(server.rreplay_seen_order);
@@ -42158,11 +42259,18 @@ static void mmAwayEnd(void) {
         serverLog(LL_NOTICE, "MM merge: %lu elements of keys of the peer are not added: this node had them and deleted them while the peer was away.", mm_away.elems_refused);
     if (mm_away.started) mmListSetsGoneRaise(mm_away.elems ? mm_away.list_sets_gone : mm_away.gc_peer);
     if (mm_away.started) replicationMMOpsGoneRaise(mm_away.ages ? mm_away.ops_gone : mm_away.gc_peer);
+    if (mm_away.started) {
+        if (mm_away.peer_unshown > mm_unclocked.unshown) {
+            mm_unclocked.unshown = mm_away.peer_unshown;
+            mm_unclocked.changed = 1;
+        }
+        mmUnclockedLower(mm_away.peer_compared, mm_away.peer_known);
+    }
     if (mm_away.ops) dictRelease(mm_away.ops);
     if (mm_away.kept) dictRelease(mm_away.kept);
     zfree(mm_away.in.covers);
     zfree(mm_away.out.covers);
-    if (mm_away.seen) dictRelease(mm_away.seen);
+    if (mm_away.seen) freeDictAsync(mm_away.seen);
     mmProofFree(&mm_away.peer);
     memset(&mm_away, 0, sizeof(mm_away));
 }
@@ -42178,6 +42286,64 @@ sds replicationMMAwayAgesAux(void) {
     return sdscatprintf(sdsempty(), "%llu", (unsigned long long)mvcc_ages.ops_gone);
 }
 
+/* No write in the data of this node that no key clock, log or GC mark shows is newer (mm_unclocked). */
+static uint64_t mmUnshownClock(void) {
+    uint64_t floor = mmOpsGcFloor();
+    return floor > mm_unclocked.unshown ? floor : mm_unclocked.unshown;
+}
+
+/* The AUX mm-away-unshown: "<mmUnshownClock()>:<compared>:<known>" (mm_unclocked). A node without it, or a merge with such a node,
+ * takes no key without a key clock as a delete. */
+sds replicationMMAwayUnshownAux(void) {
+    return sdscatprintf(sdsempty(), "%llu:%d:%llu", (unsigned long long)mmUnshownClock(), mm_unclocked.compared, (unsigned long long)mm_unclocked.known);
+}
+
+/* Return 0 if the value is not valid: it then counts as missing. */
+int replicationMMAwayUnshownParse(const char *value, uint64_t *clock, int *compared, uint64_t *known) {
+    char *end;
+    errno = 0;
+    unsigned long long ts = strtoull(value, &end, 10);
+    if (!isdigit((unsigned char)value[0]) || errno || ts > MVCC_CLOCK_MAX || end[0] != ':' || (end[1] != '0' && end[1] != '1') || end[2] != ':' || !isdigit((unsigned char)end[3])) return 0;
+    int same = end[1] == '1';
+    unsigned long long k = strtoull(end + 3, &end, 10);
+    if (*end != '\0' || errno || k > MVCC_CLOCK_MAX) return 0;
+    *clock = ts;
+    *compared = same;
+    *known = k;
+    return 1;
+}
+
+/* Each second, not in cluster mode: the last ranges of mm_gaps do not count any more for keys without a clock if this node
+ * then found equal digests with each member. All known nodes must be members (mm_cover.safe): a node that is away can
+ * have more data. */
+static void mmGapsCheckCron(void) {
+    if (mmUnclockedCompared() || !server.active_replica || !server.multi_master || mmClusterProto() || server.mm_origin_progress == NULL) return;
+    if (server.loading || replicationMMConvergenceBusy() || mm_cover.safe == 0 || mmDeadNodeHolds() || mm_gaps.away) {
+        mm_unclocked.asked = 0;
+        return;
+    }
+    if (!mm_unclocked.asked) {
+        uint64_t now = (uint64_t)ustime();
+        mm_unclocked.epoch = (long long)((server.mvcc_clock > now ? server.mvcc_clock : now) / 1000000) + 3;
+        mm_unclocked.seq = mm_digest_match_seq;
+        mm_unclocked.asked = 1;
+        return;
+    }
+    int peers = 0, equal = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!strcasecmp(dictGetKey(de), server.mm_origin_id)) continue;
+        peers++;
+        if (!mmOriginDiverged(p) && (p->match_seq > mm_unclocked.seq || p->match_epoch >= mm_unclocked.epoch)) equal++;
+    }
+    dictReleaseIterator(di);
+    if (peers == 0 || equal != peers) return;
+    mm_unclocked.compared = 1;
+    mm_unclocked.known = MVCC_CLOCK_MAX;
+}
+
 /* The AUX fields of the peer RDB are loaded: find which missing keys are deletes, for a peer that was away until the GC
  * removed the tombstones (mvcc-tombstone-max-age, mvcc-tombstone-max-memory). Cluster mode has no data covers: it uses
  * mmProofAwayStart(). With mm-remove-deleted-keys no on one of the nodes, no key and no element is a delete (limit 0), but an
@@ -42185,6 +42351,10 @@ sds replicationMMAwayAgesAux(void) {
 static void mmAwayStart(const rdbSaveInfo *rsi) {
     if (mm_away.started || rsi == NULL) return;
     mm_away.started = 1;
+    uint64_t now = (uint64_t)ustime();
+    mm_away.peer_unshown = rsi->mm_away_unshown_set ? rsi->mm_away_unshown : (server.mvcc_clock > now ? server.mvcc_clock : now);
+    mm_away.peer_compared = rsi->mm_away_unshown_set && rsi->mm_away_compared;
+    mm_away.peer_known = rsi->mm_away_unshown_set ? rsi->mm_away_known : 0;
     if (!server.active_replica || !server.multi_master || server.mm_origin_progress == NULL) return;
     mvccBuildPeerMarks(rsi);
     mvccBuildPeerOps(rsi);
@@ -42209,6 +42379,10 @@ static void mmAwayStart(const rdbSaveInfo *rsi) {
         mm_away.ages = rsi->mm_away_elems && rsi->mm_away_ages;
         mm_away.ops_gone = rsi->mm_away_ops_gone;
         mm_away.list_sets_gone = rsi->mm_away_list_sets;
+        if (mm_away.ages && mm_away.peer_compared) mm_away.in.known = mm_unclocked.known;
+        if (mm_away.ages && mm_unclocked.compared) mm_away.out.known = mm_away.peer_known;
+        mm_away.in.unclocked = mm_away.peer_unshown <= mm_away.in.limit && mm_away.peer_unshown <= mm_away.in.known;
+        mm_away.out.unclocked = mmUnshownClock() <= mm_away.out.limit && mmUnshownClock() <= mm_away.out.known;
     }
     zfree(self.o);
     zfree(peer.o);
@@ -42263,11 +42437,18 @@ static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *ti
 }
 
 /* Return 1 if the side had each write up to the clock ts of a key (0: there is none) that shows no clock or only an upper
- * limit. With a gap below ts it is not known: a write can be in the gap. */
+ * limit. With a gap below ts it is not known: a write can be in the gap, but not up to the clock known. */
 static int mmAwayHadUpTo(const mmAwaySide *side, uint64_t ts) {
-    for (int i = 0; ts && i < side->gaps.n; i++)
+    for (int i = 0; ts > side->known && i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && side->gaps.r[i].lo <= ts) return 0;
     return ts <= side->limit;
+}
+
+/* Return 1 if a missing key mk without a key clock can be a delete of the side (mmAwaySide unclocked). */
+static int mmAwayUnclocked(const mmAwaySide *side, sds mk) {
+    if (!side->unclocked || side->limit == 0) return 0;
+    int slot = side->proof ? mvccComposedKeySlot(mk) : 0;
+    return !side->proof || (side->slots[slot / 8] & (1 << (slot % 8)));
 }
 
 /* Return 1 if an element whose last write is not newer than c (mvccAges) had that write on the side. */
@@ -42346,7 +42527,9 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
     mvccClock age;
     *open = 0;
     *clock = c->ts;
-    int had = mmAwayHad(side, mk, c->ts, c->tie_break, NULL);
+    int bare = own == NULL && c->ts == 0 && ops && mmAwayUnclocked(side, mk);
+    int had = bare || mmAwayHad(side, mk, c->ts, c->tie_break, NULL);
+    if (bare) *clock = side->limit;
     if (!mm_away.ages) return had;
     if (!had && own == NULL && mvccAgesGet(e, name, &age, buf) && mmAwayAgeHad(side, mk, &age)) {
         had = 1;
@@ -42429,6 +42612,23 @@ static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const mvccKeyElems
     return !(side == &mm_away.in && mmAwayOpNoted(mk, name));
 }
 
+/* Return 1 if the entry e (NULL: none) of a key without a key clock has only the record of partial writes. */
+static int mmAwayEntryBare(const mvccKeyElems *e) {
+    return e == NULL || (e->key.ts == 0 && e->reset.ts == 0 && e->meta.ts == 0 && dictSize(e->elems) == 0 && (e->fttl == NULL || dictSize(e->fttl) == 0));
+}
+
+/* Return 1 if the key mk without a key clock (only partial writes made it), with the element entry e, is a delete on the
+ * side that does not have it: the side had each write in the logs, and each write that nothing shows (mm_unclocked). A
+ * key with a TTL stays: the digests do not have it, and it ends itself. */
+static int mmAwayBareTest(const mmAwaySide *side, sds mk, const mvccKeyElems *e, long long expire) {
+    return expire == -1 && mmAwayUnclocked(side, mk) && mmAwayEntryBare(e) && mmAwayOpsHad(side, mk);
+}
+
+/* The same for the elements of a hash or a sorted set o: some of them can be deletes (mmAwayElemHad()). */
+static int mmAwayBareParts(const mmAwaySide *side, sds mk, const mvccKeyElems *e, const robj *o, long long expire) {
+    return expire == -1 && o && (o->type == OBJ_HASH || o->type == OBJ_ZSET) && mmAwayUnclocked(side, mk) && mmAwayEntryBare(e);
+}
+
 /* An element of a collection (composed key mk) that one side of a merge has with the clock c, and that the other side does
  * not have and has no clock of. e: the entry of the side with the element, own its element clock (NULL: none), ops: see
  * mmAwayElemHad(), *clock: the clock that shows the delete. reset, since and flush: the reset clock of the key,
@@ -42450,7 +42650,7 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
     int open;
     if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open)) return 1;
     if (own == NULL && mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) c = &age;
-    if (reset->ts >= side->gc || c->ts <= flush) return 0;
+    if (reset->ts >= side->gc || (c->ts <= flush && !(c->ts == 0 && open))) return 0;
     const char *tie_break;
     uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break) : 0;
     if (op && mmAwayNeverHad(side, op, tie_break)) open = 1;
@@ -42462,25 +42662,29 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
 /* A key of the peer RDB of a merge. Return 1 if this node deleted it (mmAwayTest()): the merge does not add it, and its
  * MVCC state goes from the peer state. The peer removes the key in its own merge (mmAwayCollect()). An older flush of this
  * node says nothing about the key. */
-static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi) {
+static int mmAwayRefuses(int dbid, sds key, long long expire, const rdbSaveInfo *rsi) {
     if (!mmAwayActive() || rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds mk = mvccComposeKey(dbid, &keyobj);
     mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mk);
     int refused = 0;
-    if (e == NULL) {
+    if ((e == NULL || !e->has_clock) && mmAwayBareTest(&mm_away.in, mk, mvccFindPeerKeyElems(rsi, mk), expire) && mvccMergeNoLocalState(server.db[dbid], &keyobj, mk, UINT64_MAX)) {
+        refused = 1;
+    } else if (e == NULL) {
         if (mm_away.seen == NULL) mm_away.seen = dictCreate(&mvccNameSetDictType);
         if (dictAdd(mm_away.seen, mk, NULL) == DICT_OK) return 0;
     } else if (mm_away.in.limit && mmAwayTest(&mm_away.in, e, mvccFindPeerKeyElems(rsi, mk)) &&
                mvccMergeNoLocalState(server.db[dbid], &keyobj, mk, e->clock)) {
         e->clock = 0;
+        refused = 1;
+    }
+    if (refused) {
         if (mvcc_peer_ops) dictDelete(mvcc_peer_ops, mk);
         if (mvcc_peer_elems) dictDelete(mvcc_peer_elems, mk);
         if (mvccFindPeerList(rsi, mk)) dictDelete(mvcc_peer_lists, mk);
         mm_away_job.refused++;
         mm_away.refused++;
-        refused = 1;
     }
     sdsfree(mk);
     return refused;
@@ -42488,6 +42692,7 @@ static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi) {
 
 /* Return 1 if an element of the key mk with the entry e can be a delete of the side without it. */
 static int mmAwayEntryHas(const mmAwaySide *side, sds mk, mvccKeyElems *e) {
+    if (mmAwayEntryBare(e)) return mmAwayUnclocked(side, mk);
     if (mmAwayHad(side, mk, e->reset.ts, e->reset.tie_break, NULL)) return 1;
     int has = 0;
     dictIterator *di = dictGetIterator(e->elems);
@@ -42522,7 +42727,7 @@ static int mmAwayBareHas(const mmAwaySide *side, const mvccKeyClockEntry *e, con
  * other elements: element by element (mvccMergeCollection()), or for a stream with mmAwayPruneStream(). The test here
  * uses the clocks of the entry, without a walk of the value: a tombstone can give the result too, and the merge is then
  * only slower. A key without a valid entry: mmAwayBareHas(). */
-static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi) {
+static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi) {
     if (!mm_away.elems || mm_away.in.limit == 0 || !mvccIsCollection(val) || rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
     robj keyobj;
     initStaticStringObject(keyobj, key);
@@ -42530,6 +42735,7 @@ static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *r
     mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mk);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     int ops = mm_away.ages && (val->type == OBJ_HASH || val->type == OBJ_ZSET);
+    if ((e == NULL || !e->has_clock) && mmAwayBareParts(&mm_away.in, mk, pe, val, expire) && mvccMergeNoLocalState(db, &keyobj, mk, UINT64_MAX)) return mk;
     if (e && e->has_clock && (ops || !mvcc_peer_ops || !dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk, e->clock) &&
         (pe && pe->key.ts == e->clock ? mmAwayEntryHas(&mm_away.in, mk, pe) : mmAwayBareHas(&mm_away.in, e, val)))
         return mk;
@@ -42581,6 +42787,7 @@ typedef struct mmAwayKey {
     sds mk;
     uint64_t clock;
     mvccTieRef tie;
+    int bare;
     sds *names;
     uint64_t *clocks;
     size_t n;
@@ -42688,7 +42895,8 @@ static int mmAwayOpAfter(int dbid, robj *keyobj, const mvccKeyElems *e, sds name
 
 /* Note the elements of the local key k->mk that the peer deleted, in k: with side, those that the peer had
  * (mmAwayHad()), also of a key without an element entry (mmAwayBareHas()). With side NULL those that are not newer than
- * k->clock: the full key was a delete, and it got a new write since then. */
+ * k->clock: the full key was a delete, and it got a new write since then. A key without a key clock and without a value
+ * in the merge (mmAwayCollectLogs()) has the elements of its log. */
 static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
     int dbid;
     robj *keyobj, *o = mmAwayValue(k->mk, &dbid, &keyobj);
@@ -42697,14 +42905,17 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
         k->n = k->cap = mmListAwayElems(dbid, keyobj, &away, &k->names, &k->clocks);
     }
     mvccKeyElems *e = mvccIsCollection(o) ? mvccGetKeyElems(dbid, keyobj, 0) : NULL, *bare = NULL;
-    int ops = o && (o->type == OBJ_HASH || o->type == OBJ_ZSET);
-    if (e == NULL && ops && side) {
+    int logs = o == NULL && k->bare && side, ops = logs || (o && (o->type == OBJ_HASH || o->type == OBJ_ZSET));
+    if (e == NULL && ops && (side || k->bare)) {
         mvccTieBuf tie_buf;
-        e = bare = mvccSyntheticKeyElems(k->clock, mvccTieStr(k->tie, &tie_buf));
+        e = bare = mvccSyntheticKeyElems(k->bare ? 0 : k->clock, mvccTieStr(k->tie, &tie_buf));
     }
     if (e && (side == NULL || mmAwayEntryHas(side, k->mk, e))) {
         dict *names = dictCreate(&mvccNameSetDictType);
-        mvccAddObjectNames(names, o);
+        if (logs)
+            mmOpsMergeLocalElems(k->mk, names);
+        else
+            mvccAddObjectNames(names, o);
         dictIterator *di = dictGetIterator(names);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
@@ -42717,7 +42928,7 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
             if (side) {
                 gone = mmAwayElemHad(side, k->mk, e, dictGetKey(de), ce ? c : NULL, &e->reset, ops, &clock, &open);
             } else {
-                gone = c->ts && c->ts <= k->clock;
+                gone = (c->ts || (k->bare && ce == NULL)) && c->ts <= k->clock;
                 if (!gone && ce == NULL && mvccAgesGet(e, dictGetKey(de), &age, buf)) {
                     gone = age.ts <= k->clock;
                     clock = age.ts;
@@ -42733,6 +42944,113 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
     decrRefCount(keyobj);
 }
 
+typedef struct mmAwayScan {
+    int dbid;
+    list *keys;
+} mmAwayScan;
+
+static void mmAwayBareScanOne(void *privdata, void *entry, int didx) {
+    UNUSED(didx);
+    mmAwayScan *scan = privdata;
+    robj *o = entry;
+    if (objectGetExpire(o) != -1) return;
+    robj keyobj;
+    initStaticStringObject(keyobj, objectGetKey(o));
+    sds mk = mvccComposeKey(scan->dbid, &keyobj);
+    if (mvccKcClock(server.mvcc_key_clock, mk) || (mm_away.seen && dictFind(mm_away.seen, mk)))
+        sdsfree(mk);
+    else
+        listAddNodeTail(scan->keys, mk);
+}
+
+/* Note the key mk (taken) without a key clock if the peer deleted it or a part of its elements. skip: a state of the key
+ * says that it is no such key. */
+static void mmAwayBareFound(const rdbSaveInfo *rsi, sds mk, robj *o, int skip, unsigned long *found, unsigned long *parts) {
+    dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
+    mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
+    skip = skip || (rsi->mvcc_key_clock && mvccKcFind(rsi->mvcc_key_clock, mk)) || mmOpsHasState(mk, sdslen(mk)) ||
+           (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) || mvccPartialGet(mk) || mvccPeerPartialGet(rsi, mk) || mmListHasState(mk, sdslen(mk));
+    int full = !skip && mmAwayBareTest(&mm_away.out, mk, e, -1);
+    if (skip || (!full && o && !mmAwayBareParts(&mm_away.out, mk, e, o, -1))) {
+        sdsfree(mk);
+        return;
+    }
+    mmAwayKey *k = zcalloc(sizeof(*k));
+    k->mk = mk;
+    k->clock = mm_away.out.limit;
+    k->bare = 1;
+    if (full) {
+        mmOpsMergePeerHad(mk);
+        (*found)++;
+    } else {
+        mmMergeHoldAdd(mk, sdslen(mk), MM_MERGE_HOLD_WRITES);
+        mmAwayElemsFind(k, &mm_away.out);
+        if (k->n == 0) {
+            mmAwayKeyFree(k);
+            return;
+        }
+        (*parts)++;
+    }
+    mmAwayFoundAdd(k);
+}
+
+static list *mm_away_logs;
+
+static void mmAwayLogKey(const char *mk, size_t len) {
+    listAddNodeTail(mm_away_logs, sdsnewlen(mk, len));
+}
+
+/* The part of mmAwayCollect() for the keys that only the writes in the local log made: the merge undid these writes and
+ * applies them again at its end, so the keys do not exist now. */
+static void mmAwayCollectLogs(const rdbSaveInfo *rsi, unsigned long *found, unsigned long *parts) {
+    if (!mm_away.out.unclocked) return;
+    mm_away_logs = listCreate();
+    mmOpsMergeForEachKey(mmAwayLogKey);
+    listNode *ln;
+    while ((ln = listFirst(mm_away_logs)) != NULL) {
+        sds mk = listNodeValue(ln);
+        listDelNode(mm_away_logs, ln);
+        int skip = mvccComposedKeyExists(mk) || mvccKcClock(server.mvcc_key_clock, mk) || (mm_away.seen && dictFind(mm_away.seen, mk)) || !mmOpsMergeLocalElems(mk, NULL);
+        mmAwayBareFound(rsi, mk, NULL, skip, found, parts);
+        replicationMMMergeYield(1);
+    }
+    listRelease(mm_away_logs);
+    mm_away_logs = NULL;
+}
+
+/* Return 1 if a key of this node can be without a key clock: there are more keys and tombstones than the clocks of the key
+ * clock table (an entry can be without a clock). */
+static int mmAwayBareKeys(unsigned long long clocks) {
+    unsigned long long keys = 0, tombstones, bytes;
+    replicationMVCCTombstones(&tombstones, &bytes);
+    for (int d = 0; d < server.dbnum; d++)
+        if (server.db[d]) keys += dbSize(server.db[d]);
+    return keys + tombstones > clocks;
+}
+
+/* The part of mmAwayCollect() for the keys without a key clock: a walk of the keys. The scan can give a key two times: it
+ * then goes with the first entry. Clients write during the walk: data without a clock stops it (mmUnshownRaise()). */
+static void mmAwayCollectBare(const rdbSaveInfo *rsi, unsigned long long clocks, unsigned long *found, unsigned long *parts) {
+    if (!mm_away.out.unclocked || !mmAwayBareKeys(clocks)) return;
+    for (int d = 0; d < server.dbnum; d++) {
+        unsigned long long cursor = 0;
+        do {
+            if (server.db[d] == NULL) break;
+            if (mm_unclocked.unshown > mm_away.out.limit) return;
+            mmAwayScan scan = {d, listCreate()};
+            cursor = dbScan(server.db[d], cursor, mmAwayBareScanOne, &scan);
+            listNode *ln;
+            while ((ln = listFirst(scan.keys)) != NULL) {
+                sds mk = listNodeValue(ln);
+                listDelNode(scan.keys, ln);
+                mmAwayBareFound(rsi, mk, mmAwayValueOf(mk), 0, found, parts);
+            }
+            listRelease(scan.keys);
+            replicationMMMergeYield(1);
+        } while (cursor);
+    }
+}
+
 /* The merge is done: find the local keys that the peer RDB does not have and that the peer deleted (mmAwayTest()), and the
  * elements that the peer deleted of a key that got a new write here (mmAwayElemsFind()). Not
  * with a filtered RDB: it leaves out keys that the peer has, and the peer makes it only for a node that missed no
@@ -42740,12 +43058,14 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
 static void mmAwayCollect(const rdbSaveInfo *rsi) {
     if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) return;
     unsigned long found = 0, parts = 0;
+    unsigned long long clocks = 0;
     dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         replicationMMMergeYield(1);
         mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
         sds mk = dictGetKey(de);
+        clocks += e->has_clock;
         if (!e->has_clock || (e->clock > mm_away.out.limit && !mm_away.elems) || !mvccComposedKeyExists(mk)) continue;
         if ((rsi->mvcc_key_clock && mvccKcFind(rsi->mvcc_key_clock, mk)) || (mm_away.seen && dictFind(mm_away.seen, mk)))
             continue;
@@ -42772,6 +43092,8 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
         mmAwayFoundAdd(k);
     }
     dictReleaseIterator(di);
+    mmAwayCollectLogs(rsi, &found, &parts);
+    mmAwayCollectBare(rsi, clocks, &found, &parts);
     mm_gaps.away = mm_away_job.found != NULL || mm_away_job.saved != NULL;
     if (found)
         serverLog(LL_WARNING, "MM merge: the peer deleted %lu keys of this node while this node was away. This node saves an RDB with them, then it removes them.",
@@ -42781,10 +43103,16 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
                   parts);
 }
 
-/* The key clock entry of k if the key has no new write since the merge found it, else NULL. */
-static mvccKeyClockEntry *mmAwayKeyStill(const mmAwayKey *k) {
+/* The TTL of the composed key mk, -1 if it has none or does not exist. */
+static long long mmAwayValueExpire(sds mk) {
+    robj *o = mmAwayValueOf(mk);
+    return o ? objectGetExpire(o) : -1;
+}
+
+/* Return 1 if the key k has no new write since the merge found it. A key without a key clock also has no TTL. */
+static int mmAwayKeyStill(const mmAwayKey *k) {
     mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcClock(server.mvcc_key_clock, k->mk) : NULL;
-    return e && e->clock == k->clock && e->tie == k->tie && mvccComposedKeyExists(k->mk) && !mmOpsHasOtherState(k->mk, sdslen(k->mk)) ? e : NULL;
+    return (k->bare ? e == NULL && mmAwayValueExpire(k->mk) == -1 : e && e->clock == k->clock && e->tie == k->tie) && mvccComposedKeyExists(k->mk) && !mmOpsHasOtherState(k->mk, sdslen(k->mk));
 }
 
 /* Remove a key that the peer deleted. Its tombstone is gone on the peer, so the key goes without a clock, as after the
@@ -42810,8 +43138,8 @@ static void mmAwayKeyRemove(const mmAwayKey *k) {
         mmEpochKeyClockChange(k->mk, sdslen(k->mk), h, 0, mvccKcWindow(e), 0);
         mvccDigestToggle(k->mk, h);
         mvccKcDelete(server.mvcc_key_clock, k->mk);
-        mvccKeyElemsDelete(k->mk, 1);
     }
+    if (e || k->bare) mvccKeyElemsDelete(k->mk, 1);
     exitExecutionUnit();
     postExecutionUnitOperations();
     decrRefCount(keyobj);
@@ -43019,7 +43347,7 @@ static void mmGapsRaised(const char *origin, uint64_t from, uint64_t to, const m
     if (known > from) from = known;
     if (from >= to) return;
     const mmDataTag *tag = mmDataTagOf(origin);
-    if (tag && from < tag->floor) mmGapsAdd(&mm_gaps, from + 1, to < tag->floor ? to : tag->floor);
+    if (tag && from < tag->floor) mmGapsAddOwn(from + 1, to < tag->floor ? to : tag->floor);
     for (int i = 0; peer && i < peer->n; i++)
         mmGapsAdd(&mm_gaps, peer->r[i].lo > from ? peer->r[i].lo : from + 1, peer->r[i].hi < to ? peer->r[i].hi : to);
 }
@@ -43434,9 +43762,12 @@ static int mmProofHas(const mmProof *lacks, int slot, uint64_t ts, const char *t
  *   other nodes of the cluster of lacks (group): they wrote into a slot of lacks only before lacks got the slot
  * - only slots that both nodes own, and that did not move on a node since that merge
  * has missed deletes if it is away, or if it did not get the frames of lacks (or of an origin that both know) up to the
- * GC cutoff of lacks. mmAwayTest() then checks each clock of the key with mmProofHas(). The bound all is the limit
- * without the rules of the GC. */
-static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof *has) {
+ * GC cutoff of lacks. mmAwayTest() then checks each clock of the key with mmProofHas(). The bound all is the limit without the rules
+ * of the GC.
+ * A key without a key clock (mmAwayBareTest()): unshown is the mmUnshownClock() of has. The keys at the time of that merge
+ * were on lacks, and lacks must have each write between it and unshown: one range of each origin starts before the
+ * merge. No node lost or got a key without a frame after it (floor). */
+static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof *has, uint64_t unshown) {
     const mmProofOrigin *merged = mmProofFind(lacks, has->own);
     const mmProofOrigin *me = mmProofFind(has, lacks->own);
     if (merged == NULL || merged->merged_peer == 0 || merged->merged_peer < has->base) {
@@ -43484,6 +43815,14 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         side->limit = lacks->gc - 1;
         limited = "";
     }
+    side->unclocked = mm_away.ages && unshown <= side->limit && lacks->floor <= merged->merged_own && has->floor <= merged->merged_peer;
+    for (int i = 0; i < has->n && side->unclocked; i++) {
+        const mmProofOrigin *o = mmProofFind(lacks, has->o[i].id);
+        if (has->o[i].max <= merged->merged_peer || !strcasecmp(has->o[i].id, lacks->own)) continue;
+        side->unclocked = 0;
+        for (int j = 0; o && j < o->n; j++)
+            if (o->r[j].hi == mmProofTop(o) && o->r[j].lo <= merged->merged_peer) side->unclocked = 1;
+    }
     serverLog(LL_VERBOSE, "MM merge: a key that only node %s has can be a delete of node %s up to clock %llu%s%s.", has->own, lacks->own,
               (unsigned long long)side->limit, limited[0] ? ", the last known clock of origin " : "", limited);
 }
@@ -43502,8 +43841,9 @@ static void mmProofAwayStart(const rdbSaveInfo *rsi) {
     mm_away.ops_gone = rsi->mm_away_ops_gone;
     mm_away.list_sets_gone = rsi->mm_away_list_sets;
     if (mm_away.peer.off || !server.mm_remove_deleted_keys) return;
-    mmProofSideSet(&mm_away.in, &mm_proof, &mm_away.peer);
-    mmProofSideSet(&mm_away.out, &mm_away.peer, &mm_proof);
+    uint64_t unknown = rsi->mm_away_unshown_set ? 0 : UINT64_MAX;
+    mmProofSideSet(&mm_away.in, &mm_proof, &mm_away.peer, unknown ? unknown : mm_away.peer_unshown);
+    mmProofSideSet(&mm_away.out, &mm_away.peer, &mm_proof, unknown ? unknown : mmUnshownClock());
 }
 
 /* The merge of an RDB of a peer node is complete. clock: the clock of this node at its start. Each write in the RDB is in
@@ -43592,6 +43932,7 @@ void replicationMMKeyMissingNote(void) {
     uint64_t now = (uint64_t)ustime();
     if (mmClusterProto()) {
         mm_proof.floor = server.mvcc_clock > now ? server.mvcc_clock : now;
+        mmUnshownRaise(mm_proof.floor);
         return;
     }
     mmGapsAddUpTo(server.mvcc_clock > now ? server.mvcc_clock : now);
@@ -49529,6 +49870,7 @@ void replicationCron(void) {
     mmWriterCron();
     mmWriterOriginsCron();
     replicationMVCCTombstoneCron();
+    mmGapsCheckCron();
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();
     mmLatencyRun("mm-content-cron", mmContentCron());

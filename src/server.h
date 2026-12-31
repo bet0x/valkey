@@ -2144,6 +2144,10 @@ typedef struct rdbSaveInfo {
     int mm_away_elems;                             /* There is an mm-away-elems AUX value (replicationMMAwayElemsAux()). */
     int mm_away_ages;                              /* There is an mm-away-ages AUX value: the node uses the records of a forced GC (mvccAges). */
     uint64_t mm_away_ops_gone;                     /* Its clock: the newest partial write whose GC mark is gone. */
+    int mm_away_unshown_set;                       /* There is an mm-away-unshown AUX value (replicationMMAwayUnshownAux()). */
+    uint64_t mm_away_unshown;                      /* Its clock: no write that no clock, log or GC mark shows is newer. */
+    int mm_away_compared;                          /* The node had equal digests with all members, and no data without a clock came later. */
+    uint64_t mm_away_known;                        /* The node then lost no write up to this clock. */
     uint64_t mm_away_list_sets;                    /* Its clock: mmListSetsGone() of the node. */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
@@ -4577,6 +4581,8 @@ sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
 sds replicationMMAwayElemsAux(void);
 sds replicationMMAwayAgesAux(void);
+sds replicationMMAwayUnshownAux(void);
+int replicationMMAwayUnshownParse(const char *value, uint64_t *clock, int *compared, uint64_t *known);
 sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);

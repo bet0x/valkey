@@ -2567,7 +2567,7 @@ proc mm_bulk_aof_state {r} {
     set data [read $fh]
     close $fh
     set arity {CLOCK 1 FRAME 1 KEY 4 FLUSH 4 SHUTDOWN 1 DCOVER 1 FUNCS 1 LIST 2 LISTBASE 3 LISTCLEAR 1 RULES 1 LISTGC 1
-               OPS 2 OPSPUT 2 OPSREWIND 4 OPSVAL 2 OPSTTL 2 RESET 2 GROUP 4 OPSMARK 2 OPSGONE 1 OPSGC 1 DROP 1}
+               OPS 2 OPSPUT 2 OPSREWIND 4 OPSVAL 2 OPSTTL 2 RESET 2 GROUP 4 OPSMARK 2 OPSGONE 1 OPSGC 1 DROP 1 UNSHOWN 1}
     set items {}
     set i 0
     set n [string length $data]
