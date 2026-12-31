@@ -4594,7 +4594,7 @@ void replicationMMSwitchCron(void);
 int replicationMMSwitchPoints(void);
 void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi);
 sds replicationMMSwitchProgress(void);
-sds replicationMMMergeCover(const char *host, int port);
+sds replicationMMMergeCover(const char *host, int port, unsigned long max_held);
 sds replicationMMDataTagsArg(void);
 void replicationMMNoteMergeCover(client *c);
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr);

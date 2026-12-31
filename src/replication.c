@@ -4631,6 +4631,16 @@ static struct {
 } mvcc_held = {.time = 3600000000ULL};
 
 static dict *mvccHeldKeys(void);
+
+/* The entry of the keys on hold in the data covers of a merge (replicationMMMergeCover()): "+HELD:" and 8 hex digits for each
+ * key. Two keys with the same digits only put one key more in the RDB. An older version does not know the entry: the cover is
+ * not valid there, and the RDB has all keys. */
+#define MM_COVER_HELD "+HELD:"
+#define MM_COVER_HELD_LEN (sizeof(MM_COVER_HELD) - 1)
+#define MM_COVER_HELD_DIGITS 8
+#define MM_COVER_HELD_MAX 65536
+#define MM_COVER_HELD_MAX_SESSION 4096
+
 static int mvccIsHoldClock(int in, sds mk, uint64_t ts);
 static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
 static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc);
@@ -36874,7 +36884,7 @@ static void mmMergeSessionConnected(connection *conn) {
     else
         req = mmRespAppendCommand(req, 7, replconf);
     sdsfree(value);
-    sds cover = mmClusterProto() ? NULL : replicationMMMergeCover(s->host, s->port);
+    sds cover = mmClusterProto() ? NULL : replicationMMMergeCover(s->host, s->port, MM_COVER_HELD_MAX_SESSION);
     s->dlost_seq = mm_dlost_seq;
     if (cover) {
         sds tags = replicationMMDataTagsArg();
@@ -44306,14 +44316,21 @@ sds replicationMMSwitchProgress(void) {
     return v;
 }
 
+static uint32_t mmCoverHeldHash(sds mk) {
+    uint64_t h = crc64(0, (const unsigned char *)mk, sdslen(mk));
+    return (uint32_t)(h ^ (h >> 32));
+}
+
 /* The data covers that this node sends to the peer at host:port with PSYNC (MM-COVER <progress>, mmDataCoverProgress())
  * for a full sync with merge, so that the primary can send an RDB without the keys whose writes this node has (replicationMMRdbFilterBegin()).
  * Also in a restart repair: the data covers are then those of the loaded save, raised only by the merges of the repair
  * (mm_dcover.floor_unknown), so the merges from the upstreams send only the keys with writes after the save.
  * NULL (an RDB with all keys) after a start without the data before its first full sync (mm_cover_unsynced), in
  * cluster mode, during a failover, or while this node has a divergence with an origin or a repair of a divergence in
- * its queue: the cause of a divergence is outside the frames, so no cover can show it. */
-sds replicationMMMergeCover(const char *host, int port) {
+ * its queue: the cause of a divergence is outside the frames, so no cover can show it.
+ * The covers show writes that the value of a key on hold does not have (mvccHeldKeys()), so they name these keys, and the RDB
+ * has them in each case. NULL for more than max_held such keys. */
+sds replicationMMMergeCover(const char *host, int port, unsigned long max_held) {
     if (!server.active_replica || !server.multi_master || mm_cover_unsynced || mmClusterProto() ||
         server.failover_state != NO_FAILOVER || replicationMMDivergedOrigins() || server.debug_mm_merge_cover_off ||
         mm_gaps.missed)
@@ -44326,7 +44343,16 @@ sds replicationMMMergeCover(const char *host, int port) {
             if (((mmRepairRequest *)listNodeValue(ln))->full) return NULL;
         }
     }
-    return mmDataCoverProgress(mmDataCoverOwnTo(host, port));
+    dict *held = mvccHeldKeys();
+    if (dictSize(held) > max_held) return NULL;
+    sds v = mmDataCoverProgress(mmDataCoverOwnTo(host, port));
+    if (dictSize(held) == 0) return v;
+    v = sdscat(v, "," MM_COVER_HELD);
+    dictIterator *di = dictGetIterator(held);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) v = sdscatprintf(v, "%08x", mmCoverHeldHash(dictGetKey(de)));
+    dictReleaseIterator(di);
+    return v;
 }
 
 /* Note the data covers of a replica that sent PSYNC ... MM-COVER <progress> and needs a full sync. Only with the EOF
@@ -44417,7 +44443,35 @@ static struct mmRdbFilter {
     int imports; /* The RDB of a merge session leaves out the data of the slots that this node imports. */
     const mmProof *proof; /* Cluster mode, only in mmAwayTest(): what the side without the key had, in place of covers. */
     int slot;
+    uint32_t *held; /* The keys on hold of the replicas (MM_COVER_HELD), sorted: the RDB has them. */
+    size_t nheld;
 } mm_rdb_filter;
+
+static int mmCoverHeldCmp(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Add the keys of a MM_COVER_HELD entry to the filter. Return 0 if the entry is not valid. */
+static int mmRdbFilterTakeHeld(sds entry) {
+    size_t len = sdslen(entry) - MM_COVER_HELD_LEN, n = len / MM_COVER_HELD_DIGITS;
+    const char *p = entry + MM_COVER_HELD_LEN;
+    if (len % MM_COVER_HELD_DIGITS || strspn(p, "0123456789abcdef") != len) return 0;
+    mm_rdb_filter.held = zrealloc(mm_rdb_filter.held, sizeof(uint32_t) * (mm_rdb_filter.nheld + n + 1));
+    for (size_t i = 0; i < n; i++, p += MM_COVER_HELD_DIGITS) {
+        char hex[MM_COVER_HELD_DIGITS + 1] = {0};
+        memcpy(hex, p, MM_COVER_HELD_DIGITS);
+        mm_rdb_filter.held[mm_rdb_filter.nheld++] = (uint32_t)strtoul(hex, NULL, 16);
+    }
+    qsort(mm_rdb_filter.held, mm_rdb_filter.nheld, sizeof(uint32_t), mmCoverHeldCmp);
+    return 1;
+}
+
+static int mmRdbFilterHolds(sds mk) {
+    if (mm_rdb_filter.nheld == 0) return 0;
+    uint32_t h = mmCoverHeldHash(mk);
+    return bsearch(&h, mm_rdb_filter.held, mm_rdb_filter.nheld, sizeof(h), mmCoverHeldCmp) != NULL;
+}
 
 static uint64_t mmRdbFilterCoverOf(const char *origin) {
     for (int i = 0; i < mm_rdb_filter.n; i++)
@@ -44554,6 +44608,7 @@ static int mmRdbFilterDecide(mmRdbFilterDecider *w, uint64_t deadline) {
  * save. steps 1: return -1 if the key has too many clocks for one step; the caller goes on with
  * replicationMMRdbFilterDecider(). */
 static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
+    if (mmRdbFilterHolds(mvcc_key)) return 1;
     if (mmRdbFilterKeyClockKeeps(mvcc_key)) return 1;
     if (mmListHasState(mvcc_key, sdslen(mvcc_key)) || mvccPartialGet(mvcc_key)) return 1;
     dict *logs = mmOpsSnapTable(MM_SNAP_OPS);
@@ -44567,8 +44622,8 @@ static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
     return keep;
 }
 
-/* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the key has
- * no key clock (data without a clock), a list state, a state of older writes that this node can lack (mvccPartialGet()), or
+/* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the replica has the
+ * key on hold (mmRdbFilterHolds()), or the key has no key clock (data without a clock), a list state, a state of older writes that this node can lack (mvccPartialGet()), or
  * a clock (key, element, TTL, register, entry of the log of partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
  * the data of this node, so a merge of the key changes nothing. Always 1 without a filter. */
 int replicationMMRdbFilterKeep(sds mvcc_key) {
@@ -44615,6 +44670,7 @@ struct mmRdbFilter *replicationMMRdbFilterTake(void) {
 void replicationMMRdbFilterFree(struct mmRdbFilter *f) {
     if (f == NULL) return;
     zfree(f->covers);
+    zfree(f->held);
     zfree(f);
 }
 
@@ -44707,6 +44763,11 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
     int n = 0;
     for (int i = 0; entries && i < count; i++) {
         char *end = NULL;
+        if (!strncmp(entries[i], MM_COVER_HELD, MM_COVER_HELD_LEN)) {
+            ok = mmRdbFilterTakeHeld(entries[i]);
+            if (ok) continue;
+            break;
+        }
         if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE + 1 || entries[i][CONFIG_RUN_ID_SIZE] != ':') {
             ok = 0;
             break;
@@ -44814,9 +44875,11 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
     mm_rdb_filter.kept = mm_rdb_filter.skipped = 0;
     server.mm_merge_filter_rdbs++;
     if (n > 1) server.mm_merge_filter_shared++;
+    const char *held = strstr(target->repl_data->mm_merge_cover, "," MM_COVER_HELD);
     if (n == 1)
-        serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s leaves out the keys whose writes the replica has (its cover: %s).",
-                  replicationGetReplicaName(target), target->repl_data->mm_merge_cover);
+        serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s leaves out the keys whose writes the replica has (its cover: %.*s, %zu keys on hold).",
+                  replicationGetReplicaName(target), held ? (int)(held - target->repl_data->mm_merge_cover) : (int)sdslen(target->repl_data->mm_merge_cover),
+                  target->repl_data->mm_merge_cover, mm_rdb_filter.nheld);
     else
         serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of %d replicas (first %s) leaves out the keys whose writes each of them has (the lowest cover of each origin).",
                   n, replicationGetReplicaName(target));
@@ -44872,6 +44935,9 @@ void replicationMMRdbFilterEnd(void) {
     mm_rdb_filter.covers = NULL;
     mm_rdb_filter.imports = 0;
     mm_rdb_filter.n = 0;
+    zfree(mm_rdb_filter.held);
+    mm_rdb_filter.held = NULL;
+    mm_rdb_filter.nheld = 0;
 }
 
 /* The data covers and the highest clocks of each origin in the data of one node, for mmAwayStart(). max: no write of the origin is
@@ -49698,13 +49764,13 @@ int replicaSendPsyncCommand(connection *conn) {
         snprintf(psync_offset, sizeof(psync_offset), "%lld", server.cached_primary->repl_data->reploff + 1);
         serverLog(LL_NOTICE, "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
         mm_switch = replicationMMSwitchProgress();
-        if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover(server.primary_host, server.primary_port);
+        if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover(server.primary_host, server.primary_port, MM_COVER_HELD_MAX);
         mm_psync_dlost_seq = mm_dlost_seq;
     } else {
         serverLog(LL_NOTICE, "Partial resynchronization not possible (no cached primary)");
         psync_replid = "?";
         memcpy(psync_offset, "-1", 3);
-        if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover(server.primary_host, server.primary_port);
+        if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover(server.primary_host, server.primary_port, MM_COVER_HELD_MAX);
         mm_psync_dlost_seq = mm_dlost_seq;
     }
 

@@ -1750,6 +1750,62 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 
+# As the test before, but C sends a filtered RDB. The covers of A show all writes of C, and A does not have their values: the
+# RDB must have the keys on hold.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a filtered RDB has the keys that the other node holds" {
+        lassign $nodes A P C
+        $A set hs 1
+        $A hset hh f 1
+        $A hset srch f 100
+        $C incrby hs 2
+        $C hincrby hh f 2
+        mma_wait_settled $nodes
+        mm_net_cut $net {0} {1 2} reject
+        wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+        $A config set rreplay-pending-max-entries 10000 repl-backlog-size 10mb
+        $A set hs 100
+        $A copy srch hh replace
+        after 50
+        $C incrby hs 5
+        $C hincrby hh f 5
+        wait_for_condition 100 100 {[$P get hs] == 8 && [$P hget hh f] == 8} else {fail "P did not get the writes of C"}
+        foreach n [list $A $P] {$n config set multi-master-ops-keep-memory 0 mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries"}
+        $P config set mvcc-tombstone-max-age 86400
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $C set padc $pad
+            $P set padp $pad
+        }
+        wait_for_condition 100 100 {[$P exists padc]} else {fail "P did not get the last write of C"}
+        $A debug mm-heartbeat-off 1
+        $A config set mm-divergence-repair yes
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 1] src]"
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 3000 10 {[status $A mm_partial_held] == 2} else {fail "no hold"}
+        mm_net_cut $net {0} {1 2} reject
+        # P and C merge, then A and C.
+        foreach n [list $P $C] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[$P get hs] == 105 && [$P hget hh f] == 105} else {fail "P did not get the value of C"}
+        # A continues the stream of C only after a merge (C asks A for no merge here).
+        mm_net_cut $net {1} {2} reject
+        $C debug mm-repair-request-off 1
+        set switch "replica [join [mm_net_addr $net 0] :] after its primary switch"
+        set switches [count_log_message 0 $switch]
+        set filtered [status $A mm_merge_filtered]
+        set skipped [status $A mm_merge_filtered_skipped]
+        $A debug mm-heartbeat-off 0
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net 2] src]"
+        mm_net_control [lindex $net 2] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 300 100 {[$A get hs] == 105 && [$A hget hh f] == 105} else {fail "A did not get the value of C"}
+        assert_equal $switches [count_log_message 0 $switch]
+        assert_equal 1 [expr {[status $A mm_merge_filtered] - $filtered}]
+        assert_morethan [status $A mm_merge_filtered_skipped] $skipped
+        assert_equal 0 [status $A mm_partial_held]
+    }
+}
+
 # P loses the DEL and its own newer partial write in a crash: it saved its RDB before the DEL came. The partial write made
 # the key again on A, and the GC of A removed the tombstone, so the key has no clock there. The old value of P must not win.
 foreach first {P A} {
