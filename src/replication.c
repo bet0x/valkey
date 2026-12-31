@@ -20695,6 +20695,8 @@ static void mmAofMarkEnd(void) {
 
 static sds mm_aof_dcover_last = NULL;
 static long long mm_aof_dcover_pos = -1;
+static sds mm_aof_dcover_wait = NULL;             /* The data covers of a record that waits for pending frames, or NULL. */
+static unsigned long long mm_aof_dcover_need = 0; /* The pending frames that it waits for (mmOpsAckNeedTake()). */
 
 /* The next data cover record of the AOF is written also if the data covers did not change (a new INCR file). */
 static void mmAofDataCoverRecordAgain(void) {
@@ -20702,11 +20704,40 @@ static void mmAofDataCoverRecordAgain(void) {
     mm_aof_dcover_last = NULL;
 }
 
+/* The data covers value of now can count frames that wait in the pending entries of their keys (a link that works in time
+ * slices, a key on hold): they are not in the AOF. Return the data covers that the AOF has, or NULL if there are no new
+ * ones. With pending frames, the value waits until all frames that are pending now applied, as the ACKs of these frames
+ * do (mmOpsAckReady()), and the next call that finds it ready returns it. So a node that always has pending frames
+ * also writes records. A value that waited is used only if the data covers of now are not lower (mmCoverClaimOnlyRaised()):
+ * a new epoch, or lost frames, can lower them. value is owned by the call. */
+static sds mmAofDataCoverReady(sds value) {
+    sds ready = NULL;
+    if (mm_aof_dcover_wait && !mmCoverClaimOnlyRaised(mm_aof_dcover_wait, value)) {
+        sdsfree(mm_aof_dcover_wait);
+        mm_aof_dcover_wait = NULL;
+    }
+    if (mm_aof_dcover_wait && !mmOpsAckReady(mm_aof_dcover_need)) {
+        sdsfree(value);
+        return NULL;
+    }
+    mmOpsAckNeedPending();
+    mm_aof_dcover_need = mmOpsAckNeedTake();
+    if (mm_aof_dcover_need) {
+        ready = mm_aof_dcover_wait;
+        mm_aof_dcover_wait = value;
+        return ready;
+    }
+    sdsfree(mm_aof_dcover_wait);
+    mm_aof_dcover_wait = NULL;
+    return value;
+}
+
 /* Each second with the AOF on: write the data covers of this node (spec 007 D15) to the AOF as
  * MVCCSTATE DCOVER <value of the AUX field mm-data-cover>, if they changed since the last record. Each write that the
  * data covers count went into the AOF before the record, so the last record of an AOF that a crash cut is a lower
  * bound of the loaded data, as the AUX field of the AOF base: the restart repair then merges only the keys with writes
- * after it (replicationMMMergeCover()). A value that only raises clocks (mmCoverClaimOnlyRaised()) is not written while
+ * after it (replicationMMMergeCover()). Frames that wait for their key are not in the AOF: mmAofDataCoverReady().
+ * A value that only raises clocks (mmCoverClaimOnlyRaised()) is not written while
  * the AOF got nothing after the last record: no write came in that the higher clocks count, so the last record stays a
  * lower bound and the restart repair merges the same keys; thus an idle node does not grow its AOF. No record while the
  * AOF does not have all of the data (aof_repl_offsets_suspended: a merge with changes, until the next AOF rewrite),
@@ -20714,9 +20745,13 @@ static void mmAofDataCoverRecordAgain(void) {
 static void mmAofDataCoverRecord(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.aof_state != AOF_ON ||
         server.aof_repl_offsets_suspended || server.aof_last_write_status != C_OK || server.loading ||
-        server.mm_merging > 0)
+        server.mm_merging > 0) {
+        sdsfree(mm_aof_dcover_wait);
+        mm_aof_dcover_wait = NULL;
         return;
-    sds value = replicationMMDataCoverAux();
+    }
+    sds value = mmAofDataCoverReady(replicationMMDataCoverAux());
+    if (value == NULL) return;
     if (mm_aof_dcover_last && !sdscmp(value, mm_aof_dcover_last)) {
         sdsfree(value);
         return;

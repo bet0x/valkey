@@ -1248,6 +1248,65 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 }
 }
 
+# P holds a late INCR of A in the pending entries of its key (DEBUG MM-OPS-HOLD), as a key with a long log does in a
+# catch-up. Its data covers count this frame, and other writes of A go into the AOF of P. The queue cap of A drops the
+# frame, which has no ACK. After a crash of P only the merge from A brings the INCR, and the merge leaves out the keys
+# that the data covers of the AOF count: they must not count the frame. Before, P wrote a data cover record each second
+# while the frame waited, and P did not get the INCR back. After the hold, P writes a record again.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no multi-master-flow-control no}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no multi-master-flow-control no}} {
+    set A [srv -1 client]
+    set P [srv 0 client]
+    set net [mm_net_setup {-1 0}]
+    $A replicaof add {*}[mm_net_addr $net 1]
+    $P replicaof add {*}[mm_net_addr $net 0]
+    set aid [status $A mm_origin_id]
+
+    test {MM AOF: after a crash the merge brings a late write that waited for its key when the last data cover record was written} {
+        mm_aof_mesh_ready [list $A $P] pc:ready1
+        $A set pc:cnt 0
+        $A set pc:free 0
+        mm_aof_mesh_ready [list $A $P] pc:ready2
+        foreach key {pc:free pc:cnt} {
+            mm_net_cut $net {0} {1} drop
+            $A incr $key
+            after 20
+            $P incr $key
+            if {$key eq {pc:cnt}} {$A config set rreplay-pending-max-entries 10}
+            $P debug mm-ops-hold 1
+            mm_net_heal $net
+            wait_for_condition 100 50 {[status $P mm_ops_pending_keys] == 1} else {fail "the late INCR does not wait"}
+            set records [status $P mm_data_cover_aof_records]
+            for {set i 0} {$i < 40} {incr i} {$A set pc:$key:$i v}
+            after 3300
+            assert_equal 1 [status $P mm_ops_pending_keys]
+            if {$key eq {pc:cnt}} break
+            $P debug mm-ops-hold 0
+            wait_for_condition 100 50 {[status $P mm_data_cover_aof_records] > $records && [$P get $key] == 2 && [$A get $key] == 2} else {
+                fail "no data cover record after the hold"
+            }
+        }
+        assert_equal 10 [mm_upstream_line_field $A {*}[mm_net_addr $net 1] replay_pending_frames]
+        $P config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set P [srv 0 client]
+        assert_morethan [status $P mm_data_cover_aof_loaded] 0
+        wait_for_condition 300 100 {[status $P mm_restart_repair] == 0 && [status $P mm_repair_queue] == 0 && [status $P master_link_status] eq {up}} else {
+            fail "the restart repair did not complete"
+        }
+        $A set pc:end 1
+        wait_for_condition 100 100 {[$P get pc:end] eq {1}} else {fail "no replication after the restart"}
+        assert_equal {2 2 40} [list [$A get pc:cnt] [$P get pc:cnt] [llength [$P keys pc:pc:cnt:*]]]
+        wait_for_digest_match [list $A $P]
+    }
+
+    mm_net_stop $net
+}
+}
+}
+
 # DEBUG LOADAOF of an AOF of a version before the frame clock: the base is the RDB of the RDB test (20 own writes of
 # another origin, no AUX mm-frame-clock), the incremental file has a clock and no MVCCSTATE FRAME item. The load must
 # give the frame clock of a start-up load: the clock of the loaded data.
