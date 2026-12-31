@@ -567,17 +567,16 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no aof-use-
 
 # Two nodes. A merges first. Then P merges, and it saves an RDB for about 10 seconds before it removes the elements that A
 # deleted. Return when the GC cutoff of P passed all these writes (some heartbeats after the merge). The save still runs.
-# gc: the GC of A removes the clocks of the new elements before the merge of P (yes), or not (no), or it can do so (any).
+# gc: the GC of A removes the clocks of the new elements, and the tombstones of the list elements of P that A refused, before
+# the merge of P (yes), or not (no), or it can do so (any).
 proc mma_slow_save {A P net keys {gc any}} {
     mma_elem_outage $A $P $net $keys {foreach {type key} $keys {$A del $key}}
     set now [clock microseconds]
+    if {$gc eq {no}} {$A debug mm-gc-pause 1}
     mm_net_control [lindex $net 1] "heal *"
     wait_for_condition 300 100 {[$A exists padp]} else {fail "A did not merge"}
     if {$gc eq {yes}} {wait_for_condition 100 100 {[status $A mvcc_element_clocks] == 0} else {fail "[status $A mvcc_element_clocks] element clocks"}}
-    if {$gc eq {no}} {
-        $A config set mvcc-tombstone-max-age 86400
-        assert {[status $A mvcc_element_clocks] > 0}
-    }
+    if {$gc eq {no}} {assert {[status $A mvcc_element_clocks] > 0}}
     $P config set rdb-key-save-delay [expr {10000000 / ([llength $keys] / 2 + 2)}]
     mm_net_heal $net
     wait_for_condition 300 100 {[status $P rdb_bgsave_in_progress] == 1 && [status $P mm_away_keys_pending] == [llength $keys] / 2} else {
@@ -598,6 +597,7 @@ foreach gc {no yes} {
             wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
             foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key n1]}
             assert_equal 18 [status $P mm_away_elements_removed]
+            $A debug mm-gc-pause 0
             wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "the GC does not go on with the keys"}
         }
     }

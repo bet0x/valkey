@@ -4131,11 +4131,19 @@ void mmListSetsGoneRaise(uint64_t ts) {
     if (ts > mml.sets_gone) mml.sets_gone = ts;
 }
 
+/* Remove the tombstone with the ID key k from the state st of a peer. */
+static void mmlTombDrop(mmListState *st, sds k) {
+    if (dictDelete(st->tombs, k) == DICT_OK) mml.tombstones--;
+}
+
 /* The elements of the list state st that the state other (NULL: no list state) does not have and has no tombstone of, and
  * that a node without them deleted: away tells for the clock of the insert, and of the last LSET, if the node had that
- * write (mmListAway). sets_gone: mmListSetsGone() of the node of st. Return the number of elements, their ID keys in *ids
- * and the clocks of their last writes in *clocks (the caller frees them). */
-static size_t mmlAwayFind(const mmListState *st, const mmListState *other, uint64_t sets_gone, const mmListAway *away, int in, sds **ids, uint64_t **clocks) {
+ * write (mmListAway). A tombstone of other with the clock of the element itself is no delete that a frame gives: a merge
+ * of that node refused the element (mmListAwayRemove()). It counts as no tombstone for an element of this node (in 0), and
+ * other loses it: the element waits for the save, as after the GC of the tombstone.
+ * sets_gone: mmListSetsGone() of the node of st. Return the number of elements, their ID keys in *ids and the clocks of
+ * their last writes in *clocks (the caller frees them). */
+static size_t mmlAwayFind(const mmListState *st, mmListState *other, uint64_t sets_gone, const mmListAway *away, int in, sds **ids, uint64_t **clocks) {
     size_t n = 0, cap = 0;
     *ids = NULL;
     *clocks = NULL;
@@ -4153,10 +4161,12 @@ static size_t mmlAwayFind(const mmListState *st, const mmListState *other, uint6
             sds key = mmlIdKey(&id);
             mmlClock *sc = mmlClockGet(st->sets, key);
             int gone = sc ? away->had(away->privdata, in, sc->ts, mml.origins[sc->origin]) : sets_known;
-            if (!gone || (other && other->tombs && dictFind(other->tombs, key))) {
+            mmlClock *tomb = other ? mmlClockGet(other->tombs, key) : NULL;
+            if (!gone || (tomb && (in || mmlClockCmp(*tomb, c) != 0))) {
                 sdsfree(key);
                 continue;
             }
+            if (tomb) mmlTombDrop(other, key);
             if (n == cap) {
                 cap = cap ? cap * 2 : 16;
                 *ids = zrealloc(*ids, sizeof(sds) * cap);
