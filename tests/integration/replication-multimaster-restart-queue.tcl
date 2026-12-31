@@ -204,3 +204,75 @@ start_server [list tags {"repl external:skip"} overrides $overrides] {
 }
 }
 }
+
+# D is the primary of A and of B, and E has links only with A. A crashes while C and E are down: A asks B and D to merge
+# early. Then E comes back with a write that only its AOF has. A gets it with a merge, so no frame of it goes to B, and B gets
+# it only if A asks B again. C stays down until B has the write.
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+    test "MM restart queue: a later merge of a restart repair gets to the upstreams that merged early, while one upstream is down" {
+        foreach {name level} {A 0 B -1 C -2 D -3 E -4} {
+            set level_of($name) $level
+            set addr($name) [list [srv $level host] [srv $level port]]
+            set node($name) [srv $level client]
+        }
+        foreach {name peers} {A {D C E B} B {D A C} C {B A D} D {B A C} E {A}} {
+            set peers [lassign $peers first]
+            $node($name) replicaof {*}$addr($first)
+            foreach peer $peers {$node($name) replicaof add {*}$addr($peer)}
+        }
+        foreach {name peers} {A 4 B 3 C 3 D 3 E 1} {
+            wait_for_condition 600 100 {
+                [status $node($name) mm_status] eq {ok} && [status $node($name) mm_peers_connected] == $peers && [status $node($name) mm_repair_queue] == 0
+            } else {
+                fail "$name is not ready: [$node($name) info multimaster]"
+            }
+            $node($name) config rewrite
+        }
+        set d_port [lindex $addr(D) 1]
+        assert_equal [list $d_port $d_port] [list [status $node(A) master_port] [status $node(B) master_port]]
+
+        mmrq_stop $level_of(C) kill
+        mmrq_stop $level_of(A) kill
+        $node(E) set only:e v
+        mmrq_stop $level_of(E) kill
+        assert_equal 0 [$node(B) exists only:e]
+
+        restart_server $level_of(A) true false
+        set node(A) [srv $level_of(A) client]
+        wait_for_condition 300 100 {
+            [count_log_message $level_of(A) "This upstream merges from this node now"] >= 2 &&
+            [mm_upstream_line_field $node(A) {*}$addr(B) repair_pending] == 0 && [mm_upstream_line_field $node(A) {*}$addr(D) repair_pending] == 0
+        } else {
+            fail "B and D did not merge early: [mmrq_state]"
+        }
+        assert_equal {1 0} [list [status $node(A) mm_restart_repair] [$node(A) exists only:e]]
+
+        restart_server $level_of(E) true false
+        set node(E) [srv $level_of(E) client]
+        wait_for_condition 300 100 {[$node(A) exists only:e]} else {fail "A did not merge from E: [mmrq_state]"}
+        wait_for_condition 300 100 {[$node(B) exists only:e] && [$node(D) exists only:e]} else {
+            fail "the write that A got with a later merge did not get to B and D: [mmrq_state]"
+        }
+        assert_equal {1 0} [list [status $node(A) mm_restart_repair] [status $node(A) mm_session_fallbacks]]
+        assert_equal $d_port [status $node(B) master_port]
+
+        restart_server $level_of(C) true false
+        set node(C) [srv $level_of(C) client]
+        foreach name {A B C D E} {
+            wait_for_condition 600 100 {
+                [status $node($name) mm_restart_repair] == 0 && [status $node($name) mm_status] eq {ok} &&
+                [$node($name) exists only:e] && [status $node($name) mm_digest] eq [status $node(A) mm_digest]
+            } else {
+                fail "$name did not converge: [mmrq_state]"
+            }
+        }
+    }
+}
+}
+}
+}
+}
