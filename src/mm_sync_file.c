@@ -443,10 +443,14 @@ sds mmSyncFileCatInfo(sds info) {
                         "mm_sync_file_failed:%llu\r\n"
                         "mm_merge_dropped_syncs:%llu\r\n"
                         "mm_merge_kept_syncs:%llu\r\n"
+                        "mm_merged_feeds:%llu\r\n"
+                        "mm_merged_applied:%llu\r\n"
                         "mm_merge_not_in_aof_sec:%lld\r\n"
                         "mm_aof_rewrite_retry_sec:%lld\r\n",
                         server.mm_sync_files, files ? listLength(files) : 0UL, bytes, server.mm_sync_file_no_space,
                         server.mm_sync_file_disk_full, server.mm_sync_file_failed, server.mm_merge_dropped_syncs,
                         server.mm_merge_kept_syncs,
+                        server.mm_merged_feeds,
+                        server.mm_merged_applied,
                         replicationMMMergeNotInAofSec(), aofRewriteRetrySec());
 }

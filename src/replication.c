@@ -4573,6 +4573,11 @@ static void replicationMMReplicaFollows(client *replica);
 static void replicationMMSyncBeforeMergeDone(client *replica);
 static int replicationMMKeptReplicaMatch(client *c, const char *replid, long long psync_offset);
 static int replicationMMSwitchFind(client *c, long long *offset, int *db);
+static void mmMergedIdsClear(void);
+static void mmMergedReset(void);
+static int mmMergedIdMatch(client *c, const char *id, long long psync_offset);
+static int mmMergedPsyncRefused(client *c, long long psync_offset);
+static int mmMergedAnnounce(void);
 static int mmSwitchFrameIsCopy(client *c, sds origin);
 static void replicationMMKeptReplicaRestart(client *c, sds value);
 static int mvccIsSequenceObject(robj *o);
@@ -21637,7 +21642,10 @@ static dictType mvccNameSetDictType = {
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark()). The AOF load and a plain replica remove the entries of
  *     its log up to ts
  *   OPSGONE <ts>: the newest partial write whose GC mark is gone (replicationMMOpMarkGone())
- *   UNSHOWN <ts>: the clock unshown of mm_unclocked, only in the AOF
+ *   UNSHOWN <ts>: the clock unshown of mm_unclocked, in the AOF and in a record of merged keys
+ *   MERGED <db> <key> <ttl> <payload>: the value of a key after a merge of the primary, before the items of its state (to
+ *     the plain replicas: mvccStateRecordAddMerged())
+ *   REPLID <id>: the replication ID of the primary after this record, the last item of a record of merged keys
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
  *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
  *     ts 0 removes it (to the replicas: mvccStreamGroupChanged())
@@ -22208,7 +22216,7 @@ static void mvccStateRecordAddFrame(mvccStateRecord *r) {
 void replicationMMAofFeed(void) {
     int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
     int gone = mvccAofTracking() && mvcc_ages.ops_gone > mm_aof_ops_gone;
-    int unshown = server.active_replica && server.multi_master && mvccAofTracking() && mm_unclocked.changed;
+    int unshown = mvccAofTracking() && mm_unclocked.changed;
     if (!frame && !gone && !unshown && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
     if (server.aof_state == AOF_OFF) {
         dictEmpty(mvcc_aof_dirty, NULL);
@@ -22684,6 +22692,229 @@ void mvccStreamGroupChanged(client *c, robj *key, sds name, int created) {
     zfree(r.argv);
 }
 
+/* ---- The merged keys for the plain replicas (spec 005) ----
+ * A merge is not in the replication stream. The node sends the keys that the merge changed to its plain replicas as one
+ * MVCCSTATE command: clocks and floors, for each key a MERGED item and its state, and as the last item REPLID, the new
+ * replication ID of the node. A plain replica runs the command as one step, gives it to its own replicas as it is, and takes
+ * the ID after it (replicationMMMergedDone()). So all of them change the ID at the same offset.
+ * An older version answers an unknown item with an error and goes on without the data. So the node closes each replica that
+ * did not tell that it knows the items (REPLCONF ACK MM-MERGED 1, or capa mm-merged) before it sends or applies them,
+ * and such a replica gets no partial sync from a position before the last of these commands. A multi-master node does not
+ * tell it: it ignores the MVCCSTATE commands of its primary, and gets the data with its own merge. */
+#define MM_MERGED_IDS_MAX 1024
+
+/* An old replication ID: a replica that knows the items can continue from it up to the offset end. */
+typedef struct mmMergedId {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    long long end;
+} mmMergedId;
+
+/* start: the stream offset before the last command with merged keys, -1 if there is none. sending: the ID changes because of
+ * a command that this node sends, so the old IDs stay valid. next, failed: what replicationMMMergedDone() does after the
+ * command of the primary that runs now. */
+static struct {
+    mmMergedId *ids;
+    int n;
+    int cap;
+    long long start;
+    int sending;
+    char next[CONFIG_RUN_ID_SIZE + 1];
+    int failed;
+} mm_merged = {.start = -1};
+
+/* The history of this node goes on without the merged keys in the stream: no replica can continue from an old ID. */
+static void mmMergedIdsClear(void) {
+    if (!mm_merged.sending) mm_merged.n = 0;
+}
+
+/* The backlog goes away: also the position of the last command. */
+static void mmMergedReset(void) {
+    mm_merged.n = 0;
+    mm_merged.start = -1;
+}
+
+/* The history of id ends at the current offset with a command of merged keys. IDs that end before the backlog go. */
+static void mmMergedIdAdd(const char *id) {
+    int n = 0;
+    for (int i = 0; i < mm_merged.n; i++)
+        if (server.repl_backlog && mm_merged.ids[i].end + 1 >= server.repl_backlog->offset) mm_merged.ids[n++] = mm_merged.ids[i];
+    if (n == MM_MERGED_IDS_MAX) memmove(mm_merged.ids, mm_merged.ids + 1, sizeof(mmMergedId) * --n);
+    if (n == mm_merged.cap) {
+        mm_merged.cap = mm_merged.cap ? mm_merged.cap * 2 : 8;
+        mm_merged.ids = zrealloc(mm_merged.ids, sizeof(mmMergedId) * mm_merged.cap);
+    }
+    valkey_strlcpy(mm_merged.ids[n].id, id, sizeof(mm_merged.ids[n].id));
+    mm_merged.ids[n].end = server.primary_repl_offset;
+    mm_merged.n = n + 1;
+}
+
+/* Return 1 if the replica c knows the items of merged keys. */
+static int mmMergedKnows(client *c) {
+    return c->repl_data->mm_merged == 1;
+}
+
+/* Return 1 if the replica c, which asks for the stream of id from psync_offset, can continue: id is an ID from before a
+ * command with merged keys, and the stream from there has all of these commands. */
+static int mmMergedIdMatch(client *c, const char *id, long long psync_offset) {
+    if (!mmMergedKnows(c)) return 0;
+    for (int i = 0; i < mm_merged.n; i++)
+        if (!strcasecmp(mm_merged.ids[i].id, id)) return psync_offset <= mm_merged.ids[i].end + 1;
+    return 0;
+}
+
+/* Return 1 if the replica c does not know the items and asks for the stream from before the last command that has them: it
+ * needs a full sync. */
+static int mmMergedPsyncRefused(client *c, long long psync_offset) {
+    if (mm_merged.start < 0 || mmMergedKnows(c) || psync_offset > mm_merged.start + 1) return 0;
+    serverLog(LL_NOTICE,
+              "Partial resynchronization of replica %s not accepted: the stream after offset %lld has the keys of a "
+              "multi-master merge, and the replica did not tell that it knows them (replica request was offset %lld).",
+              replicationGetReplicaName(c), mm_merged.start, psync_offset);
+    return 1;
+}
+
+/* Close the replicas that have a stream and do not know the items. A replica that waits for its RDB stays: the RDB has the
+ * merged data. */
+static void mmMergedCloseOld(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (mmMergedKnows(replica) || replica->flag.monitor || replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START) continue;
+        serverLog(LL_NOTICE, "The link of replica %s closes: it does not know the keys of a multi-master merge in the stream. It must do a full sync.",
+                  replicationGetReplicaName(replica));
+        replica->flag.protected_rdb_channel = 0;
+        freeClient(replica);
+    }
+}
+
+/* Return 1 if this node tells its primary that it knows the items: it is a plain replica of a node with the multi-master
+ * rules. Upstream Valkey does not get this option. */
+static int mmMergedAnnounce(void) {
+    return !(server.active_replica && server.multi_master) && replicationMMRules() && !server.debug_mm_no_merged;
+}
+
+/* Add the value of a key (MERGED <db> <key> <ttl> <DUMP payload>, ttl 0: none, an empty payload: the key does not exist) and
+ * then its full MVCC state. */
+static void mvccStateRecordAddMerged(mvccStateRecord *r, sds mvcc_key) {
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    int dbid = (int)ntohu64(dbid_be), argc;
+    robj *key = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    robj **argv = replicationMMFullKeyArgv(dbid, key, &argc);
+    mvccStateRecordAdd(r, createStringObject("MERGED", 6));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong(dbid));
+    mvccStateRecordAdd(r, key);
+    if (argc > 3) {
+        incrRefCount(argv[2]);
+        incrRefCount(argv[3]);
+    }
+    mvccStateRecordAdd(r, argc > 3 ? argv[2] : createStringObjectFromLongLong(0));
+    mvccStateRecordAdd(r, argc > 3 ? argv[3] : createStringObject("", 0));
+    freeOwnedArgvVector(argv, argc);
+    mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcClock(server.mvcc_key_clock, mvcc_key) : NULL;
+    mvccStateRecordAddKey(r, mvcc_key, e ? e->clock : 0);
+    mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
+    mvccStateRecordAddOps(r, mvcc_key, sdslen(mvcc_key));
+    uint64_t mark = mmOpsGcMark(mvcc_key, sdslen(mvcc_key));
+    if (mark) {
+        mvccStateRecordAdd(r, createStringObject("OPSMARK", 7));
+        mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+        mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mark));
+    }
+}
+
+/* The items before the keys: the clock of the node and each limit that a replica must not have too low. */
+static void mvccStateRecordAddLimits(mvccStateRecord *r) {
+    mvccStateRecordAddClock(r);
+    if (!replicationMMAddWins() && replicationMMGcHigh()) {
+        mvccStateRecordAdd(r, createStringObject("GCHIGH", 6));
+        mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)replicationMMGcHigh()));
+    }
+    mvccStateRecordAddOpsFloor(r);
+    mvccStateRecordAddOpsGone(r);
+    mvccStateRecordAddUnshown(r);
+}
+
+/* Send the record of merged keys r to the stream of this node, with a new replication ID as its last item. The caller adds
+ * the limits and the keys, and closed each replica that does not know the items. */
+static void mmMergedSend(mvccStateRecord *r) {
+    char old[CONFIG_RUN_ID_SIZE + 1];
+    valkey_strlcpy(old, server.replid, sizeof(old));
+    mm_merged.sending = 1;
+    changeReplicationId();
+    mm_merged.sending = 0;
+    mvccStateRecordAdd(r, createStringObject("REPLID", 6));
+    mvccStateRecordAdd(r, createStringObject(server.replid, CONFIG_RUN_ID_SIZE));
+    mm_merged.start = server.primary_repl_offset;
+    replicationFeedReplicasMMLocal(-1, r->argv, r->argc);
+    mmMergedIdAdd(old);
+    server.mm_merged_feeds++;
+}
+
+/* DEBUG MM-MERGED-FEED: send these keys as at the end of a merge. */
+int replicationMMMergedFeedKeys(int dbid, robj **keys, int n) {
+    if (!server.active_replica || !server.multi_master || server.repl_backlog == NULL) return C_ERR;
+    mmMergedCloseOld();
+    mvccStateRecord r = {0};
+    mvccStateRecordAddLimits(&r);
+    for (int i = 0; i < n; i++) {
+        sds mk = mvccComposeKey(dbid, keys[i]);
+        mvccStateRecordAddMerged(&r, mk);
+        sdsfree(mk);
+    }
+    mmMergedSend(&r);
+    clearReplicationId2();
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    return C_OK;
+}
+
+/* Apply a MERGED item: the key gets this value (RESTORE), or goes (DEL). The AOF gets these commands. Return C_ERR if the
+ * item is not valid. */
+static int mvccStateApplyMerged(robj *db, robj *key, robj *ttl, robj *payload) {
+    long long dbid, when;
+    if (getLongLongFromObject(db, &dbid) != C_OK || dbid < 0 || dbid >= server.dbnum || getLongLongFromObject(ttl, &when) != C_OK || when < 0 ||
+        !sdsEncodedObject(key) || !sdsEncodedObject(payload))
+        return C_ERR;
+    robj **argv;
+    if (sdslen(objectGetVal(payload)) == 0) {
+        if (dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(key)) == NULL) return C_OK;
+        argv = mvccArgv(2, "DEL", key);
+        mvccExecLocal((int)dbid, argv, 2);
+        return C_OK;
+    }
+    argv = mvccArgv(when ? 6 : 5, "RESTORE", key);
+    argv[2] = ttl;
+    argv[3] = payload;
+    incrRefCount(ttl);
+    incrRefCount(payload);
+    argv[4] = createStringObject("REPLACE", 7);
+    if (when) argv[5] = createStringObject("ABSTTL", 6);
+    long long dirty = server.dirty;
+    mvccExecLocal((int)dbid, argv, when ? 6 : 5);
+    return server.dirty != dirty ? C_OK : C_ERR;
+}
+
+/* The command of the primary is applied and in the stream of this node. A command with merged keys gives the new ID of the
+ * primary. fed_from: the stream offset before the command, -1 if it is not in the stream. If an item was not valid, the
+ * data of this node is not the data of the primary: the node forgets its position and does a full sync. */
+void replicationMMMergedDone(client *c, long long fed_from) {
+    if (mm_merged.failed) {
+        serverLog(LL_WARNING, "The keys of a multi-master merge in the stream of the primary are not valid here. This node does a full sync.");
+        memset(c->repl_data->replid, '0', CONFIG_RUN_ID_SIZE);
+        mm_merged.failed = 0;
+        freeClientAsync(c);
+    } else if (mm_merged.next[0]) {
+        mm_merged.start = fed_from;
+        mmMergedIdAdd(server.replid);
+        memcpy(server.replid, mm_merged.next, sizeof(server.replid));
+        memcpy(c->repl_data->replid, mm_merged.next, sizeof(server.replid));
+    }
+    mm_merged.next[0] = '\0';
+}
+
 /* Return 1 if the client can run MVCCSTATE: the AOF load, the primary link (the items in the stream of a multi-master
  * primary, also on a plain replica) and on a multi-master node the slot import client of an atomic slot migration.
  * An active multi-master node ignores the items of its primary link (replicationMMHandlePrimaryLocalCommand()). */
@@ -22709,7 +22940,9 @@ static int mvccStateClock(robj *o, uint64_t *ts, int zero_ok) {
  * LIST and LISTBASE: the node that wrote the state can have removed the clock of an LSET, and the item does not tell it
  * (mmListSetsGone()).
  * ELEMREM <db> <command> <key> ...: a command that removes elements of a key (mmAwayFeed()), the last item of its record.
- * The AOF gets the command itself. An AOF of an older version also has the item after the command, and the load ignores it. */
+ * The AOF gets the command itself. An AOF of an older version also has the item after the command, and the load ignores it.
+ * MERGED and REPLID: the keys that a merge of the primary changed (mvccStateRecordAddMerged(), mmMergedSend()). A plain
+ * replica that cannot apply such a record does a full sync. The AOF gets the commands and the state, not the record. */
 void mvccstateCommand(client *c) {
     if (!mvccStateClientAllowed(c)) {
         addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
@@ -22717,7 +22950,11 @@ void mvccstateCommand(client *c) {
     }
     replicationMMNoteFrameReceived(c, 0);
     if (c->id == CLIENT_ID_AOF) mm_frame_clock_needed = 1;
-    int j = 1, partial_at = 0;
+    int j = 1, partial_at = 0, merged = c->flag.primary && c->argc > 3 && !strcasecmp(objectGetVal(c->argv[c->argc - 2]), "REPLID");
+    if (merged) {
+        preventCommandPropagation(c);
+        mmMergedCloseOld();
+    }
     while (j < c->argc) {
         const char *item = objectGetVal(c->argv[j]);
         long long ts, dbid, delete_keys;
@@ -22783,6 +23020,14 @@ void mvccstateCommand(client *c) {
             server.mm_primary_rules = (int)ts;
             replicationMMUpdateContentTracking();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
+            j += 2;
+        } else if (!strcasecmp(item, "MERGED") && j + 4 < c->argc && c->flag.primary && !(server.active_replica && server.multi_master)) {
+            if (mvccStateApplyMerged(c->argv[j + 1], c->argv[j + 2], c->argv[j + 3], c->argv[j + 4]) != C_OK) break;
+            server.mm_merged_applied++;
+            j += 5;
+        } else if (!strcasecmp(item, "REPLID") && j + 2 == c->argc && c->flag.primary && !(server.active_replica && server.multi_master) &&
+                   sdsEncodedObject(c->argv[j + 1]) && sdslen(objectGetVal(c->argv[j + 1])) == CONFIG_RUN_ID_SIZE) {
+            valkey_strlcpy(mm_merged.next, objectGetVal(c->argv[j + 1]), sizeof(mm_merged.next));
             j += 2;
         } else if (!strcasecmp(item, "ELEMREM") && j + 4 < c->argc && (c->flag.primary || c->id == CLIENT_ID_AOF) &&
                    getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK && dbid >= 0 && dbid < server.dbnum) {
@@ -22877,10 +23122,8 @@ void mvccstateCommand(client *c) {
             if (c->id == CLIENT_ID_AOF) mm_ops_gone_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "UNSHOWN") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
-            if (c->id == CLIENT_ID_AOF) {
-                mmUnshownRaise(clk);
-                mm_unshown_known = 1;
-            }
+            if (c->id == CLIENT_ID_AOF || c->flag.primary) mmUnshownRaise(clk);
+            if (c->id == CLIENT_ID_AOF) mm_unshown_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "OPSFLOOR") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if ((c->id == CLIENT_ID_AOF || c->flag.primary) && clk > mmOpsGcFloor()) mmOpsSetGcFloor(clk);
@@ -22908,6 +23151,7 @@ void mvccstateCommand(client *c) {
     }
     if (j < c->argc) {
         serverLog(LL_WARNING, "MVCCSTATE: item %d of the record is not valid. The MVCC state of the AOF can be incomplete.", j);
+        if (merged) mm_merged.failed = 1;
         addReplyError(c, "MVCCSTATE item is not valid");
         return;
     }
@@ -28141,6 +28385,7 @@ void freeReplicationBacklog(void) {
     server.repl_backlog = NULL;
     replicationMMSkipReset();
     replicationMMSwitchReset();
+    mmMergedReset();
 }
 
 /* To make search offset from replication buffer blocks quickly
@@ -39346,6 +39591,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     int mm_switch_db = -1;
     if (!mm_kept && strcasecmp(primary_replid, server.replid) &&
         (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset) &&
+        !mmMergedIdMatch(c, primary_replid, psync_offset) &&
         !replicationMMSwitchFind(c, &psync_offset, &mm_switch_db)) {
         /* Replid "?" is used by replicas that want to force a full resync. */
         if (primary_replid[0] != '?') {
@@ -39405,6 +39651,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         }
     }
     if (replicationMMGcPsyncMissed(c, psync_offset)) goto need_full_resync;
+    if (!mm_kept && mm_switch_db < 0 && mmMergedPsyncRefused(c, psync_offset)) goto need_full_resync;
 
     /* There are two scenarios that lead to this point. One is that we are able
      * to perform a partial resync with the replica. The second is that the replica
@@ -40421,6 +40668,8 @@ static void replconfMMCapa(client *c, const char *capa) {
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_KC;
     else if (!strcasecmp(capa, REPLICA_CAPA_MM_RESTART_STR))
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_MERGED_STR))
+        c->repl_data->mm_merged = 1;
 }
 
 /* REPLCONF <option> <value> <option> <value> ...
@@ -41148,10 +41397,13 @@ void replconfCommand(client *c) {
                 for (int k = j + 2; k + 1 < c->argc; k += 2)
                     if (!strcasecmp(objectGetVal(c->argv[k]), "mm-writer")) mmWriterStateReceive(c, objectGetVal(c->argv[k + 1]));
             }
-            int elems = 0;
-            for (int k = j + 2; k + 1 < c->argc; k += 2)
+            int elems = 0, merged = 0;
+            for (int k = j + 2; k + 1 < c->argc; k += 2) {
                 if (!strcasecmp(objectGetVal(c->argv[k]), "mm-elems")) elems = !strcmp(objectGetVal(c->argv[k + 1]), "1");
+                if (!strcasecmp(objectGetVal(c->argv[k]), "mm-merged")) merged = !strcmp(objectGetVal(c->argv[k + 1]), "1");
+            }
             mvccGcReplicaElems(c, elems);
+            c->repl_data->mm_merged = merged ? 1 : -1;
             c->repl_data->repl_ack_time = server.unixtime;
             /* If this was a diskless replication, we need to really put
              * the replica online when the first ACK is received (which
@@ -44473,6 +44725,7 @@ void changeReplicationId(void) {
         getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
     replicationMMKeptReplicasClear();
+    mmMergedIdsClear();
 }
 
 /* Clear (invalidate) the secondary replication ID. This happens, for
@@ -51683,6 +51936,14 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_MM_KC_STR);
         argc++;
     }
+    if (mmMergedAnnounce()) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_MM_MERGED_STR;
+        lens[argc] = strlen(REPLICA_CAPA_MM_MERGED_STR);
+        argc++;
+    }
     compressionAlgo advertised_algo = replCompressionAlgorithm();
     argc = appendReplCompressionCapabilities(argv, lens, sizeof(argv) / sizeof(*argv), argc,
                                              advertised_algo);
@@ -54004,8 +54265,8 @@ void replicationSendAck(void) {
         char writer[64];
         int writer_len = mmWriterStateValue(writer, sizeof(writer));
         c->flag.primary_force_reply = 1;
-        int elems = mvccGcElemsAnnounce();
-        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0) + (elems ? 2 : 0));
+        int elems = mvccGcElemsAnnounce(), merged = mmMergedAnnounce();
+        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0) + (elems ? 2 : 0) + (merged ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
@@ -54020,6 +54281,10 @@ void replicationSendAck(void) {
         }
         if (elems) {
             addReplyBulkCString(c, "MM-ELEMS");
+            addReplyBulkCString(c, "1");
+        }
+        if (merged) {
+            addReplyBulkCString(c, "MM-MERGED");
             addReplyBulkCString(c, "1");
         }
         c->flag.primary_force_reply = 0;

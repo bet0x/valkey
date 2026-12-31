@@ -510,6 +510,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_GETACK_STR "mm-getack"
 #define REPLICA_CAPA_MM_RESTART_STR "mm-restart"
 #define REPLICA_CAPA_MM_KC_STR "mm-kc"
+#define REPLICA_CAPA_MM_MERGED_STR "mm-merged" /* Sets mm_merged of the replica link, as MM-MERGED 1 of REPLCONF ACK. */
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1468,6 +1469,7 @@ typedef struct ClientReplicationData {
     int mm_writer_state_mode;                /* REPLCONF ACK MM-WRITER: 1 if the writer mode of the replica is on. */
     unsigned long long mm_writer_state_pending; /* REPLCONF ACK MM-WRITER: the writer frames of the replica without an ACK. */
     int mm_elems;                               /* REPLCONF ACK MM-ELEMS on a replica link: 1 if the replica knows MVCCSTATE ELEMS, -1 if not, 0 before its first ACK. */
+    int mm_merged;                              /* REPLCONF ACK MM-MERGED or capa mm-merged: 1 if the replica applies MVCCSTATE MERGED, -1 if not, 0 if not known. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     int mm_boot_known;                       /* 1 if this node had the progress of the process of REPLCONF mm-boot before this link (an earlier link of it). */
@@ -3000,6 +3002,8 @@ struct valkeyServer {
     unsigned long long mm_sync_file_no_space;                    /* Full syncs that used fork because the disk had too little free space for the file. */
     unsigned long long mm_sync_file_failed;                      /* Full syncs without a fork that stopped with an error. */
     unsigned long long mm_sync_file_disk_full;                   /* Of mm_sync_file_failed: the disk became full. */
+    unsigned long long mm_merged_feeds;                          /* MVCCSTATE commands with merged keys that this node sent. */
+    unsigned long long mm_merged_applied;                        /* Merged keys that this node applied from its primary. */
     unsigned long long mm_merge_kept_syncs;                      /* Full syncs that a merge with changes of this node did not stop. */
     unsigned long long mm_merge_dropped_syncs;                   /* Replicas whose full sync a merge with changes of this node stopped. */
     int mm_sync_use_fork;                                        /* The next full sync uses fork: the last one without a fork failed. */
@@ -3221,6 +3225,7 @@ struct valkeyServer {
     uint32_t debug_slot_migration_prevent_failover : 1;
     uint32_t debug_slot_migration_mm_no_applied : 1;
     /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
+    uint32_t debug_mm_no_merged : 1; /* DEBUG MM-MERGED-CAPA 0: this replica does not tell that it applies MVCCSTATE MERGED. */
     uint32_t debug_mm_gc_pause : 1;
     uint32_t debug_mm_switch_oldest : 1; /* A primary switch without a full sync starts at the oldest position of the stream. */
     /* Multi-master debug config: when set, the slot maps of the peer clusters are not refreshed. */
@@ -4565,6 +4570,8 @@ long long replicationMMSkipPlanWritten(client *c, ssize_t written);
 sds replicationMMSkipInfo(sds info);
 long long replicationMMSkipReceived(client *c, long long prev_offset);
 void replicationMMSkipNoteFed(client *c, long long prev_offset, long long fed_from);
+void replicationMMMergedDone(client *c, long long fed_from);
+int replicationMMMergedFeedKeys(int dbid, robj **keys, int n);
 void replicationMMSkipFree(client *c);
 void replicationMMFlowCron(void);
 const char *replicationMMFlowStalledIds(void);

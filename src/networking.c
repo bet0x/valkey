@@ -4674,6 +4674,7 @@ void commandProcessed(client *c) {
         }
     }
     if (c->repl_data->mm_skip_note[0]) replicationMMSkipNoteFed(c, prev_offset, fed_from);
+    if (c->flag.primary) replicationMMMergedDone(c, fed_from);
     /* The imported writes are now covered by primary_repl_offset: stamp what
      * postExecutionUnitOperations() deferred for the import. Not gated on the
      * current config: a pending stamp is settled even if the feature was

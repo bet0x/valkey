@@ -565,6 +565,12 @@ void debugCommand(client *c) {
             "    Set the longest time that a merge holds a key whose newest value is not known.",
             "MM-GC-MARK <key>",
             "    The GC mark of a key: for each origin (- if not known) the clock of its newest partial write that left the log.",
+            "MM-MERGED-CAPA <0|1>",
+            "    Setting it to 0 makes a plain replica act as an older version, which does not know the merged keys in the",
+            "    replication stream (MVCCSTATE MERGED).",
+            "MM-MERGED-FEED <key> [<key> ...]",
+            "    Send the value and the MVCC state of the keys to the plain replicas and take a new replication ID, as at the",
+            "    end of a merge.",
             "MM-GC-PAUSE <0|1>",
             "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
             "MM-SWITCH-OLDEST <0|1>",
@@ -811,6 +817,15 @@ void debugCommand(client *c) {
         long long ms;
         if (getLongLongFromObjectOrReply(c, c->argv[2], &ms, NULL) != C_OK) return;
         replicationMMPartialHoldTime(ms < 0 ? 0 : ms);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merged-capa") && c->argc == 3) {
+        server.debug_mm_no_merged = (atoi(objectGetVal(c->argv[2])) == 0);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merged-feed") && c->argc >= 3) {
+        if (replicationMMMergedFeedKeys(c->db->id, c->argv + 2, c->argc - 2) != C_OK) {
+            addReplyError(c, "This node has no replication stream with the multi-master rules");
+            return;
+        }
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
