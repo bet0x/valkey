@@ -1560,6 +1560,41 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 }
 
+# A plain replica R of A gets the changes of the merges of A in the stream. A merge starts the hold of two keys and a later one
+# ends it: R has the same keys on hold and the same GC marks, also after a load of its AOF.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    test "MM away: a plain replica gets the start and the end of the hold of a key with the keys of the merges" {
+        lassign $nodes A P C
+        start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0 appendonly yes auto-aof-rewrite-percentage 0}} {
+            set R [srv 0 client]
+            $R replicaof [srv -3 host] [srv -3 port]
+            wait_for_condition 200 100 {[status $R master_link_status] eq {up}} else {fail "no sync of the plain replica"}
+            waitForBgrewriteaof $R
+            # A has few keys: without this its merge takes the key clocks of the peer as a whole, and R does a full sync.
+            $A debug mm-merge-per-key 1
+            set full [count_log_message 0 "Full resync from primary"]
+            set state {{n} {list [status $n mm_partial_held] [status $n mm_digest] [lsort [split [$n debug mm-gc-mark hs] ,]] [lsort [split [$n debug mm-gc-mark hh] ,]] [$n get hs] [$n hget hh f]}}
+            mma_third_hold $nodes $net
+            foreach load {0 1} {
+                if {$load} {$R debug loadaof}
+                wait_for_condition 100 100 {[apply $state $R] eq [apply $state $A]} else {fail "hold (load $load): [apply $state $A], [apply $state $R]"}
+            }
+            assert_equal 2 [status $R mm_partial_held]
+            mm_net_heal $net
+            wait_for_condition 600 100 {[lsort -unique [lmap n $nodes {list [$n get hs] [$n hget hh f]}]] eq {{105 105}} && [mma_equal $nodes]} else {
+                fail "no convergence"
+            }
+            foreach load {0 1} {
+                if {$load} {$R debug loadaof}
+                wait_for_condition 100 100 {[apply $state $R] eq [apply $state $A]} else {fail "end (load $load): [apply $state $A], [apply $state $R]"}
+            }
+            assert_equal 0 [status $R mm_partial_held]
+            assert_equal $full [count_log_message 0 "Full resync from primary"]
+            assert_morethan [status $R mm_merged_applied] 0
+        }
+    }
+}
+
 # The same with a fixed order. P: C merges the data of P before it has the overwrite of A. The value of P does not have that
 # overwrite, so C keeps its log, also when the progress of all nodes passes its writes. A: A merges the data of C before C has
 # the overwrite. The GC mark of A, from its merge with P, takes the writes out of the log of C, and that log then does not

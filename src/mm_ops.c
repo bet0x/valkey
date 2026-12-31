@@ -6988,6 +6988,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
     while ((de = dictNext(di)) != NULL) {
         mmoKey *m = dictGetVal(de);
         if (m->dbid < 0) continue;
+        replicationMMMergedNote(dictGetKey(de), sdslen(dictGetKey(de)));
         mmoKey *k = mmoKeyGet(m->dbid, m->key, 1);
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
@@ -7287,6 +7288,17 @@ void mmOpsRaiseGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOri
         }
     }
     sdsfree(key);
+    for (int i = 0; i < n; i++) mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, o[i].origin, o[i].ts);
+}
+
+/* Replace the GC mark of a key with these origins (n 0: no mark). */
+void mmOpsSetGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOrigin *o, int n) {
+    sds mk = sdsnewlen(mvcc_key, len);
+    if (mmo.marks && dictFind(mmo.marks, mk)) {
+        mmSnapBefore(MM_SNAP_MARKS, mk);
+        dictDelete(mmo.marks, mk);
+    }
+    sdsfree(mk);
     for (int i = 0; i < n; i++) mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, o[i].origin, o[i].ts);
 }
 

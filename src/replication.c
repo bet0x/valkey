@@ -4539,9 +4539,20 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
 static void mvccClockRaise(uint64_t ts);
-static void mvccMergeNoteChange(void);
-static void mvccMergeNoteChanges(unsigned long n);
-static void mvccMergeNoteStateChange(int removable);
+static void mvccMergeNoteChange(int dbid, robj *keyobj);
+static void mvccMergeNoteChangeOf(sds mvcc_key);
+static void mvccMergeNoteStateChange(int dbid, robj *keyobj, int removable);
+static void mmMergedNote(sds mvcc_key);
+static void mmMergedNoteName(int dbid, sds key);
+static client *replicationDualChannelOtherLink(client *replica);
+static sds mmFuncEncode(int with_code);
+static void mmMergedNoteKey(int dbid, robj *keyobj);
+static void mmMergedNoteFlush(int dbid, uint64_t ts, const unsigned char *slots);
+static void mmMergedNoteFuncs(void);
+static void mmMergedNoteOther(const char *why);
+static void mmMergedBegin(void);
+int mm_merged_notes = 0;                      /* The current merge notes the keys that it changes for the plain replicas. */
+static long long mm_merged_known_offset = -1; /* The stream offset when a replica that knows the merged keys was last attached. */
 static int mvccGcRemoves(uint64_t ts);
 static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists);
 static sds mvccKeyClockSnapshot(int dbid, robj *keyobj);
@@ -14115,6 +14126,7 @@ static void mvccMergeUnmarkKey(int dbid, robj *keyobj) {
 
 /* signalModifiedKey() in a merge (server.mm_merging > 0): the merge changed the value of the key. */
 void replicationMMMergeKeyChanged(serverDb *db, robj *keyobj) {
+    mmMergedNoteKey(db->id, keyobj);
     mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_VALUE);
 }
 
@@ -15198,7 +15210,10 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mmAwayNoteElems(rsi);
     mvccMergeRdbState(rsi);
     mmAwayCollect(rsi);
-    if (mm_merge_bulk) mvccMergeNoteChanges(mm_merge_bulk_open);
+    if (mm_merge_bulk) {
+        mm_merge_changes += mm_merge_bulk_open;
+        mmMergedNoteOther("the merge took the key clocks of the peer as a whole");
+    }
     mvccMergeOpsEnd(rsi);
     mvccMergeHeldEnd(rsi->mm_origin_id);
     mvccMergePartialEnd();
@@ -17297,7 +17312,10 @@ static void mvccHeldMergeEnd(void) {
     dictEntry *de;
     while (di && (de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
-        if (!(mvcc_held.merge && dictFind(mvcc_held.merge, mk)) && mvccHeldDrop(mk)) mvccHeldPut(&mvcc_held.changed, mk, 0);
+        if (!(mvcc_held.merge && dictFind(mvcc_held.merge, mk)) && mvccHeldDrop(mk)) {
+            mvccHeldPut(&mvcc_held.changed, mk, 0);
+            mmMergedNote(mk);
+        }
     }
     if (di) dictReleaseIterator(di);
     di = mvcc_held.merge ? dictGetIterator(mvcc_held.merge) : NULL;
@@ -17312,6 +17330,7 @@ static void mvccHeldMergeEnd(void) {
         if (since == 0 || (was && clock == 0)) continue;
         mvccHeldPut(&mvcc_held.now, mk, clock);
         mvccHeldPut(&mvcc_held.changed, mk, 0);
+        mmMergedNote(mk);
     }
     if (di) dictReleaseIterator(di);
 }
@@ -17349,7 +17368,7 @@ static void mvccMergePartialEnd(void) {
             mvccKeyClockEntry *e = now == 0 && since ? mvccKcClock(server.mvcc_key_clock, mk) : NULL;
             if (e && e->clock > mvcc_merge_partial_start) continue;
             mvccPartialSet(mk, since);
-            mvccMergeNoteChange();
+            mvccMergeNoteChangeOf(mk);
         }
         dictReleaseIterator(di);
     }
@@ -17360,7 +17379,7 @@ static void mvccMergePartialEnd(void) {
             uint64_t now = mvccPartialGet(dictGetKey(de));
             if (!dictGetUnsignedIntegerVal(de) || now == 0 || now > mvcc_merge_partial_start) continue;
             mvccPartialSet(dictGetKey(de), 0);
-            mvccMergeNoteChange();
+            mvccMergeNoteChangeOf(dictGetKey(de));
         }
         dictReleaseIterator(di);
     }
@@ -19704,7 +19723,7 @@ static int mvccMergeNoteKeyClockChange(int dbid, robj *keyobj, sds before, int e
     int changed = sdscmp(before, after) != 0;
     sdsfree(after);
     sdsfree(before);
-    mvccMergeNoteStateChange(changed ? mvccGcRemovesKeyClock(dbid, keyobj, exists) : same_removable);
+    mvccMergeNoteStateChange(dbid, keyobj, changed ? mvccGcRemovesKeyClock(dbid, keyobj, exists) : same_removable);
     return changed;
 }
 
@@ -19919,6 +19938,7 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, in
 /* The GC mark of the key mk is now ts, and the record of the key does not have that partial write: it can be in each
  * element. */
 void replicationMMOpMark(sds mk, uint64_t ts) {
+    if (server.mm_merging > 0) mmMergedNote(mk);
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     mvccKeyElems *e = de ? dictGetVal(de) : NULL;
     if (!mvccAgesValid(e) || ts <= e->ages->ops) return;
@@ -21488,7 +21508,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                 }
                 if (newer && merge) {
                     mmMergeJoinNewLogs();
-                    mvccMergeNoteChange();
+                    mmMergedNoteFlush((int)d, ts, bits);
                     mvccApplyFlush((int)d, ts, 1, bits, server.lazyfree_lazy_server_del);
                 } else if (newer) {
                     for (long slot = first; slot <= last; slot++) mvccSetSlotFlushClock((int)d, (int)slot, ts);
@@ -21506,15 +21526,14 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             if (*endp != ':') break;
             unsigned long long ts = mmClockStrtoull(endp + 1, &endp);
             if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
-                if (merge) {
-                    mmMergeJoinNewLogs();
-                    mvccMergeNoteChange();
-                }
+                if (merge) mmMergeJoinNewLogs();
                 if (merge && server.cluster_enabled) {
                     unsigned char own[CLUSTER_SLOTS / 8];
                     mmClusterOwnSlots(own);
+                    mmMergedNoteFlush((int)d, ts, own);
                     mvccApplyFlush((int)d, ts, 1, own, server.lazyfree_lazy_server_del);
                 } else if (merge) {
+                    mmMergedNoteFlush((int)d, ts, NULL);
                     mvccApplyFlush((int)d, ts, 1, NULL, server.lazyfree_lazy_server_del);
                 } else {
                     server.mvcc_db_flush_clock[d] = ts;
@@ -21566,7 +21585,10 @@ static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge) 
 static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge) {
     uint64_t dbid_be;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
-    if (merge) mvccMergeNoteStateChange(mvccGcRemoves(e->key.ts));
+    if (merge) {
+        if (!mvccGcRemoves(e->key.ts)) mm_merge_changes++;
+        mmMergedNote(mvcc_key);
+    }
     if (e->expire == MVCC_EXPIRE_UNKNOWN) {
         uint64_t dbid = ntohu64(dbid_be);
         robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
@@ -21641,6 +21663,9 @@ static dictType mvccNameSetDictType = {
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark()). The AOF load and a plain replica remove the entries of
  *     its log up to ts
+ *   OPSORIGINS <mvcc-key> <origins>: the GC mark of a key with its origins (mmOpsGcMarkOriginsPack()), empty is no mark. It
+ *     replaces the mark (only in a record of merged keys)
+ *   LISTGONE <ts>: mmListSetsGone() of the primary (only in a record of merged keys)
  *   OPSGONE <ts>: the newest partial write whose GC mark is gone (replicationMMOpMarkGone())
  *   UNSHOWN <ts>: the clock unshown of mm_unclocked, in the AOF and in a record of merged keys
  *   MERGED <db> <key> <ttl> <payload>: the value of a key after a merge of the primary, before the items of its state (to
@@ -21665,6 +21690,7 @@ typedef struct mvccStateRecord {
 } mvccStateRecord;
 
 static dict *mvcc_aof_dirty = NULL;
+static dict *mvcc_aof_marks = NULL; /* Keys whose GC mark a merge of the primary replaced (mvccAofWriteMarks()). */
 static dict *mvcc_export_dirty = NULL;
 static dict *mvcc_gc_dirty = NULL;
 static int mvcc_gc_feed = 0;                         /* The GC step sends its items to the stream (mvccGcFeedUpdate()). */
@@ -21694,6 +21720,7 @@ static void mvccMarkIn(dict **set, sds mvcc_key) {
  *   execution unit (replicationMMSlotExportFeed()) */
 static void mvccMarkComposed(sds mvcc_key) {
     if (mvcc_key == NULL) return;
+    if (mm_merged_notes) mmMergedNote(mvcc_key);
     if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_dirty, mvcc_key);
     if (server.cluster_enabled && !server.loading && server.active_replica && server.multi_master &&
         clusterIsAnySlotExporting() && clusterIsSlotExporting(mvccComposedKeySlot(mvcc_key)))
@@ -21702,7 +21729,7 @@ static void mvccMarkComposed(sds mvcc_key) {
 
 static void mvccMarkKey(int dbid, robj *keyobj) {
     if (dbid < 0 || keyobj == NULL) return;
-    if (!mvccAofTracking() && !(server.cluster_enabled && clusterIsAnySlotExporting())) return;
+    if (!mm_merged_notes && !mvccAofTracking() && !(server.cluster_enabled && clusterIsAnySlotExporting())) return;
     mvccMarkComposed(mvccLookupKey(dbid, keyobj));
 }
 
@@ -21972,6 +21999,7 @@ static void mvccGcNoteUnfed(void) {
 /* The plain replica c goes away: it can continue with a partial sync while the backlog has the stream after the
  * current offset, so the GC items go to the stream until then (mvccGcFeedUpdate()). */
 static void mvccGcPlainReplicaGone(client *c) {
+    if (c->repl_data->mm_merged == 1) mm_merged_known_offset = server.primary_repl_offset;
     if (server.active_replica && server.multi_master && mvccGcPlainReplica(c))
         mvcc_gc_plain_offset = server.primary_repl_offset;
 }
@@ -22161,7 +22189,8 @@ static void mvccStateRecordWrite(mvccStateRecord *r, int queued) {
 /* Write the state of each marked key to the AOF, MVCC_STATE_KEYS_PER_RECORD keys in each record. A list key also gets
  * its base clock, before the KEY item: a write of the full key in the AOF waits for it at load time, and a KEY item
  * gives the key clock to a list key that still waits (mmListResolveKey()). A list that this node removed without a
- * delete gets its full state. */
+ * delete gets its full state. A key on hold gets its HELD item again after its PARTIAL item: a load ignores the item of a key
+ * that has no such state yet. */
 static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
     if (mmOpsGcFloor() != mm_aof_ops_floor) {
@@ -22182,6 +22211,7 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
             mvccStateRecordAddListBase(r, mvcc_key, sdslen(mvcc_key), base_ts, base_origin);
         if (mmListAofAnnounce(mvcc_key, sdslen(mvcc_key))) mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
         mvccStateRecordAddState(r, mvcc_key, clockp ? *clockp : 0, MVCC_SENT_AOF);
+        if (dictFind(mvccHeldKeys(), mvcc_key)) mvccStateRecordAddHeld(r, mvcc_key);
         if (r->keys == MVCC_STATE_KEYS_PER_RECORD) mvccStateRecordWrite(r, queued);
     }
     dictReleaseIterator(di);
@@ -22210,6 +22240,8 @@ static void mvccStateRecordAddFrame(mvccStateRecord *r) {
     mm_aof_frame_clock = server.mm_frame_clock;
 }
 
+static void mvccAofWriteMarks(void);
+
 /* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF, then the
  * frame clock, the clock of OPSGONE and the clock of UNSHOWN if they changed. The own writes in the AOF after its base raise the
  * frame clock at the load (an AOF that a crash cut has no mark of a clean shutdown with the frame clock). */
@@ -22217,6 +22249,7 @@ void replicationMMAofFeed(void) {
     int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
     int gone = mvccAofTracking() && mvcc_ages.ops_gone > mm_aof_ops_gone;
     int unshown = mvccAofTracking() && mm_unclocked.changed;
+    mvccAofWriteMarks();
     if (!frame && !gone && !unshown && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
     if (server.aof_state == AOF_OFF) {
         dictEmpty(mvcc_aof_dirty, NULL);
@@ -22302,7 +22335,8 @@ static void mvccAofHeld(sds mk) {
 }
 
 /* After a merge without a change of the data: the AOF and the plain replicas get the keys that went on hold, or whose hold
- * ended, with the same state. After a merge with changes they get all state (an AOF rewrite, a full sync). */
+ * ended, with the same state. After a merge with changes they get all state (an AOF rewrite, a full sync or the merged keys,
+ * mmMergedBuild()). */
 static void mvccHeldAnnounce(int merge_changed) {
     if (mvcc_held.changed == NULL) return;
     dictIterator *di = dictGetIterator(mvcc_held.changed);
@@ -22815,14 +22849,18 @@ static void mvccStateRecordAddMerged(mvccStateRecord *r, sds mvcc_key) {
     freeOwnedArgvVector(argv, argc);
     mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcClock(server.mvcc_key_clock, mvcc_key) : NULL;
     mvccStateRecordAddKey(r, mvcc_key, e ? e->clock : 0);
+    uint64_t since = mvccPartialGet(mvcc_key);
+    if (since) {
+        mvccStateRecordAddPartial(r, mvcc_key, since);
+        mvccStateRecordAddHeld(r, mvcc_key);
+    }
     mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
     mvccStateRecordAddOps(r, mvcc_key, sdslen(mvcc_key));
-    uint64_t mark = mmOpsGcMark(mvcc_key, sdslen(mvcc_key));
-    if (mark) {
-        mvccStateRecordAdd(r, createStringObject("OPSMARK", 7));
-        mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
-        mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mark));
-    }
+    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+    int n = mmOpsGcMarkOrigins(mvcc_key, sdslen(mvcc_key), o);
+    mvccStateRecordAdd(r, createStringObject("OPSORIGINS", 10));
+    mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+    mvccStateRecordAdd(r, createObject(OBJ_STRING, mmOpsGcMarkOriginsPack(sdsempty(), o, n)));
 }
 
 /* The items before the keys: the clock of the node and each limit that a replica must not have too low. */
@@ -22834,6 +22872,16 @@ static void mvccStateRecordAddLimits(mvccStateRecord *r) {
     }
     mvccStateRecordAddOpsFloor(r);
     mvccStateRecordAddOpsGone(r);
+    mvccStateRecordAddEvictFloor(r, NULL);
+    if (mmListSetsGone()) {
+        mvccStateRecordAdd(r, createStringObject("LISTGONE", 8));
+        mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mmListSetsGone()));
+    }
+    if (mvcc_removed_clock) {
+        sds none = sdsempty();
+        mvccStateRecordAddPartial(r, none, mvcc_removed_clock);
+        sdsfree(none);
+    }
     mvccStateRecordAddUnshown(r);
 }
 
@@ -22851,6 +22899,194 @@ static void mmMergedSend(mvccStateRecord *r) {
     replicationFeedReplicasMMLocal(-1, r->argv, r->argc);
     mmMergedIdAdd(old);
     server.mm_merged_feeds++;
+}
+
+/* The changes of the current merge for the plain replicas. on: a plain replica can use them. keys: the composed keys. bytes:
+ * the memory of keys. flushes: the flushes that the merge took from the peer. funcs: the libraries changed. why: the
+ * merge cannot go into the stream (NULL: it can), and the plain replicas do a full sync. */
+typedef struct mmMergedFlush {
+    int dbid;
+    uint64_t ts;
+    int slotted;
+    unsigned char slots[CLUSTER_SLOTS / 8];
+} mmMergedFlush;
+
+#define MM_MERGED_FLUSHES_MAX 64
+
+static struct {
+    int on;
+    dict *keys;
+    size_t bytes;
+    mmMergedFlush *flushes;
+    int nflushes;
+    int funcs;
+    const char *why;
+} mm_merged_set;
+
+/* The largest command with merged keys: half of the backlog, so a replica that lost its link can continue after it. */
+static size_t mmMergedLimit(void) {
+    return server.repl_backlog_size > 0 ? (size_t)server.repl_backlog_size / 2 : 0;
+}
+
+static void mmMergedSetFree(void) {
+    if (mm_merged_set.keys) dictRelease(mm_merged_set.keys);
+    zfree(mm_merged_set.flushes);
+    memset(&mm_merged_set, 0, sizeof(mm_merged_set));
+    mm_merged_notes = 0;
+}
+
+static void mmMergedNoteOther(const char *why) {
+    if (!mm_merged_set.on || mm_merged_set.why) return;
+    mm_merged_set.why = why;
+    mm_merged_notes = 0;
+    if (mm_merged_set.keys) dictEmpty(mm_merged_set.keys, NULL);
+}
+
+/* Return 1 if a replica that knows the items is attached, or was attached and can continue from the backlog. */
+static int mmMergedWanted(void) {
+    if (server.repl_backlog == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (mmMergedKnows(listNodeValue(ln))) mm_merged_known_offset = server.primary_repl_offset;
+    return mm_merged_known_offset >= 0 && mm_merged_known_offset + 1 >= server.repl_backlog->offset;
+}
+
+/* A merge starts. */
+static void mmMergedBegin(void) {
+    mmMergedSetFree();
+    mm_merged_set.on = mm_merged_notes = mmMergedWanted();
+}
+
+/* The merge changes the value or the MVCC state of a key. */
+static void mmMergedNote(sds mvcc_key) {
+    if (!mm_merged_notes) return;
+    if (mm_merged_set.keys == NULL) mm_merged_set.keys = dictCreate(&mvccNameSetDictType);
+    if (dictFind(mm_merged_set.keys, mvcc_key)) return;
+    dictAdd(mm_merged_set.keys, sdsdup(mvcc_key), NULL);
+    mm_merged_set.bytes += sdslen(mvcc_key) + 64;
+    if (mm_merged_set.bytes > mmMergedLimit()) mmMergedNoteOther("the merge changed too many keys");
+}
+
+static void mmMergedNoteName(int dbid, sds key) {
+    if (!mm_merged_notes) return;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    mmMergedNoteKey(dbid, &keyobj);
+}
+
+static void mmMergedNoteKey(int dbid, robj *keyobj) {
+    if (!mm_merged_notes) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mmMergedNote(mk);
+    sdsfree(mk);
+}
+
+/* The MVCC state of a key changes in a merge (mmSnapBefore(), mmOpsMergeEnd()). */
+void replicationMMMergedNote(const char *mvcc_key, size_t len) {
+    if (!mm_merged_notes) return;
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmMergedNote(mk);
+    sdsfree(mk);
+}
+
+/* The merge takes a newer flush of the peer. It is a change of the merge. slots NULL: all slots. */
+static void mmMergedNoteFlush(int dbid, uint64_t ts, const unsigned char *slots) {
+    mm_merge_changes++;
+    if (!mm_merged_set.on || mm_merged_set.why) return;
+    if (mm_merged_set.nflushes == MM_MERGED_FLUSHES_MAX) {
+        mmMergedNoteOther("the merge took too many flushes");
+        return;
+    }
+    mm_merged_set.flushes = zrealloc(mm_merged_set.flushes, sizeof(mmMergedFlush) * (mm_merged_set.nflushes + 1));
+    mmMergedFlush *fl = &mm_merged_set.flushes[mm_merged_set.nflushes++];
+    fl->dbid = dbid;
+    fl->ts = ts;
+    fl->slotted = slots != NULL;
+    if (slots) memcpy(fl->slots, slots, sizeof(fl->slots));
+}
+
+/* The merge changed the function libraries. It is a change of the merge. */
+static void mmMergedNoteFuncs(void) {
+    mm_merge_changes++;
+    mm_merged_set.funcs = 1;
+}
+
+/* Return 1 if the value and the element state of the key are too large for a command of limit bytes, without making the
+ * payload: a large value would stop the node for the time of its DUMP. */
+static int mmMergedKeyTooLarge(sds mvcc_key, size_t limit) {
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    int dbid = (int)ntohu64(dbid_be);
+    robj *key = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
+    size_t size = o ? objectComputeSize(key, o, 5, dbid) : 0;
+    dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
+    if (ee) size += ((mvccKeyElems *)dictGetVal(ee))->charge;
+    decrRefCount(key);
+    return size > limit;
+}
+
+/* Make the record of the keys that the merge changed, without the REPLID item. Return its size, or 0 if the merge cannot
+ * go into the stream: a change without an item, or a record above the limit. The reason is in the log. */
+static size_t mmMergedBuild(mvccStateRecord *r) {
+    size_t limit = mmMergedLimit(), bytes = 0;
+    if (!mm_merged_set.on) return 0;
+    mm_merged_notes = 0;
+    if (mm_merged_set.why == NULL && isPausedActions(PAUSE_ACTION_REPLICA)) mmMergedNoteOther("the replication is paused");
+    if (mm_merged_set.why == NULL) {
+        mvccStateRecordAddLimits(r);
+        for (int i = 0; i < mm_merged_set.nflushes; i++) {
+            mmMergedFlush *fl = &mm_merged_set.flushes[i];
+            mvccStateRecordAddFlush(r, fl->dbid, fl->ts, 1, fl->slotted ? fl->slots : NULL);
+        }
+        if (mm_merged_set.funcs) {
+            mvccStateRecordAdd(r, createStringObject("FUNCS", 5));
+            mvccStateRecordAdd(r, createObject(OBJ_STRING, mmFuncEncode(1)));
+        }
+        int counted = 0;
+        dictIterator *di = mm_merged_set.keys ? dictGetIterator(mm_merged_set.keys) : NULL;
+        dictEntry *de;
+        while (di && bytes <= limit && (de = dictNext(di)) != NULL) {
+            if (mmMergedKeyTooLarge(dictGetKey(de), limit)) {
+                bytes = limit + 1;
+                break;
+            }
+            mvccStateRecordAddMerged(r, dictGetKey(de));
+            for (; counted < r->argc; counted++) bytes += stringObjectLen(r->argv[counted]) + 16;
+        }
+        if (di) dictReleaseIterator(di);
+        for (; counted < r->argc && bytes <= limit; counted++) bytes += stringObjectLen(r->argv[counted]) + 16;
+        if (bytes > limit) mmMergedNoteOther("the changed keys are too large for the replication backlog");
+    }
+    if (mm_merged_set.why == NULL) return bytes;
+    mvccStateRecordReset(r);
+    return 0;
+}
+
+/* Return 1 if the pending output of the replica has room for a command of this size: it is then at most 3/4 of the limits of
+ * client-output-buffer-limit replica (a limit below the backlog size counts as the backlog size). */
+static int mmMergedFits(client *replica, size_t bytes) {
+    clientBufferLimitsConfig *l = &server.client_obuf_limits[CLIENT_TYPE_REPLICA];
+    size_t limits[2] = {l->hard_limit_bytes, l->soft_limit_bytes}, used = getClientOutputBufferMemoryUsage(replica) + bytes;
+    for (int i = 0; i < 2; i++) {
+        if (limits[i] == 0) continue;
+        if (server.repl_backlog_size > 0 && limits[i] < (size_t)server.repl_backlog_size) limits[i] = server.repl_backlog_size;
+        if (used > limits[i] / 4 * 3) return 0;
+    }
+    return 1;
+}
+
+/* Return 1 if the plain replica gets the merged keys in its stream. The RDB link of a dual channel sync goes with its main
+ * link. A replica that has no room gets its link closed, and continues from the backlog. */
+static int mmMergedTakes(client *replica, size_t bytes) {
+    if (!mvccGcPlainReplica(replica) || replica->repl_data->mm_sync_before_merge) return 0;
+    if (replica->repl_data->replica_req & REPLICA_REQ_RDB_CHANNEL) {
+        client *main_link = replicationDualChannelOtherLink(replica);
+        return main_link != NULL && mmMergedTakes(main_link, bytes);
+    }
+    return mmMergedKnows(replica) && mmMergedFits(replica, bytes);
 }
 
 /* DEBUG MM-MERGED-FEED: send these keys as at the end of a merge. */
@@ -22999,7 +23235,7 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "LIST") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) && sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]);
-            if (sdslen(enc)) mmListSetsGoneRaise(server.mvcc_clock);
+            if (sdslen(enc) && !merged) mmListSetsGoneRaise(server.mvcc_clock);
             if (sdslen(enc) == 0)
                 mmListDropState(mk, sdslen(mk));
             else if (mmListLoadItem(mk, sdslen(mk), enc, sdslen(enc)) != C_OK)
@@ -23099,6 +23335,19 @@ void mvccstateCommand(client *c) {
                 mm_aof_mark_key = sdsdup(mk);
             }
             j += 3;
+        } else if (merged && !strcasecmp(item, "OPSORIGINS") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   sdsEncodedObject(c->argv[j + 2])) {
+            sds mk = objectGetVal(c->argv[j + 1]), packed = objectGetVal(c->argv[j + 2]);
+            mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+            char ids[MM_GC_MARK_ORIGINS_MAX][CONFIG_RUN_ID_SIZE + 1];
+            int n = mmOpsGcMarkOriginsUnpack(packed, sdslen(packed), o, ids);
+            if (sdslen(mk) < sizeof(uint64_t) || (n == 0 && sdslen(packed))) break;
+            mmOpsSetGcMarkOrigins(mk, sdslen(mk), o, n);
+            if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_marks, mk);
+            j += 3;
+        } else if (merged && !strcasecmp(item, "LISTGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
+            mmListSetsGoneRaise(clk);
+            j += 2;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
             if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary, partial_at == j)) break;
@@ -23198,6 +23447,10 @@ static int mvccOpsRioWrite(const char *mvcc_key, size_t len, void *privdata) {
 #define MM_AOF_GC_ORIGINS "#MMGC:"
 #define MM_AOF_GC_ORIGINS_LINE 16
 
+/* The annotation line that removes the GC mark that is the last item before it. The lines of its origins follow, if the key
+ * has a mark. An older version skips it. */
+#define MM_AOF_GC_NEW "#MMGCNEW"
+
 static int mvccGcOriginOrder(const void *a, const void *b) {
     const mmGcMarkOrigin *x = a, *y = b;
     if (!x->origin != !y->origin) return x->origin ? -1 : 1;
@@ -23219,9 +23472,42 @@ static int mvccGcOriginsRioWrite(rio *aof, mmGcMarkOrigin *o, int n) {
     return ok ? C_OK : C_ERR;
 }
 
+/* Write the GC marks that a merge of the primary replaced to the AOF buffer: an OPSMARK item (it only raises a mark), and in
+ * annotation lines the new mark. */
+static void mvccAofWriteMarks(void) {
+    if (mvcc_aof_marks == NULL || dictSize(mvcc_aof_marks) == 0) return;
+    dictIterator *di = dictGetIterator(mvcc_aof_marks);
+    dictEntry *de;
+    while ((server.aof_state == AOF_ON || aofRewriteInProgress()) && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+        int n = mmOpsGcMarkOrigins(mk, sdslen(mk), o);
+        uint64_t mark = mmOpsGcMark(mk, sdslen(mk));
+        mvccStateRecord r = {0};
+        mvccStateRecordAddClock(&r);
+        mvccStateRecordAdd(&r, createStringObject("OPSMARK", 7));
+        mvccStateRecordAdd(&r, createStringObject(mk, sdslen(mk)));
+        mvccStateRecordAdd(&r, createStringObjectFromLongLong(mark ? (long long)mark : 1));
+        mvccStateRecordWrite(&r, 0);
+        zfree(r.argv);
+        rio lines;
+        rioInitWithBuffer(&lines, sdsnew(MM_AOF_GC_NEW "\r\n"));
+        lines.io.buffer.pos = sdslen(lines.io.buffer.ptr);
+        if (n) mvccGcOriginsRioWrite(&lines, o, n);
+        server.aof_buf = sdscatsds(server.aof_buf, lines.io.buffer.ptr);
+        sdsfree(lines.io.buffer.ptr);
+    }
+    dictReleaseIterator(di);
+    dictEmpty(mvcc_aof_marks, NULL);
+}
+
 /* An annotation line of the AOF: the origins of the last GC mark (mvccGcOriginsRioWrite()), or a line of another kind. */
 void replicationMMAofAnnotation(const char *line) {
     size_t prefix = strlen(MM_AOF_GC_ORIGINS);
+    if (mm_aof_mark_key && !strncmp(line, MM_AOF_GC_NEW, strlen(MM_AOF_GC_NEW))) {
+        mmOpsSetGcMarkOrigins(mm_aof_mark_key, sdslen(mm_aof_mark_key), NULL, 0);
+        return;
+    }
     if (mm_aof_mark_key == NULL || strncmp(line, MM_AOF_GC_ORIGINS, prefix)) return;
     size_t len = strcspn(line + prefix, "\r\n");
     sds packed = sdsempty();
@@ -23504,6 +23790,7 @@ void replicationMMAofLoadStart(void) {
     if (!server.active_replica || !server.multi_master) return;
     replicationApplyRdbMVCCState(NULL, 0);
     if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
+    if (mvcc_aof_marks) dictEmpty(mvcc_aof_marks, NULL);
 }
 
 /* ---- Mark of a clean shutdown in the AOF ----
@@ -24326,7 +24613,7 @@ static void mmFuncMergeRdb(const rdbSaveInfo *rsi) {
     mmFuncMergeDiscard();
     if (rebuild) mmFuncRebuild();
     if (changed) server.dirty++;
-    if (counted) mvccMergeNoteChange();
+    if (counted) mmMergedNoteFuncs();
 }
 
 /* Remove the deletes of libraries that are older than the cutoff of the tombstone GC. */
@@ -24840,14 +25127,14 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
  * the TTL of the local entry, if its TTL clock is not older: a TTL write that came for the missing key. */
 static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire, mvccKeyElems *pe, mvccKeyElems *le, uint64_t peer_ts, const char *peer_tb, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
-        if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteStateChange(mvccGcRemoves(pe->reset.ts));
+        if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteStateChange(dbid, keyobj, mvccGcRemoves(pe->reset.ts));
         mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
     }
     if (mvccClockIsNewer(pe->value.ts, pe->value.tie_break, &le->value)) mvccClockSet(&le->value, pe->value.ts, pe->value.tie_break);
     if (peer != NULL && pe->meta.ts == 0 && le->meta.ts == 0) {
         int take = local == NULL || mvccUnclockedTtlRank(peer_expire) > mvccUnclockedTtlRank(local_expire);
         if (take && dbFind(db, objectGetVal(keyobj)) != NULL && getExpire(db, keyobj) != peer_expire) {
-            if (local != NULL) mvccMergeNoteChange();
+            if (local != NULL) mvccMergeNoteChange(dbid, keyobj);
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
             if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
             mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
@@ -24856,9 +25143,9 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
         if (peer == NULL) peer_expire = pe->expire != MVCC_EXPIRE_UNKNOWN ? pe->expire : -1;
         int exists = dbFind(db, objectGetVal(keyobj)) != NULL;
         if (exists && getExpire(db, keyobj) != peer_expire)
-            mvccMergeNoteChange();
+            mvccMergeNoteChange(dbid, keyobj);
         else if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta))
-            mvccMergeNoteStateChange(mvccGcRemoves(pe->meta.ts));
+            mvccMergeNoteStateChange(dbid, keyobj, mvccGcRemoves(pe->meta.ts));
         mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
         le->expire = peer_expire;
         mvccMergeTtlHistory(le, ls, ps);
@@ -24869,7 +25156,7 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
         }
     } else if (le->meta.ts != 0) {
         mvccMergeTtlHistory(le, ls, ps);
-        if (!mvccTtlSideSame(le, ls)) mvccMergeNoteStateChange(mvccGcRemoves(le->meta.ts));
+        if (!mvccTtlSideSame(le, ls)) mvccMergeNoteStateChange(dbid, keyobj, mvccGcRemoves(le->meta.ts));
         long long expire = le->expire;
         if (expire == MVCC_EXPIRE_UNKNOWN && mvccClockEqual(&pe->meta, &le->meta)) expire = peer_expire;
         if (local == NULL && expire != -1 && expire != MVCC_EXPIRE_UNKNOWN && dbFind(db, objectGetVal(keyobj)) != NULL && getExpire(db, keyobj) != expire) {
@@ -24927,13 +25214,13 @@ static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, int peer_del
     stream *s = o ? objectGetVal(o) : NULL;
     if (s && s->length == 0 && le->nlasts == 0 && peer_deleted && mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, local_reset) &&
         !mvccMergeStreamMade(le)) {
-        mvccMergeNoteChange();
+        mvccMergeNoteChange(dbid, keyobj);
         mvccGroupClocksRelease(le);
         mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
         return;
     }
     if (s && streamCompareID(&last, &s->last_id) == 0) return;
-    mvccMergeNoteChange();
+    mvccMergeNoteChange(dbid, keyobj);
     mvccStreamSetLastId(dbid, keyobj, &last, s ? &s->max_deleted_entry_id : &(streamID){0, 0});
 }
 
@@ -24969,7 +25256,7 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
         }
         long long cur;
         if (!mvccHashFieldTtl(db, keyobj, name, &cur) || cur == r->expire) continue;
-        mvccMergeNoteChange();
+        mvccMergeNoteChange(dbid, keyobj);
         mvccExecFieldTtl(dbid, keyobj, name, r->expire);
     }
     dictReleaseIterator(di);
@@ -25205,9 +25492,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             mvccAgesSlotBefore(le, name, ts, tie_break);
         }
         if (unclocked || !mvccElementEqual(peer, local, name))
-            mvccMergeNoteChange();
+            mvccMergeNoteChange(dbid, keyobj);
         else if (mvccClockChanges(pc->ts, pc->tie_break, lc))
-            mvccMergeNoteStateChange(mvccGcRemoves(mvccElemGcTs(pc)));
+            mvccMergeNoteStateChange(dbid, keyobj, mvccGcRemoves(mvccElemGcTs(pc)));
 
         robj *value;
         long long expiry;
@@ -25630,7 +25917,7 @@ static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
     uint64_t local = mmOpsMergeLocalFloor(), floor = mvcc_merge_peer_floor > local ? mvcc_merge_peer_floor : local;
     mmOpsMergeLate();
     mvccMergeGcMarksEnd();
-    mvccMergeNoteChanges(mmOpsMergeEnd(floor));
+    mm_merge_changes += mmOpsMergeEnd(floor);
 }
 
 static mvccKeyElems *mvccFindPeerKeyElems(const rdbSaveInfo *rsi, sds mvcc_key) {
@@ -25678,9 +25965,9 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
         int same = old && (merged != NULL) == (local != NULL) && mmListKeyTerm(mvcc_key) == term &&
                    (merged == NULL || (merged->type == OBJ_LIST && mmListValueHash(merged) == hash));
         if (same)
-            mvccMergeNoteStateChange(1);
+            mvccMergeNoteStateChange(dbid, keyobj, 1);
         else
-            mvccMergeNoteChange();
+            mvccMergeNoteChange(dbid, keyobj);
     }
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
@@ -25908,7 +26195,7 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
         mvccMergeTtlHistory(e, ls, ps);
         if (!mvccTtlSideSame(e, ls)) {
             mvccMarkKey(dbid, keyobj);
-            mvccMergeNoteStateChange(mvccGcRemoves(e->meta.ts));
+            mvccMergeNoteStateChange(dbid, keyobj, mvccGcRemoves(e->meta.ts));
         }
         return;
     }
@@ -26118,7 +26405,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
                 removeExpire(db, keyobj);
             else
                 setExpire(NULL, db, keyobj, final_expire);
-            mvccMergeNoteChange();
+            mvccMergeNoteChange(db->id, keyobj);
             mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_TTL);
         }
         mvccMergeKeepLocalValue(db->id, keyobj, ttl_peer, &pm, final_expire, &ls, &ps);
@@ -26133,7 +26420,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, keyobj, lv.ts, lv.tie_break);
     int changes = mvccLoadedKeyChanges(db, keyobj, local, val, final_expire);
     int marked = mvccMergeKeyMarked(db->id, keyobj);
-    if (changes) mvccMergeNoteChange();
+    if (changes) mvccMergeNoteChange(db->id, keyobj);
     sds clock_before = changes ? NULL : mvccKeyClockSnapshot(db->id, keyobj);
     if (local != NULL) dbSyncDelete(db, keyobj);
     *expire = final_expire;
@@ -26400,7 +26687,8 @@ static int mmMergeBulkKey(serverDb *db, sds key, robj *val, rdbSaveInfo *rsi) {
     if (ce == NULL || !ce->has_clock) return 0;
     if (!mvccGcRemoves(ce->clock) && mm_merge_bulk_open) mm_merge_bulk_open--;
     if (mvccIsCollection(val)) mvccMergeNoteLoadedKey(db->id, key, val);
-    mvccMergeNoteChange();
+    mmMergedNoteName(db->id, key);
+    mm_merge_changes++;
     server.mm_merge_bulk_keys++;
     signalModifiedKey(NULL, db, mmMergeBulkKeyObj(key));
     return 1;
@@ -26490,7 +26778,8 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
     }
     mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
     if (mvccIsCollection(val)) mvccMergeNoteLoadedKey(db->id, key, val);
-    mvccMergeNoteChange();
+    mmMergedNoteName(db->id, key);
+    mm_merge_changes++;
     server.mm_merge_fast_keys++;
     *expire = pexp;
     robj *heapkey = createStringObject(key, sdslen(key));
@@ -26571,7 +26860,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
                 removeExpire(db, keyobj);
             else
                 setExpire(NULL, db, keyobj, final_expire);
-            mvccMergeNoteChange();
+            mvccMergeNoteChange(dbid, keyobj);
             mvccMergeMarkKey(dbid, keyobj, MVCC_MERGE_KEY_TTL);
         }
         mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire, &ls, &ps);
@@ -26583,7 +26872,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     if (local != NULL) {
         dbDelete(db, keyobj);
         signalModifiedKey(NULL, db, keyobj);
-        mvccMergeNoteChange();
+        mvccMergeNoteChange(dbid, keyobj);
     }
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
@@ -44741,7 +45030,8 @@ void clearReplicationId2(void) {
  * ID, and change the current one in order to start a new history.
  * This should be used when an instance is switched from replica to primary
  * so that it can serve PSYNC requests performed using the primary
- * replication ID. */
+ * replication ID.
+ * The stream goes on, so the earlier IDs of the merged keys (mmMergedIdMatch()) stay valid. */
 void shiftReplicationId(void) {
     memcpy(server.replid2, server.replid, sizeof(server.replid));
     /* We set the second replid offset to the primary offset + 1, since
@@ -44752,7 +45042,10 @@ void shiftReplicationId(void) {
      * 51, since the replica asking has the same history up to the 50th
      * byte, and is asking for the new bytes starting at offset 51. */
     server.second_replid_offset = server.primary_repl_offset + 1;
+    mm_merged.sending = 1;
     changeReplicationId();
+    mm_merged.sending = 0;
+    if (mm_merged.n) mmMergedIdAdd(server.replid2);
     serverLog(LL_NOTICE, "Setting secondary replication ID to %s, valid up to offset: %lld. New replication ID is %s",
               server.replid2, server.second_replid_offset, server.replid);
 }
@@ -44934,13 +45227,17 @@ void replicationAttachToNewPrimary(void) {
     replyBlockingClearDatasetState();
 }
 
-/* A full sync with merge changed the local data or its MVCC state (a key, an element, a clock or a flush). */
-static void mvccMergeNoteChange(void) {
+/* A full sync with merge changed the local data or its MVCC state (an element, a clock). The change is of the key keyobj:
+ * the plain replicas get this key after the merge (mmMergedNote()). A change that is of no key counts in
+ * mm_merge_changes with mmMergedNoteFlush(), mmMergedNoteFuncs() or mmMergedNoteOther(). */
+static void mvccMergeNoteChange(int dbid, robj *keyobj) {
     mm_merge_changes++;
+    mmMergedNoteKey(dbid, keyobj);
 }
 
-static void mvccMergeNoteChanges(unsigned long n) {
-    mm_merge_changes += n;
+static void mvccMergeNoteChangeOf(sds mvcc_key) {
+    mm_merge_changes++;
+    mmMergedNote(mvcc_key);
 }
 
 /* A full sync with merge changed only MVCC state, not the data. If the GC of this node removes that state again
@@ -44948,8 +45245,9 @@ static void mvccMergeNoteChanges(unsigned long n) {
  * already removed, and no frame that is older than the GC cutoff can arrive. Else it is a change. In a cycle of
  * primaries each such merge would otherwise give a new replication ID and a full sync of the next node, which takes the
  * same state from this node again, without end. */
-static void mvccMergeNoteStateChange(int removable) {
+static void mvccMergeNoteStateChange(int dbid, robj *keyobj, int removable) {
     if (!removable) mm_merge_changes++;
+    mmMergedNoteKey(dbid, keyobj);
 }
 
 /* The count of changes of the last full sync with merge, also before replicationMMAfterMerge(). */
@@ -44973,6 +45271,7 @@ static void replicationMMBeforeMerge(void) {
     mvccMergeDiscardPending();
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
+    mmMergedBegin();
     mmMergeUnshownNote();
     mm_merge_sender[0] = '\0';
     mvcc_merge_peer_floor = 0;
@@ -49055,6 +49354,40 @@ static void replicationMMSyncBeforeMergeDone(client *replica) {
     freeClientAsync(replica);
 }
 
+/* Return 1 if a replica that does not know the items of merged keys gets a stream while it loads the RDB of a dual channel
+ * sync that a merge does not stop. */
+static int mmMergedOldLoads(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD && !mmMergedKnows(replica) && replicationMMMergeKeepsSync(replica)) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if replica is the primary that sent the data of the merge. */
+static int mmMergedIsPrimary(client *replica) {
+    return (!mm_merge_session_load || (mm_merge && mmIsPrimaryAt(mm_merge->host, mm_merge->port))) &&
+           replicaIsNode(replica, server.primary_host, server.primary_port);
+}
+
+/* Return 1 if the replica stays with the merged keys in its stream: online, or in a full sync that a merge does not stop. */
+static int mmMergedStays(client *replica, size_t bytes) {
+    if (replica->flag.close_asap || !mmMergedTakes(replica, bytes)) return 0;
+    if (replica->repl_data->repl_state == REPLICA_STATE_ONLINE && !replica->repl_data->repl_start_cmd_stream_on_ack) return 1;
+    return replicationMMMergeKeepsSync(replica);
+}
+
+/* Close a replica that does not have the changes of a merge. */
+static void replicationMMAfterMergeClose(client *replica) {
+    replica->flag.protected_rdb_channel = 0;
+    if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END || replica->repl_data->repl_state == REPLICA_STATE_SEND_BULK)
+        server.mm_merge_dropped_syncs++;
+    freeClient(replica);
+}
+
 /* Multi-master: after a full sync with merge. The replicas of this node do not have the changes of the merge,
  * because the merge does not go into the replication stream. If the merge changed something:
  * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
@@ -49066,44 +49399,79 @@ static void replicationMMSyncBeforeMergeDone(client *replica) {
  * - stop the replication offsets in the AOF until the next AOF rewrite: the AOF does not have the merged data, so a
  *   restart from it must not let the replicas continue with PSYNC
  * - ask the upstreams that can get the merged writes only from this node to merge from it (mmMergePushPeers())
+ * A plain replica that knows the items of merged keys gets the changes in the stream, with the new ID (mmMergedSend()). It
+ * stays, also in a full sync: its RDB is from before the merge, and the stream after it has the changes. If an old
+ * replica loads the RDB of a dual channel sync, the merge does not go into the stream: the stream of its main link goes on.
  * A merge only takes newer values (LWW), so the syncs stop when all nodes have the same data. */
 static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
     mvccHeldAnnounce(mm_merge_changes != 0);
     if (mm_merge_changes == 0) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
+        mmMergedSetFree();
         return;
     }
+    unsigned long disconnected = 0;
     mmUpstreamRemovedMerged(mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host,
                             mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port, mm_merge_sender);
     mmMergePushPeers();
-    changeReplicationId();
+    mvccStateRecord r = {0};
+    if (mmMergedOldLoads()) mmMergedNoteOther("a replica of an older version loads the RDB of a dual channel sync");
+    size_t bytes = mmMergedBuild(&r);
+    if (mm_merged_set.why) {
+        server.mm_merged_fallbacks++;
+        serverLog(LL_NOTICE, "MM merge: the changes do not go to the plain replicas in the stream (%s). They do a full sync.", mm_merged_set.why);
+    }
+    unsigned long keys = mm_merged_set.keys ? dictSize(mm_merged_set.keys) : 0;
+    int taken = 0;
+    if (bytes) {
+        listIter ri;
+        listNode *rn;
+        listRewind(server.replicas, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            client *replica = listNodeValue(rn);
+            if (mmMergedStays(replica, bytes)) {
+                taken++;
+                continue;
+            }
+            if (mmMergedIsPrimary(replica)) continue;
+            if (replicationMMMergeKeepsSync(replica)) {
+                replicationMMKeepSync(replica);
+                continue;
+            }
+            replicationMMAfterMergeClose(replica);
+            disconnected++;
+        }
+        mmMergedSend(&r);
+    } else {
+        changeReplicationId();
+    }
     mmOldReplidsStale();
     clearReplicationId2();
     aofMarkReplOffsetDiverged();
     if (!mmClusterProto()) server.mm_own_replid = 1;
     server.mm_merge_replid_changes++;
-    unsigned long disconnected = 0;
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
-        if ((!mm_merge_session_load || (mm_merge && mmIsPrimaryAt(mm_merge->host, mm_merge->port))) &&
-            replicaIsNode(replica, server.primary_host, server.primary_port)) {
+        if (mmMergedIsPrimary(replica)) {
             replicationMMKeepReplica(replica);
             continue;
         }
+        if (bytes) continue;
         if (replicationMMMergeKeepsSync(replica)) {
             replicationMMKeepSync(replica);
             continue;
         }
-        replica->flag.protected_rdb_channel = 0;
-        if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END || replica->repl_data->repl_state == REPLICA_STATE_SEND_BULK)
-            server.mm_merge_dropped_syncs++;
-        freeClient(replica);
+        replicationMMAfterMergeClose(replica);
         disconnected++;
     }
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    mmMergedSetFree();
+    if (bytes) serverLog(LL_NOTICE, "MM merge: %d plain replicas get the changes in the stream (%lu keys, %zu bytes).", taken, keys, bytes);
     serverLog(LL_NOTICE, "MM merge: %llu changes. New replication ID %s; %lu replicas must do a full sync.",
               mm_merge_changes, server.replid, disconnected);
 }

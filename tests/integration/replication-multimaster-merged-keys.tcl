@@ -79,6 +79,26 @@ start_server {overrides {save {} replica-read-only no repl-diskless-sync-delay 0
         mk_wait_same [list $S $R $Q]
     }
 
+    # An eviction in a merge can remove the state of a key: only the floor of its slot then refuses an older write. S gets the floor
+    # from its AOF.
+    test "MM merged keys: the replica gets the floors of the evicted keys" {
+        $S config set appendonly yes
+        waitForBgrewriteaof $S
+        set floor [binary format SW 7 [expr {[clock microseconds] - 1000000}]]
+        set fd [open [get_last_incr_aof_path $S] ab]
+        puts -nonewline $fd "*3\r\n\$9\r\nMVCCSTATE\r\n\$10\r\nEVICTFLOOR\r\n\$10\r\n$floor\r\n"
+        close $fd
+        $S debug loadaof
+        $S config set appendonly no
+        mk_wait_same [list $S $R $Q]
+        set feeds [status $R mm_merged_applied]
+        assert_equal 0 [string match "*EVICTFLOOR*" [read_binary_file [get_last_incr_aof_path $R]]]
+        $S debug mm-merged-feed string
+        wait_for_condition 50 100 {[status $R mm_merged_applied] == $feeds + 1} else {fail "R did not get the record"}
+        mk_wait_same [list $S $R $Q]
+        assert_match "*EVICTFLOOR*$floor*" [read_binary_file [get_last_incr_aof_path $R]]
+    }
+
     test "MM merged keys: a replica that was away for two such commands continues the stream" {
         wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the link is down"}
         after 1500
@@ -128,6 +148,219 @@ start_server {overrides {save {} replica-read-only no repl-diskless-sync-delay 0
         wait_for_condition 100 100 {[status $R sync_full] == $full + 1 && [status $Q master_link_status] eq {up}} else {fail "no full sync of Q"}
         mk_wait_same [list $S $R $Q]
         $Q debug mm-merged-capa 1
+    }
+}
+}
+}
+# The same with real merges: S merges from P, and R is a plain replica of S. The merge gives the changed keys to R in the stream,
+# and R does no full sync. A merge that cannot go into the stream gives R a full sync, as before.
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} appendonly yes appendfsync always repl-diskless-sync-delay 0}} {
+    lassign [list [srv -2 client] [srv -1 client] [srv 0 client]] S P R
+    set saddr [list [srv -2 host] [srv -2 port]]
+    set paddr [list [srv -1 host] [srv -1 port]]
+
+    # Cut S from P (it stops the full syncs of S), run code, then merge P into S.
+    proc mk_merge {S P paddr code} {
+        if {[status $S role] eq {slave}} {$S replicaof no one}
+        uplevel 1 $code
+        set key end:[clock microseconds]
+        $P set $key v
+        set before [status $S mm_merge_replid_changes]
+        $S replicaof {*}$paddr
+        wait_for_condition 200 50 {[$S get $key] eq {v} && [status $S master_link_status] eq {up} && [status $S mm_merge_in_progress] == 0 &&
+                                   [status $S mm_merge_replid_changes] > $before} else {
+            fail "S did not merge from P"
+        }
+    }
+
+    # The number of full syncs that R did. S also counts the merge sessions of P.
+    proc mk_full {} {count_log_message 0 "Full resync from primary"}
+
+    proc mk_equal {S R} {
+        wait_for_condition 100 100 {[$S debug digest] eq [$R debug digest] && [status $S mm_digest] eq [status $R mm_digest] &&
+                                    [status $S master_replid] eq [status $R master_replid]} else {
+            fail "S [$S debug digest] [status $S mm_digest] [lsort [$S keys *]], R [$R debug digest] [status $R mm_digest] [lsort [$R keys *]]"
+        }
+    }
+
+    test "MM merged keys: a merge gives its changes to an online plain replica without a full sync" {
+        for {set i 0} {$i < 300} {incr i} {$S set own:$i v}
+        mk_fill $S s
+        $S mset gone 1 both 1
+        $S sadd rem a b c
+        $S hset hrem a 1 b 2
+        $S rpush lrem a b c
+        $S select 1
+        $S set flushed 1
+        $S select 9
+        $P replicaof {*}$saddr
+        wait_for_sync $P
+        $R replicaof {*}$saddr
+        wait_for_sync $R
+        wait_for_condition 100 50 {[$P debug digest] eq [$S debug digest]} else {fail "P did not get the data of S"}
+        $P replicaof no one
+        after 1500
+        set full [mk_full]
+        set feeds [status $S mm_merged_feeds]
+        mk_merge $S $P $paddr {
+            $P set string p
+            $P rpush list p
+            $P hset hash f2 p f3 p
+            $P sadd set p
+            $P zadd zset 5 a 3 p
+            $P xadd stream 2-1 f p
+            $P xgroup create stream group2 0
+            $P incrby counter 100
+            $P rename set set2
+            $S set both s
+            $P set both p
+            $P del gone
+            $P srem rem a
+            $S sadd rem d
+            $P hdel hrem a
+            $S hset hrem c 3
+            $P lrem lrem 1 a
+            $S rpush lrem s
+            $S incrby counter 10
+            $P persist ttl
+            $P select 1
+            $P flushdb
+            $P set after 1
+            $P select 9
+            $P function load replace {#!lua name=mklib
+                server.register_function{function_name='mkf', callback=function() return 1 end, flags={'no-writes'}}}
+        }
+        mk_equal $S $R
+        assert_equal $full [mk_full]
+        assert_equal [expr {$feeds + 1}] [status $S mm_merged_feeds]
+        assert_equal 0 [status $S mm_merged_fallbacks]
+        assert_morethan [status $R mm_merged_applied] 0
+        assert_equal 0 [$R exists gone]
+        assert_equal {b c d} [lsort [$R smembers rem]]
+        assert_equal -1 [$R pttl ttl]
+        assert_equal 1 [$R fcall mkf 0]
+        $R select 1
+        assert_equal {0 1} [list [$R exists flushed] [$R exists after]]
+        $R select 9
+    }
+
+    test "MM merged keys: the frames after the merge apply on the replica, and its AOF has the merged data" {
+        $P sadd rem e
+        $P hincrby hrem c 4
+        $S incrby counter 1
+        $P rpush lrem p
+        $S del string
+        mk_equal $S $R
+        waitForBgrewriteaof $R
+        $R debug loadaof
+        assert_equal [$S debug digest] [$R debug digest]
+        assert_equal [status $S mm_digest] [status $R mm_digest]
+        assert_equal $full [mk_full]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the link is down"}
+    }
+
+    test "MM merged keys: a replica that was away for two merges continues the stream" {
+        after 1500
+        set part [status $S sync_partial_ok]
+        set pid [srv 0 pid]
+        pause_process $pid
+        $S client kill type replica
+        foreach i {1 2} {mk_merge $S $P $paddr {$P set away $i; $P sadd rem away$i}}
+        resume_process $pid
+        mk_equal $S $R
+        assert_equal 2 [$R get away]
+        assert_equal $full [mk_full]
+    }
+
+    test "MM merged keys: a full sync that runs during a merge is the only one" {
+        $S replicaof no one
+        $R replicaof no one
+        $R flushall
+        $S config set rdb-key-save-delay 20000
+        $R replicaof {*}$saddr
+        wait_for_condition 100 50 {[status $S rdb_bgsave_in_progress] == 1} else {fail "S did not start the full sync"}
+        set full [mk_full]
+        set feeds [status $S mm_merged_feeds]
+        mk_merge $S $P $paddr {$P set sync 1; $P del both}
+        assert_equal 1 [status $S rdb_bgsave_in_progress]
+        $S config set rdb-key-save-delay 0
+        mk_equal $S $R
+        assert_equal {1 0} [list [$R get sync] [$R exists both]]
+        assert_equal $full [mk_full]
+        assert_equal [expr {$feeds + 1}] [status $S mm_merged_feeds]
+    }
+
+    test "MM merged keys: a merge above the limit, or a replica of an older version, gives a full sync" {
+        after 1500
+        set full [mk_full]
+        set feeds [status $S mm_merged_feeds]
+        $S config set repl-backlog-size 65536
+        mk_merge $S $P $paddr {$P set large [string repeat [randstring 100 100 alpha] 500]}
+        mk_equal $S $R
+        assert_equal [expr {$full + 1}] [mk_full]
+        assert_equal $feeds [status $S mm_merged_feeds]
+        assert_equal 1 [status $S mm_merged_fallbacks]
+        $S config set repl-backlog-size 1mb
+        $R debug mm-merged-capa 0
+        after 2500
+        set applied [status $R mm_merged_applied]
+        mk_merge $S $P $paddr {$P set old 1}
+        mk_equal $S $R
+        assert_equal [expr {$full + 2}] [mk_full]
+        assert_equal $applied [status $R mm_merged_applied]
+        $R debug mm-merged-capa 1
+    }
+
+    # The keys of one merge are one MULTI in the AOF of R. An AOF that ends in the middle gives R none of them. R has no position
+    # in the stream then, so it does a full sync.
+    test "MM merged keys: a crash of the replica in the middle of the merged keys in its AOF leaves none of them" {
+        after 2500
+        set full [mk_full]
+        mk_merge $S $P $paddr {for {set i 0} {$i < 50} {incr i} {$P set own:$i crash}}
+        mk_equal $S $R
+        assert_equal $full [mk_full]
+        set aof [get_last_incr_aof_path $R]
+        exec kill -SIGKILL [srv 0 pid]
+        wait_for_condition 50 100 {![process_is_alive [srv 0 pid]]} else {fail "R did not stop"}
+        set data [read_binary_file $aof]
+        set last [string last RESTORE $data]
+        set first [string first RESTORE $data [string last MULTI $data $last]]
+        assert_morethan $last [expr {$first + 1000}]
+        exec truncate -s [expr {($first + $last) / 2}] $aof
+        restart_server 0 true false
+        set R [srv 0 client]
+        set values {}
+        for {set i 0} {$i < 50} {incr i} {lappend values [$R get own:$i]}
+        assert_equal v [lsort -unique $values]
+        $R replicaof {*}$saddr
+        mk_equal $S $R
+        assert_equal crash [$R get own:49]
+        assert_equal [expr {$full + 1}] [mk_full]
+    }
+
+    test "MM merged keys: a replica that becomes a multi-master node after a merge has the state of the merged keys" {
+        after 2500
+        set full [mk_full]
+        mk_merge $S $P $paddr {
+            $P set promoted 1
+            $P del away
+            $P srem rem b
+        }
+        mk_equal $S $R
+        assert_equal $full [mk_full]
+        $R replicaof no one
+        $R config set replica-read-only no
+        $R config set active-replica yes
+        $R config set multi-master yes
+        $R sadd rem r
+        $R replicaof {*}$paddr
+        $P replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 200 50 {[$P sismember rem r] == 1 && [$R debug digest] eq [$P debug digest] && [$S debug digest] eq [$P debug digest]} else {
+            fail "R has [lsort [$R smembers rem]], P has [lsort [$P smembers rem]]"
+        }
+        assert_equal {0 0 1} [list [$R exists away] [$R sismember rem b] [$R get promoted]]
     }
 }
 }

@@ -163,6 +163,7 @@ typedef struct mmGcMarkOrigin {
 #define MM_GC_MARK_ORIGINS_MAX 64
 int mmOpsGcMarkOrigins(const char *mvcc_key, size_t len, mmGcMarkOrigin *o);
 void mmOpsRaiseGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOrigin *o, int n);
+void mmOpsSetGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOrigin *o, int n);
 size_t mmOpsGcMarkBytes(void);
 sds mmOpsGcMarkOriginsPack(sds out, const mmGcMarkOrigin *o, int n);
 int mmOpsGcMarkOriginsUnpack(const char *p, size_t len, mmGcMarkOrigin *o, char (*ids)[CONFIG_RUN_ID_SIZE + 1]);

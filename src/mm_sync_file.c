@@ -444,6 +444,7 @@ sds mmSyncFileCatInfo(sds info) {
                         "mm_merge_dropped_syncs:%llu\r\n"
                         "mm_merge_kept_syncs:%llu\r\n"
                         "mm_merged_feeds:%llu\r\n"
+                        "mm_merged_fallbacks:%llu\r\n"
                         "mm_merged_applied:%llu\r\n"
                         "mm_merge_not_in_aof_sec:%lld\r\n"
                         "mm_aof_rewrite_retry_sec:%lld\r\n",
@@ -451,6 +452,7 @@ sds mmSyncFileCatInfo(sds info) {
                         server.mm_sync_file_disk_full, server.mm_sync_file_failed, server.mm_merge_dropped_syncs,
                         server.mm_merge_kept_syncs,
                         server.mm_merged_feeds,
+                        server.mm_merged_fallbacks,
                         server.mm_merged_applied,
                         replicationMMMergeNotInAofSec(), aofRewriteRetrySec());
 }

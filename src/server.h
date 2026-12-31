@@ -3003,6 +3003,7 @@ struct valkeyServer {
     unsigned long long mm_sync_file_failed;                      /* Full syncs without a fork that stopped with an error. */
     unsigned long long mm_sync_file_disk_full;                   /* Of mm_sync_file_failed: the disk became full. */
     unsigned long long mm_merged_feeds;                          /* MVCCSTATE commands with merged keys that this node sent. */
+    unsigned long long mm_merged_fallbacks;                      /* Merges with changes that could not go to the plain replicas in the stream. */
     unsigned long long mm_merged_applied;                        /* Merged keys that this node applied from its primary. */
     unsigned long long mm_merge_kept_syncs;                      /* Full syncs that a merge with changes of this node did not stop. */
     unsigned long long mm_merge_dropped_syncs;                   /* Replicas whose full sync a merge with changes of this node stopped. */

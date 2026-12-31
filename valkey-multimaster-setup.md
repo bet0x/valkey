@@ -988,7 +988,11 @@ Other fields (not a complete list):
 - `mm_merge_dropped_syncs`: replicas whose full sync stopped because a merge changed the data of this node. They sync again.
   See the notes about full syncs for the cases.
 - `mm_merge_kept_syncs`: full syncs that continued through such a merge. The replica gets the data from before the merge,
-  and then the merged data with a second sync.
+  and then the merged data: a plain replica from the stream (`mm_merged_feeds`), each other replica with a second sync.
+- `mm_merged_feeds`: merges whose changed keys this node sent to its plain replicas in the replication stream.
+  `mm_merged_fallbacks`: merges with changes that could not go into the stream, so the plain replicas did a full sync. The log line
+  "the changes do not go to the plain replicas in the stream" has the reason. `mm_merged_applied` (on a plain replica): keys that
+  it took from the stream.
 - `mm_merge_not_in_aof_sec`: seconds since the first merge with changes that the AOF does not have yet, or -1. A merge
   puts its changes in the AOF with an AOF rewrite, so a value of 0 or more is normal until that rewrite ends. If the
   value grows and `aof_last_bgrewrite_status` is `err`, the rewrite fails: see the AOF notes below.
@@ -2676,16 +2680,29 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     - A merge that changes the data of the node does not stop a full sync that the node gives (`mm_merge_kept_syncs`). The
       replica gets the data from before the merge, and then the merged data with a second sync. The merge does not wait for the
       full sync. For another multi-master node the second sync has in most cases only the keys that the node does not have. It
-      has all keys if the node does not know one of the origins yet (`mm_merge_filter_refused`). For a plain replica it always
-      has all keys. A backup with `valkey-cli --rdb` ends with the data from before the merge. While a fork child sends to a slow
+      has all keys if the node does not know one of the origins yet (`mm_merge_filter_refused`). A plain replica gets the merged
+      keys from the stream, or a second sync with all keys (next item). A backup with `valkey-cli --rdb` ends with the data from before the merge. While a fork child sends to a slow
       replica, an AOF rewrite and the next full sync wait for the child, as in Valkey without multi-master. These full syncs
       still stop (`mm_merge_dropped_syncs`) and start again: to a node that merges from this node but is not an upstream of
       it, with `multi-master-no-forward yes` for a node that merges and keeps its primary, with replies that wait for the AOF
       while the save runs, and from a fork child if the node loads a large RDB and the host does not have the memory for both.
+    - A merge that changes the data of a node sends the changed keys to its plain replicas in the replication stream. An online
+      plain replica does no full sync then (`mm_merged_feeds`). It applies all keys of the merge as one step, so a client sees all
+      of them or none, and it serves no other command in that time: about 3 ms for each MB of values. In a test, 10000 keys of 100
+      bytes (4.9 MB in the stream) took 16 ms, and 100000 keys (49 MB) took 171 ms. The keys of one merge can have at most half of
+      `repl-backlog-size`. With the default of 10mb this is 5 MB and less than 20 ms, with 1gb it is 512 MB and about 2 s. The size is
+      the size in the stream: values that compress well take more time for each MB of it. A small key takes about 400 bytes more
+      than its value.
+    - The plain replicas still do a full sync after a merge (`mm_merged_fallbacks`) when the changed keys are above half of
+      `repl-backlog-size`, when the node had a small data set (at most 10000 keys, clocks and tombstones in total), while the
+      replication is paused (a failover), after a merge during the first full sync of the replica, and a replica whose output buffer has no space for the keys (3/4 of
+      `client-output-buffer-limit replica`). A plain replica of an older version always does it, and so does each replica behind
+      it: update the plain replicas too.
     - A plain replica does a full sync again and again. What you see: on its primary `mm_merge_replid_changes` and `sync_full` grow
-      together. The cause: each merge that changes the data of the primary gives an online plain replica a full sync of all
-      keys. Each of these syncs ends, but the data of the replica can be up to two full syncs old, and the replica does not
-      serve its data while it loads. What to do: make merges rare. A merge repairs a link that lost frames, so give the queues and the
+      together, and `mm_merged_fallbacks` too (or the replica has an older version). The cause: a merge that cannot go into the
+      stream gives an online plain replica a full sync of all keys. Each of these syncs ends, but the data of the replica can be up to two full syncs old, and the replica does not
+      serve its data while it loads. What to do: read the reason in the log of the primary, set a larger `repl-backlog-size` if the
+      keys are too large for it, and make merges rare. A merge repairs a link that lost frames, so give the queues and the
       backlog the space for the longest outage of a link: a larger `rreplay-pending-max-memory` and `rreplay-pending-max-entries` (the lower
       limit counts) and a larger `repl-backlog-size`, on each multi-master node. Look for a link that goes up
       and down (`replay_pending_dropped` of the upstream lines in `INFO multimaster`).
