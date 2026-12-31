@@ -2163,6 +2163,7 @@ typedef struct rdbSaveInfo {
     int mm_away_compared;                          /* The node had equal digests with all members, and no data without a clock came later. */
     uint64_t mm_away_known;                        /* The node then lost no write up to this clock. */
     uint64_t mm_away_list_sets;                    /* Its clock: mmListSetsGone() of the node. */
+    sds mm_evicted_floors;                         /* mm-evicted-floors AUX value: the floors for late frames of evicted keys, by slot (mvccEvictedFloorsEncode(), NULL: none). */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
@@ -5689,7 +5690,7 @@ void mvccsremCommand(client *c);
 void replicationMMSlotExportFeed(void);
 void replicationMMSlotExportStarted(void);
 const char *replicationMMSlotEstablishCapa(void);
-int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held);
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held, int floors);
 sds replicationMMSlotAppliedExport(list *slot_ranges);
 const char *replicationMMSlotMigrationCapa(void);
 int replicationMMRefuseSetSlot(client *c);

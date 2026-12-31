@@ -4596,6 +4596,9 @@ static void mvccPartialNoteNewKey(int dbid, robj *keyobj, uint64_t ts);
 static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots);
 static void mvccPartialClear(void);
 static void mvccPartialLoadRdb(const rdbSaveInfo *rsi);
+static sds mvccEvictedInfo(sds info);
+static void mvccEvictedTrim(int steps, long long deadline);
+#define MVCC_EVICTED_TRIM_STEPS 2
 static void replicationMMOpsGoneRaise(uint64_t ts);
 static int mmDeadNodeHolds(void);
 static int mmAgedHas(sds origin);
@@ -12462,6 +12465,7 @@ sds replicationMMOriginProgressInfo(sds info) {
                         "mm_partial_held:%lu\r\nmm_partial_newest_wins:%llu\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_evicting_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
                         dictSize(mvccHeldKeys()), mvcc_held.newest_total, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
                         server.mm_divergence_repairs, diverged, mmEvictingOrigins(), server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
+    info = mvccEvictedInfo(info);
     info = mmEpochInfo(info);
     info = sdscatprintf(info, "mm_epoch_compared:%llu\r\nmm_epoch_mismatches:%llu\r\n", mm_epoch_compared, mm_epoch_mismatches);
     int n = 0;
@@ -16234,10 +16238,161 @@ static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
     return mvccPartialGet(mvccLookupKey(dbid, keyobj));
 }
 
+/* The clocks of the keys that this node removed without a delete, and does not have now: a key with a state in mvcc_partial
+ * and without a value. On a node that evicts, there is one for each evicted key until the GC cutoff passes it. They use at
+ * most MVCC_EVICTED_MAX_PERC percent of maxmemory: above it, the clock, the element entry and the state of the keys that were
+ * removed first go (mvccEvictedCutoff(), mvccEvictedForget()). The clocks of deletes never go for this limit.
+ * An older frame of such a key can arrive later. Without the clock it would look new, and the key would have an old value or
+ * only a part of its data. So the node keeps the clock of the newest removed state of each slot (in each mode), and refuses a frame up to
+ * it for a key of the slot that it does not have (mvccEvictedGone()). The key stays missing, as after its eviction.
+ * Each eviction does a step of the scan of the states (mvccEvictedTrim()), so the removal is as fast as the evictions.
+ * bytes: the estimated bytes of the states, by the clock of the state in buckets of 2^MVCC_EVICTED_BUCKET_SHIFT us from base.
+ * The oldest bucket also has all older ones. total: their sum. cutoff: the states below it go. above: the bytes of the states
+ * that are not below it. pass: the cutoff of the scan that runs, 0: none. done: the cutoff of the last full scan. kept: the
+ * bytes below it that this scan left: these keys have a value again, or clocks of deleted elements.
+ * floors: the clock of the newest removed state by slot, NULL: none. dirty: the slots whose floor the plain replicas do not
+ * have. */
+/* The limits never pass the state of the last 2 seconds: the frames of a healthy link are in flight. */
+#define MVCC_LIMIT_MIN_AGE_US 2000000
+#define MVCC_LIMIT_LOG_PERIOD_US 60000000
+#define MVCC_EVICTED_BUCKETS 16384
+#define MVCC_EVICTED_BUCKET_SHIFT 18
+#define MVCC_EVICTED_MAX_PERC 5
+static struct {
+    unsigned long long bytes[MVCC_EVICTED_BUCKETS];
+    uint64_t base;
+    unsigned long long count;
+    unsigned long long total;
+    unsigned long long above;
+    unsigned long long kept;
+    uint64_t cutoff;
+    uint64_t pass;
+    uint64_t done;
+    unsigned long cursor;
+    uint64_t *floors;
+    unsigned char dirty[CLUSTER_SLOTS / 8];
+    int ndirty;
+    unsigned long long removed;
+    unsigned long long refused;
+    long long logged;
+} mvcc_evicted;
+
+/* The bytes of the state, the key clock and the names of the key mk. */
+static size_t mvccEvictedCost(sds mk) {
+    return 2 * sdslen(mk) + 82;
+}
+
+/* The bucket of the clock since. */
+static unsigned long long *mvccEvictedBucket(uint64_t since) {
+    uint64_t b = since >> MVCC_EVICTED_BUCKET_SHIFT;
+    if (mvcc_evicted.count == 0) mvcc_evicted.base = b >= MVCC_EVICTED_BUCKETS ? b - MVCC_EVICTED_BUCKETS + 1 : 0;
+    while (b >= mvcc_evicted.base + MVCC_EVICTED_BUCKETS) {
+        unsigned long long *old = &mvcc_evicted.bytes[mvcc_evicted.base++ % MVCC_EVICTED_BUCKETS];
+        mvcc_evicted.bytes[mvcc_evicted.base % MVCC_EVICTED_BUCKETS] += *old;
+        *old = 0;
+    }
+    if (b < mvcc_evicted.base) b = mvcc_evicted.base;
+    return &mvcc_evicted.bytes[b % MVCC_EVICTED_BUCKETS];
+}
+
+/* The state of the key mk changes from was to since (0: none). */
+static void mvccEvictedNote(sds mk, uint64_t was, uint64_t since) {
+    size_t cost = mvccEvictedCost(mk);
+    if (since) {
+        *mvccEvictedBucket(since) += cost;
+        mvcc_evicted.count++;
+        mvcc_evicted.total += cost;
+        if (since >= mvcc_evicted.cutoff) mvcc_evicted.above += cost;
+    }
+    if (was) {
+        *mvccEvictedBucket(was) -= cost;
+        mvcc_evicted.count--;
+        mvcc_evicted.total -= cost;
+        if (was >= mvcc_evicted.cutoff) mvcc_evicted.above -= cost;
+    }
+}
+
+/* The bytes of the clocks of evicted keys: the states below the cutoff count while the scan did not see them. */
+static unsigned long long mvccEvictedBytes(void) {
+    unsigned long long below = mvcc_evicted.total - mvcc_evicted.above;
+    return mvcc_evicted.above + (mvcc_evicted.cutoff != mvcc_evicted.done && below > mvcc_evicted.kept ? below - mvcc_evicted.kept : 0);
+}
+
+static sds mvccEvictedInfo(sds info) {
+    return sdscatprintf(info, "mm_evicted_clocks_memory:%llu\r\nmm_evicted_clocks_removed:%llu\r\nmm_evicted_late_refused:%llu\r\n",
+                        mvccEvictedBytes(), mvcc_evicted.removed, mvcc_evicted.refused);
+}
+
+/* Raise the floor of a slot to clock. feed: the plain replicas need it too. */
+static void mvccEvictedFloorRaise(int slot, uint64_t clock, int feed) {
+    if (clock == 0) return;
+    if (mvcc_evicted.floors == NULL) mvcc_evicted.floors = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    if (clock <= mvcc_evicted.floors[slot]) return;
+    mvcc_evicted.floors[slot] = clock;
+    if (!feed || (mvcc_evicted.dirty[slot / 8] & (1 << (slot % 8)))) return;
+    mvcc_evicted.dirty[slot / 8] |= 1 << (slot % 8);
+    mvcc_evicted.ndirty++;
+}
+
+/* Clear the floors up to ts of the slots (NULL: all). */
+static void mvccEvictedFloorsClear(uint64_t ts, const unsigned char *slots) {
+    if (mvcc_evicted.floors == NULL) return;
+    int left = 0;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (mvcc_evicted.floors[slot] <= ts && (slots == NULL || (slots[slot / 8] & (1 << (slot % 8))))) mvcc_evicted.floors[slot] = 0;
+        left |= mvcc_evicted.floors[slot] != 0;
+    }
+    if (left) return;
+    zfree(mvcc_evicted.floors);
+    mvcc_evicted.floors = NULL;
+}
+
+/* The floors of the slots (NULL: all), each as the slot (2 bytes) and the clock (8 bytes), or NULL for none. */
+static sds mvccEvictedFloorsEncode(const unsigned char *slots) {
+    sds out = NULL;
+    for (int slot = 0; mvcc_evicted.floors && slot < CLUSTER_SLOTS; slot++) {
+        if (mvcc_evicted.floors[slot] == 0 || (slots && !(slots[slot / 8] & (1 << (slot % 8))))) continue;
+        uint16_t slot_be = htons((uint16_t)slot);
+        uint64_t clock_be = htonu64(mvcc_evicted.floors[slot]);
+        out = sdscatlen(out ? out : sdsempty(), &slot_be, sizeof(slot_be));
+        out = sdscatlen(out, &clock_be, sizeof(clock_be));
+    }
+    return out;
+}
+
+/* Raise the floors to those of mvccEvictedFloorsEncode(). Return 0 if they are not valid. */
+static int mvccEvictedFloorsDecode(const char *p, size_t len) {
+    uint16_t slot_be;
+    uint64_t clock_be;
+    const size_t one = sizeof(slot_be) + sizeof(clock_be);
+    if (len % one) return 0;
+    for (size_t i = 0; i < len; i += one) {
+        memcpy(&slot_be, p + i, sizeof(slot_be));
+        memcpy(&clock_be, p + i + sizeof(slot_be), sizeof(clock_be));
+        if (ntohs(slot_be) >= CLUSTER_SLOTS || ntohu64(clock_be) > MVCC_CLOCK_MAX) return 0;
+        mvccEvictedFloorRaise(ntohs(slot_be), ntohu64(clock_be), 0);
+    }
+    return 1;
+}
+
+/* Return 1 if this node does not have the key, and it can be a key whose clock went for the limit: it has no clock and no
+ * state, and ts is not above the floor of its slot. */
+static int mvccEvictedGone(int dbid, robj *keyobj, uint64_t ts) {
+    if (mvcc_evicted.floors == NULL || !sdsEncodedObject(keyobj)) return 0;
+    sds key = objectGetVal(keyobj);
+    uint64_t floor = mvcc_evicted.floors[keyHashSlot(key, (int)sdslen(key))];
+    if (floor == 0 || ts > floor || dbFind(createDatabaseIfNeeded(dbid), key) != NULL ||
+        mvccGetOwnKeyClock(dbid, keyobj) != 0)
+        return 0;
+    sds mk = mvccLookupKey(dbid, keyobj);
+    return mvccPartialGet(mk) == 0 && !mmOpsHasState(mk, sdslen(mk)) && !mmListHasState(mk, sdslen(mk));
+}
+
 /* Set the clock since which a key has all writes (0: the key is complete). A new clock ends the hold of the key. */
 static void mvccPartialSet(sds mvcc_key, uint64_t since) {
     uint64_t was = mvccPartialGet(mvcc_key);
     if (was != since) mvccHeldDrop(mvcc_key);
+    if (was != since) mvccEvictedNote(mvcc_key, was, since);
     if (since || (mvcc_partial && dictSize(mvcc_partial))) mmSnapBefore(MM_SNAP_PARTIAL, mvcc_key);
     if (since == 0) {
         if (mvcc_partial == NULL || dictDelete(mvcc_partial, mvcc_key) != DICT_OK) return;
@@ -16268,6 +16423,11 @@ static void mvccPartialClear(void) {
     mvcc_partial_cursor = 0;
     mvcc_removed_clock = 0;
     if (mvcc_held.now) dictEmpty(mvcc_held.now, NULL);
+    memset(mvcc_evicted.bytes, 0, sizeof(mvcc_evicted.bytes));
+    mvcc_evicted.count = 0;
+    mvcc_evicted.total = mvcc_evicted.above = mvcc_evicted.kept = 0;
+    mvcc_evicted.cutoff = mvcc_evicted.pass = mvcc_evicted.done = 0;
+    mvccEvictedFloorsClear(UINT64_MAX, NULL);
 }
 
 dict *replicationMMPartialTable(void) {
@@ -16278,11 +16438,12 @@ int replicationMMKeyIsPartial(int dbid, robj *key) {
     return mvccPartialLocal(dbid, key) != 0;
 }
 
-/* Return 1 if this node removed the key without a delete, and the GC did not remove that state: a delete of the missing
- * key goes to the peers (delGenericCommand()). */
+/* Return 1 if this node removed the key without a delete, and the GC did not remove that state, or if it can be such a key
+ * whose state went for the limit (mvccEvictedGone()): a delete of the missing key goes to the peers (delGenericCommand()). */
 int replicationMMKeyWasRemovedHere(int dbid, robj *key) {
-    return server.active_replica && server.multi_master && mvccPartialLocal(dbid, key) != 0 &&
-           dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key)) == NULL;
+    if (!server.active_replica || !server.multi_master) return 0;
+    if (mvccPartialLocal(dbid, key) == 0) return mvccEvictedGone(dbid, key, 0);
+    return dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key)) == NULL;
 }
 
 /* A partial write with clock ts writes a key. If the key has no clock and no state, and this node ever removed a key
@@ -16325,6 +16486,7 @@ void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
     mvccPartialSet(mk, now);
     mvccPartialAnnounce(mk, now);
     sdsfree(mk);
+    mvccEvictedTrim(MVCC_EVICTED_TRIM_STEPS, 0);
 }
 
 /* The number of elements of a value, 0 for a string, a module value and no value. */
@@ -16505,11 +16667,13 @@ static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots) 
             }
             mmSnapBefore(MM_SNAP_PARTIAL, mk);
             mvccHeldDrop(mk);
+            mvccEvictedNote(mk, dictGetUnsignedIntegerVal(de), 0);
             dictDelete(mvcc_partial, mk);
         }
         dictReleaseIterator(di);
     }
     if (dbid < 0 && (slots == NULL || mmSlotsAll(slots)) && ts >= mvcc_removed_clock) mvcc_removed_clock = 0;
+    if (dbid < 0) mvccEvictedFloorsClear(ts, slots);
 }
 
 static int mvccGcKeepsTtlRegister(sds mvcc_key, uint64_t cutoff);
@@ -16566,6 +16730,8 @@ static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     mvccPartialClear();
     if (rsi == NULL) return;
     mvcc_removed_clock = rsi->mm_removed_clock;
+    if (rsi->mm_evicted_floors && !mvccEvictedFloorsDecode(rsi->mm_evicted_floors, sdslen(rsi->mm_evicted_floors)))
+        serverLog(LL_WARNING, "Multi-master: the RDB has a field mm-evicted-floors that is not valid. A late write of an evicted key can bring an old value back.");
     mmListSetsGoneRaise(rsi->mm_away_elems ? rsi->mm_away_list_sets : replicationMMGcHigh());
     replicationMMOpsGoneRaise(rsi->mm_away_ages ? rsi->mm_away_ops_gone : replicationMMGcHigh());
     mm_ops_gone_known = 1;
@@ -19927,6 +20093,86 @@ static uint64_t mvccOpsCutoff(void) {
     return mvcc_ages.safe;
 }
 
+/* Add the key of a state in mvcc_partial to the list if its clock can go for the limit: it is older than the cutoff of the
+ * scan, the key is missing and not on hold, and it has no log, no list state and no clock of an element. */
+static void mvccEvictedScanOne(void *privdata, void *entry) {
+    list *victims = privdata;
+    dictEntry *de = entry;
+    sds mk = dictGetKey(de);
+    if (dictGetUnsignedIntegerVal(de) >= mvcc_evicted.pass || mvccComposedKeyExists(mk) || dictFind(mvccHeldKeys(), mk) ||
+        mmOpsHasState(mk, sdslen(mk)) || mmListHasState(mk, sdslen(mk)))
+        return;
+    dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
+    mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
+    if (e && ((e->elems && dictSize(e->elems)) || (e->fttl && dictSize(e->fttl)))) return;
+    listAddNodeTail(victims, sdsdup(mk));
+}
+
+/* Remove the clock, the element entry and the state of a key that this node removed before, and raise the floor of its slot
+ * to the clock of the state: no write that the key had is newer. The key clock is not enough: a counter that only partial
+ * writes made has none, and its log can be gone. */
+static void mvccEvictedForget(sds mk) {
+    int slot = mvccComposedKeySlot(mk);
+    mvccKeyClockEntry *kc = mvccKcClock(server.mvcc_key_clock, mk);
+    mvccEvictedFloorRaise(slot, mvccPartialGet(mk), 1);
+    if (kc && kc->clock > mvcc_gc.removed) mvcc_gc.removed = kc->clock;
+    if (kc && mvcc_gc.slot_cutoffs && mvcc_gc_slots.removed && kc->clock > mvcc_gc_slots.removed[slot]) mvcc_gc_slots.removed[slot] = kc->clock;
+    mvccMarkComposed(mk);
+    mvccGcMarkForReplicas(mk);
+    mvccRemoveKeyClock(mk);
+    mvccKeyElemsDelete(mk, 1);
+    mvccPartialSet(mk, 0);
+    mvcc_evicted.removed++;
+}
+
+/* Above the limit, raise the cutoff from the oldest bucket until the states above it use 3/4 of the limit: one scan of all
+ * states then removes a quarter of them. No limit without maxmemory or with noeviction. */
+static void mvccEvictedCutoff(void) {
+    if (!server.maxmemory || server.maxmemory_policy == MAXMEMORY_NO_EVICTION) return;
+    unsigned long long limit = server.maxmemory / 100 * MVCC_EVICTED_MAX_PERC;
+    if (mvcc_evicted.above <= limit) return;
+    long long now = ustime();
+    uint64_t last = (uint64_t)(now - MVCC_LIMIT_MIN_AGE_US) >> MVCC_EVICTED_BUCKET_SHIFT, b = mvcc_evicted.cutoff >> MVCC_EVICTED_BUCKET_SHIFT;
+    if (b < mvcc_evicted.base) b = mvcc_evicted.base;
+    for (; b < last && b < mvcc_evicted.base + MVCC_EVICTED_BUCKETS && mvcc_evicted.above > limit / 4 * 3; b++)
+        mvcc_evicted.above -= mvcc_evicted.bytes[b % MVCC_EVICTED_BUCKETS];
+    if (b << MVCC_EVICTED_BUCKET_SHIFT <= mvcc_evicted.cutoff) return;
+    mvcc_evicted.cutoff = b << MVCC_EVICTED_BUCKET_SHIFT;
+    if (now - mvcc_evicted.logged < MVCC_LIMIT_LOG_PERIOD_US) return;
+    mvcc_evicted.logged = now;
+    serverLog(LL_NOTICE, "Multi-master: the clocks of evicted keys use more than %d%% of maxmemory. The clocks of the keys that this node evicted more than %lld seconds ago go. A write of such a key that arrives late is refused here (mm_evicted_late_refused), and the key stays missing.",
+              MVCC_EVICTED_MAX_PERC, (long long)((uint64_t)now - mvcc_evicted.cutoff) / 1000000);
+}
+
+/* Some steps of the scan that removes the clocks of evicted keys above their limit (mvcc_evicted): after each eviction, and in
+ * the GC until the deadline (0: none). */
+static void mvccEvictedTrim(int steps, long long deadline) {
+    if (server.debug_mm_gc_pause || mvcc_partial == NULL || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    if (mvcc_evicted.pass == 0) {
+        mvccEvictedCutoff();
+        if (mvcc_evicted.cutoff == mvcc_evicted.done) return;
+        mvcc_evicted.pass = mvcc_evicted.cutoff;
+        mvcc_evicted.cursor = 0;
+    }
+    list *victims = listCreate();
+    for (int i = 1;; i++) {
+        mvcc_evicted.cursor = hashtableScan(mvcc_partial, mvcc_evicted.cursor, mvccEvictedScanOne, victims);
+        if (mvcc_evicted.cursor == 0 || (deadline ? (i & 15) == 0 && ustime() >= deadline : i >= steps)) break;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mvccEvictedForget(listNodeValue(ln));
+        sdsfree(listNodeValue(ln));
+    }
+    listRelease(victims);
+    if (mvcc_evicted.cursor) return;
+    mvcc_evicted.done = mvcc_evicted.pass;
+    mvcc_evicted.pass = 0;
+    mvcc_evicted.kept = mvcc_evicted.total - mvcc_evicted.above;
+}
+
 /* Fold the partial write logs above their limit (mmOpsFold()).
  * Scan the MVCC tables with the cutoffs of replicationMVCCTombstoneCron(), on each call of serverCron(), in a time limit
  * of MVCC_GC_CYCLE_TIME_PERC percent of its period, one third for each table (key clocks, element clocks, list state).
@@ -19953,8 +20199,12 @@ void replicationMVCCGcCron(void) {
     if (!server.active_replica || !server.multi_master) return;
     mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
     if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
-    if (!mvcc_gc.active) return;
     int count_only = server.debug_mm_gc_pause || paused;
+    if (!count_only) mmLatencyRun("mm-gc-evicted", mvccEvictedTrim(0, ustime() + budget));
+    if (!mvcc_gc.active) {
+        if (!count_only) mvccGcFeedReplicas();
+        return;
+    }
     if (server.mvcc_key_clock) mmLatencyRun("mm-gc-key-clocks", mvccGcKeyClockStep(count_only, ustime() + budget));
     if (count_only) return;
     long long elems_budget = mvcc_gc.cutoff > mvcc_ages.safe && mvcc_ages.above <= MVCC_AGES_ABOVE_MAX && budget < 5000 ? (server.hz > 200 ? 1000 : 5000) : budget;
@@ -19987,10 +20237,7 @@ static uint64_t mvccLimitCutoffNow(void) {
     return mvcc_limit.cutoff;
 }
 
-/* The limit never passes the state of the last 2 seconds: the frames of a healthy link are in flight. */
-#define MVCC_LIMIT_MIN_AGE_US 2000000
 #define MVCC_LIMIT_IDLE_CHECKS 5
-#define MVCC_LIMIT_LOG_PERIOD_US 60000000
 
 /* The GC cutoff of mvcc-tombstone-max-memory, each second. If the tombstones and the element state use more memory than
  * the limit, the cutoff goes up from the oldest bucket until the state above it is in the limit. The state below the
@@ -20624,6 +20871,10 @@ static int mvccPartialSaveRdb(rio *rdb) {
         if (ret != C_OK || mvccGcMarksAuxFlush(&held) != C_OK) return C_ERR;
     }
     if (mvcc_removed_clock && rdbSaveAuxFieldStrInt(rdb, "mm-removed-clock", (long long)mvcc_removed_clock) == -1) return C_ERR;
+    sds floors = mvccEvictedFloorsEncode(NULL);
+    ssize_t saved = floors ? rdbSaveAuxField(rdb, "mm-evicted-floors", 17, floors, sdslen(floors)) : 0;
+    sdsfree(floors);
+    if (saved == -1) return C_ERR;
     if (mmSnapSplit(rdb, MM_SNAP_PARTIAL)) return C_OK;
     mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0, NULL};
     if (mvccPartialForEach(mvccGcMarkAuxAdd, &ma) != C_OK) return C_ERR;
@@ -21117,6 +21368,15 @@ static void mvccStateRecordAddOpsFloor(mvccStateRecord *r) {
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mmOpsGcFloor()));
 }
 
+/* Add the floors of the slots (NULL: all) as an EVICTFLOOR item (mvccEvictedFloorsEncode()). An older version does not know
+ * it, so it is alone in its record. */
+static void mvccStateRecordAddEvictFloor(mvccStateRecord *r, const unsigned char *slots) {
+    sds floors = mvccEvictedFloorsEncode(slots);
+    if (floors == NULL) return;
+    mvccStateRecordAdd(r, createStringObject("EVICTFLOOR", 10));
+    mvccStateRecordAdd(r, createObject(OBJ_STRING, floors));
+}
+
 /* Add a PARTIAL item (mvccPartialGet()): since is the clock of the key, or with an empty key the clock of the last local
  * remove. */
 static void mvccStateRecordAddPartial(mvccStateRecord *r, sds mvcc_key, uint64_t since) {
@@ -21425,6 +21685,13 @@ static void mvccGcFeedReplicas(void) {
     if (mvcc_gc_dirty == NULL || dictSize(mvcc_gc_dirty) == 0) return;
     enterExecutionUnit(1, 0);
     mvccStateRecord r = {0};
+    if (mvcc_evicted.ndirty) {
+        mvccStateRecordAddEvictFloor(&r, mvcc_evicted.dirty);
+        if (r.argc) alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+        mvccStateRecordReset(&r);
+        memset(mvcc_evicted.dirty, 0, sizeof(mvcc_evicted.dirty));
+        mvcc_evicted.ndirty = 0;
+    }
     mvccStateRecordAddClock(&r);
     mvccStateRecordAddOpsFloor(&r);
     dictIterator *di = dictGetIterator(mvcc_gc_dirty);
@@ -21647,6 +21914,15 @@ static void mvccAofOpsMark(const char *mvcc_key, size_t len) {
     mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)mark));
     r.keys++;
     mvccStateRecordWrite(&r, 1);
+    zfree(r.argv);
+}
+
+/* The floors of evicted keys changed outside of the AOF (the primary link, a slot import): write them to the AOF. */
+static void mvccAofEvictFloor(void) {
+    if (!mvccAofTracking()) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAddEvictFloor(&r, NULL);
+    if (r.argc) mvccStateRecordWrite(&r, 1);
     zfree(r.argv);
 }
 
@@ -22233,6 +22509,11 @@ void mvccstateCommand(client *c) {
                 mvccHeldPut(&mvcc_held.now, mk, clk);
             if (c->id != CLIENT_ID_AOF) mvccAofHeld(mk);
             j += 4;
+        } else if (!strcasecmp(item, "EVICTFLOOR") && !server.debug_slot_migration_mm_no_applied && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1])) {
+            sds floors = objectGetVal(c->argv[j + 1]);
+            if (!mvccEvictedFloorsDecode(floors, sdslen(floors))) break;
+            if (c->id != CLIENT_ID_AOF) mvccAofEvictFloor();
+            j += 2;
         } else if (!strcasecmp(item, "OPSGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
             replicationMMOpsGoneRaise(clk);
             if (c->id == CLIENT_ID_AOF) mm_ops_gone_known = 1;
@@ -22496,6 +22777,9 @@ int replicationMMRewriteAof(rio *aof) {
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     if (ret == C_OK) ret = mvccHeldRioWrite(aof, NULL);
     mvccStateRecordReset(&r);
+    if (ret == C_OK) mvccStateRecordAddEvictFloor(&r, NULL);
+    if (r.argc && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    mvccStateRecordReset(&r);
     zfree(r.argv);
     return ret;
 }
@@ -22516,9 +22800,10 @@ static void mmSlotRangesBits(list *slot_ranges, unsigned char *slots) {
  * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items,
  * the HLC, the logs of partial writes (OPS) and the GC marks (OPSMARK): the exported values hold the writes of the
  * entries that the GC of this node removed, and the floor of the target can be lower (mmOpsKeyFloor()). An OPSGONE item
- * goes only with a clock: an older target does not know it. The keys on hold (HELD) go only with held: the target knows the
- * item (replicationMMSlotEstablishCapa()). An older target refuses it, and the migration fails. */
-int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held) {
+ * goes only with a clock: an older target does not know it. The keys on hold (HELD) go only with held, and the floors of evicted
+ * keys (EVICTFLOOR) only with floors: the target knows the item (replicationMMSlotEstablishCapa()). An older target refuses
+ * it, and the migration fails. */
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held, int floors) {
     if (!server.active_replica || !server.multi_master) return C_OK;
     unsigned char slots[CLUSTER_SLOTS / 8];
     mmSlotRangesBits(slot_ranges, slots);
@@ -22559,6 +22844,9 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held) {
     if (ret == C_OK) ret = mvccPartialForEach(mvccPartialRioWrite, &lr);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     if (ret == C_OK && held) ret = mvccHeldRioWrite(aof, slots);
+    mvccStateRecordReset(&r);
+    if (ret == C_OK && floors) mvccStateRecordAddEvictFloor(&r, slots);
+    if (r.argc && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccStateRecordReset(&r);
     zfree(r.argv);
     return ret;
@@ -31088,11 +31376,11 @@ const char *replicationMMSlotMigrationCapa(void) {
 }
 
 /* The words after OK in the reply of the target to SYNCSLOTS ESTABLISH, NULL with multi-master off: the target applies
- * MVCCSTATE ELEMS and HELD. The source must know it before the snapshot, and CAPA comes later. A source of an older
+ * MVCCSTATE ELEMS, HELD and EVICTFLOOR. The source must know it before the snapshot, and CAPA comes later. A source of an older
  * version takes each reply that is not an error. DEBUG SLOTMIGRATION MM-NO-APPLIED: as a target of an older version. */
 const char *replicationMMSlotEstablishCapa(void) {
     if (!server.active_replica || !server.multi_master || server.debug_slot_migration_mm_no_applied) return NULL;
-    return "mm-elems mm-held";
+    return "mm-elems mm-held mm-evict-floors";
 }
 
 /* The APPLIED item of the import stream of an atomic slot migration: take the values for the slots that this node
@@ -41222,6 +41510,56 @@ static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **ar
     return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
 }
 
+/* Return 1 if a write of a peer with clock ts is only for keys that this node does not have, and whose clocks went for the
+ * limit (mvccEvictedGone()): it is refused, also a partial write, which would make a key with only a part of its data. An MSET
+ * or MSETEX with other keys too goes on without these keys (*out, NULL: no change). Deletes, flushes, functions and the
+ * payloads with a frame of their own inside go on. The missing key counts as an eviction: the digest of the peer is different. */
+static int mvccEvictedRefuses(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, robj ***out, int *out_argc) {
+    *out = NULL;
+    if (mvcc_evicted.floors == NULL || ts == 0 || dbid < 0 || mvccIsFlushCommand(cmd) || mvccIsKeyDeleteCommand(cmd) || mmFuncIsPayload(cmd) ||
+        cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand || cmd->proc == smoveCommand || streamIsGroupCommand(argv, argc))
+        return 0;
+    int mset = cmd->proc == msetCommand || cmd->proc == msetexCommand || cmd->proc == msetnxCommand;
+    int first = cmd->proc == msetexCommand ? 2 : 1, written = 0, gone = 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int n = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    robj **left = mset ? zmalloc(sizeof(robj *) * argc) : NULL;
+    int nleft = 0, end = first;
+    for (; mset && nleft < first; nleft++) left[nleft] = argv[nleft];
+    for (int i = 0; i < n; i++) {
+        int pos = result.keys[i].pos;
+        if (pos <= 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        written++;
+        if (mvccEvictedGone(dbid, argv[pos], ts)) {
+            gone++;
+        } else if (mset && pos + 1 < argc) {
+            left[nleft++] = argv[pos];
+            left[nleft++] = argv[pos + 1];
+        }
+        end = pos + 2;
+    }
+    getKeysFreeResult(&result);
+    if (gone && (gone == written || mset)) {
+        mvcc_evicted.refused++;
+        replicationMMKeyMissingNote();
+        replicationMMNoteEviction();
+    }
+    if (mset && gone && gone < written) {
+        while (end < argc) left[nleft++] = argv[end++];
+        for (int i = 0; i < nleft; i++) incrRefCount(left[i]);
+        if (first == 2) {
+            decrRefCount(left[1]);
+            left[1] = createObject(OBJ_STRING, sdsfromlonglong(written - gone));
+        }
+        *out = left;
+        *out_argc = nleft;
+        return 0;
+    }
+    zfree(left);
+    return gone && gone == written;
+}
+
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
  * the command is fresh, or RREPLAY_APPLY_RELAY if the caller relays the frame.
@@ -41231,6 +41569,14 @@ static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **ar
  * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()).
  * A payload that is not MMOP first applies the frames of its keys that wait for the end of the input batch. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    robj **left = NULL;
+    int nleft = 0;
+    if (c && mvccEvictedRefuses(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, &left, &nleft)) return RREPLAY_APPLY_STALE;
+    if (left) {
+        int r = rreplayApplyPayload(c, payload_cmd, left, nleft, dbid, mvcc_ts, replay_tie_break);
+        freeOwnedArgvVector(left, nleft);
+        return r;
+    }
     if (server.mm_ops_pending && !mmOpsIsOp(payload_cmd)) mmOpsFlushPendingFor(payload_cmd, payload_argv, payload_argc, (int)dbid);
     if (payload_cmd->proc == mmfoldCommand) return mmFoldApply(c, payload_argv, payload_argc, dbid);
     if (payload_cmd->proc == mmexpiredCommand) return mmExpiredApply(c, payload_argv, payload_argc, dbid);

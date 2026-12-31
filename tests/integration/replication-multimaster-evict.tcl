@@ -585,6 +585,89 @@ start_server [list overrides $mme_overrides] {
 }
 }
 
+# The clocks of evicted keys use at most 5% of maxmemory. An older write of such a key that comes later does not make the
+# key again, neither with the old value nor with a part of it. P has a cut link during the writes, so A gets its older frames
+# after the clocks went. The state is the same after a restart of A and on a plain replica.
+foreach aof {no yes} {
+    set overrides [list save {} appendonly $aof active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 \
+        replica-ignore-maxmemory no mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes]
+    start_server [list tags {"repl external:skip"} overrides $overrides] {
+    start_server [list overrides $overrides] {
+    start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+        test "MM evict: a late older write of an evicted key whose clock went for the memory limit is refused, appendonly $aof" {
+            set A [srv -2 client]
+            set P [srv -1 client]
+            set R [srv 0 client]
+            mme_link $A $P
+            $R replicaof [srv -2 host] [srv -2 port]
+            $A mset invalid 1 stay 1
+            wait_for_condition 100 100 {[mme_same $A $P] && [status $R master_link_status] eq {up} && [$P exists stay]} else {fail "no convergence"}
+            foreach {n pass} [list $A a $P p] {
+                $n config set requirepass $pass
+                $n auth $pass
+                $n client kill type normal skipme yes
+                $n client kill type primary
+            }
+            $P client kill type replica
+            foreach id [regexp -all -inline {id=\d+ addr=\S+ [^\n]*flags=[^\n]*} [$A client list type replica]] {
+                if {![string match "*:[srv 0 port] *" $id]} {catch {$A client kill id [string range [lindex $id 0] 3 end]}}
+            }
+            wait_for_condition 100 100 {[status $A mm_peers_connected] == 0 && [status $P mm_peers_connected] == 0} else {fail "a link is up"}
+
+            # The older writes of P, then the newer writes of A.
+            $P set str old
+            $P incrby num 5
+            $P hset hash f old g old
+            $P mset pair old other old
+            $P set ttl old ex 1000
+            after 5
+            $A set str new
+            $A incrby num 7
+            $A hset hash f new
+            $A set pair new
+            $A set ttl new ex 1000
+            $A set deleted 1
+            $A del deleted
+
+            $A config set maxmemory-policy allkeys-random
+            $A config set maxmemory 1
+            wait_for_condition 100 100 {[$A dbsize] == 0 && [status $A mm_evicted_clocks_memory] == 0 && [status $A mm_evicted_clocks_removed] == 7} else {
+                fail "[$A dbsize] keys, [status $A mm_evicted_clocks_memory] bytes, [status $A mm_evicted_clocks_removed] clocks removed"
+            }
+            foreach k {str num hash pair ttl} {assert_equal 0 [dict get [$A multimaster keyinfo $k] partial_clock]}
+            assert_equal 1 [dict get [$A multimaster keyinfo deleted] tombstone]
+            assert_equal 1 [status $A mvcc_tombstones]
+            $A config set maxmemory 1gb
+            if {$aof} {
+                $A config set aof-use-rdb-preamble no
+                $A bgrewriteaof
+                waitForBgrewriteaof $A
+                $A debug loadaof
+            } else {
+                $A debug reload
+            }
+            assert_equal 0 [$A del invalid]
+            foreach n [list $A $P] {$n config set requirepass ""}
+            wait_for_condition 200 100 {[$P get str] eq {new} && [$P get num] == 12 && [$P get pair] eq {new} && ![$P exists invalid]} else {
+                fail "P has [$P mget str num pair invalid], A has [$A mget str num pair invalid] [$A hgetall hash]"
+            }
+            wait_for_condition 100 100 {[$A get other] eq {old} && [status $A mm_evicted_late_refused] == 5} else {
+                fail "[status $A mm_evicted_late_refused] refused, A has [$A keys *], num [$A get num] [$A multimaster keyinfo num]"
+            }
+            assert_equal other [$A keys *]
+            wait_for_ofs_sync $A $R
+            assert_equal other [$R keys *]
+
+            # A newer write makes the key.
+            $P set str newer
+            $P hset hash f newer
+            wait_for_condition 100 100 {[$A get str] eq {newer} && [$A hgetall hash] eq {f newer}} else {fail "A has [$A get str] [$A hgetall hash]"}
+        }
+    }
+    }
+    }
+}
+
 # The memory of the tombstone counters is part of the memory of an eviction. It must be small: performEvictions() goes on
 # until the evictions free more memory than they use.
 start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
@@ -599,6 +682,44 @@ start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
         assert_lessthan [s evicted_keys] 250
         assert_equal [expr {1001 - [s evicted_keys]}] [r dbsize]
     }
+}
+
+# While a peer is down, the GC keeps the clock of each evicted key. Without a limit, the clocks of small keys take the memory of
+# all keys: the node evicts each key and then gives OOM.
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    test {MM eviction: the clocks of evicted keys do not take the memory of the keys while a peer is down} {
+        set A [srv -1 client]
+        set P [srv 0 client]
+        mme_link $A $P
+        $A config set rreplay-pending-max-memory 1mb repl-backlog-size 1mb
+        catch {$P shutdown nosave}
+        wait_for_condition 100 100 {[status $A mm_peers_connected] == 0} else {fail "the peer is still connected"}
+        $A config set maxmemory-policy allkeys-lru
+        $A config set maxmemory [expr {[s -1 used_memory] + 60000000}]
+        set rd [valkey_deferring_client -1]
+        set value [string repeat x 100]
+        set errors 0
+        for {set i 0} {$i < 1000} {incr i} {
+            for {set b 0} {$b < 5} {incr b} {
+                set args {}
+                for {set j 0} {$j < 200} {incr j} {lappend args e:$i:$b:$j $value}
+                $rd mset {*}$args
+            }
+            for {set b 0} {$b < 5} {incr b} {if {[catch {$rd read}]} {incr errors}}
+        }
+        $rd close
+        assert_equal 0 $errors
+        assert_morethan [s -1 evicted_keys] 600000
+        assert_morethan [$A dbsize] 60000
+        set last {}
+        for {set j 0} {$j < 200} {incr j} {lappend last e:999:4:$j}
+        assert_equal 200 [llength [lsearch -all -not -exact [$A mget {*}$last] {}]]
+        wait_for_condition 300 100 {[status $A mm_evicted_clocks_memory] <= [lindex [$A config get maxmemory] 1] / 20} else {
+            fail "[status $A mm_evicted_clocks_memory] bytes of [lindex [$A config get maxmemory] 1]"
+        }
+    }
+}
 }
 
 # Write n values of 1000 bytes to the keys <prefix>:0 to <prefix>:<keys - 1>, and return the number of errors.

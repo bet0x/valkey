@@ -1595,6 +1595,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         rsi->mm_held_aux = NULL;
     }
     rsi->mm_held_known = 0;
+    sdsfree(rsi->mm_evicted_floors);
+    rsi->mm_evicted_floors = NULL;
     rsi->mm_removed_clock = 0;
     rsi->mm_away_elems = 0;
     rsi->mm_away_ages = 0;
@@ -4810,6 +4812,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) rsi->mm_away_ages = 1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-away-unshown")) {
         if (rsi) rsi->mm_away_unshown_set = replicationMMAwayUnshownParse(objectGetVal(auxval), &rsi->mm_away_unshown, &rsi->mm_away_compared, &rsi->mm_away_known);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-evicted-floors")) {
+        if (rsi && sdsEncodedObject(auxval)) {
+            sdsfree(rsi->mm_evicted_floors);
+            rsi->mm_evicted_floors = sdsdup(objectGetVal(auxval));
+        }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-removed-clock")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_removed_clock) != C_OK) return -1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {

@@ -3131,7 +3131,8 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
 
 # The keys on hold move with their slot, but only to a target that knows them: an older version refuses the MVCCSTATE HELD
 # item, and the migration fails (DEBUG SLOTMIGRATION MM-NO-APPLIED: R1 acts as a target of an older version). The AOF of R0
-# puts the two keys on hold.
+# puts the two keys on hold. The same for the floors of evicted keys (MVCCSTATE EVICTFLOOR): with the floor, a DEL of a
+# missing key goes to the peers, so it is a write.
 start_cluster 2 0 {tags {external:skip cluster} overrides {save {} appendonly yes appendfsync always aof-use-rdb-preamble no active-replica yes multi-master yes auto-aof-rewrite-percentage 0}} {
     test "MM cluster: a slot with a key on hold moves to a target of an older version, and with its hold to a target of this version" {
         lassign [mm_tag_on 0] tag0 slot0
@@ -3143,6 +3144,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {save {} appendonly ye
             set mk "[string repeat \x00 8]{$tag}c"
             lappend argv PARTIAL $mk $clock HELD $mk $clock 1
         }
+        lappend argv EVICTFLOOR [binary format SWSW $slot0 $clock $slot1 $clock]
         set record "*[llength $argv]\r\n"
         foreach arg $argv {append record "\$[string length $arg]\r\n$arg\r\n"}
         set dir [file join [lindex [R 0 CONFIG GET dir] 1] [lindex [R 0 CONFIG GET appenddirname] 1]]
@@ -3162,6 +3164,9 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {save {} appendonly ye
             wait_for_condition 100 50 {[catch {R 1 GET "{$tag}c"} value] == 0 && $value == 5} else {fail "the target does not have the key"}
             assert_equal $held [s -1 mm_partial_held]
             assert_equal $clock [dict get [R 1 MULTIMASTER KEYINFO "{$tag}c"] partial_clock]
+            set dirty [s -1 rdb_changes_since_last_save]
+            R 1 DEL "{$tag}gone"
+            assert_equal $held [expr {[s -1 rdb_changes_since_last_save] - $dirty}]
         }
     }
 }

@@ -1746,8 +1746,21 @@ At each of the two limits the same occurs: the node drops the queue of a peer th
 this node as upstream, the node keeps the queue and rejects client writes with `MMQUEUEFULL`.
 
 The clocks of deleted and evicted keys (tombstones) count for `maxmemory`. They stay until all peers are in sync or until
-`mvcc-tombstone-max-age`. So in a long outage of a peer they slowly take the place of keys: about 110 bytes for each
-evicted key with a short name. `mvcc-tombstone-max-memory` limits them.
+`mvcc-tombstone-max-age`. So in a long outage of a peer they take the place of keys: about 110 bytes for each evicted key
+with a short name. `mvcc-tombstone-max-memory` limits them.
+
+The clocks of evicted keys also have a limit of their own, with no config: 5 percent of `maxmemory`, not with
+`noeviction`. Above it, the oldest ones go first. The clocks of deleted keys never go for this limit. What to know:
+
+- The clocks of the last 2 seconds stay. A node that evicts very many keys in 2 seconds can be above the limit in that time.
+- For each hash slot (one for all keys without cluster mode), the node keeps the newest time of a clock that went. It
+  refuses a late write that is not newer than this time, for a key that it does not have and that has no clock: the key
+  stays a cache miss, and never gets an old value or a part of a value. The write goes to the other nodes as before. A
+  late write of a key that this node never had is refused too, if it is older than that time.
+- A merge can bring such a key back with the value of the other node, which can be older than the evicted value.
+- INFO multimaster: `mm_evicted_clocks_memory` (an estimate of the bytes in use), `mm_evicted_clocks_removed` and
+  `mm_evicted_late_refused`.
+- In a slot migration, only a target with this feature gets the times. An older target can take such a late write.
 
 The clocks of deleted keys can stay longer than `mvcc-tombstone-max-age`: until each peer that can lack the delete is back
 (see "A node that comes back after a long outage"). They use about 50 bytes for each key with a short name, and at most
