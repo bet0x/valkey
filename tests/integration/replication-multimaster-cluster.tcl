@@ -4122,3 +4122,37 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         assert {[mm_links_digest {0 1 1 0} match]}
     }
 }
+
+# A0, A1 (R 0, R 1) and B0, B1 (R 2, R 3): the same slots in the two clusters.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"} overrides {save {} mm-divergence-confirm-time 1 mm-divergence-repair yes maxmemory-policy allkeys-random}} {
+    test "MM cluster: the evictions of a node start no divergence, only on the link with common slots" {
+        foreach {a tag} [list 0 [mm_key_in_slot evc: 100] 1 [mm_key_in_slot evc: 12000]] {
+            for {set i 0} {$i < 1000} {incr i} {R $a SET "{$tag}:$i" [string repeat x 1000]}
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 4] && [R 2 DBSIZE] == 1000 && [R 3 DBSIZE] == 1000 && [mm_links_digest {0 2 2 0 1 3 3 1} match]
+        } else {
+            fail "the clusters are not equal"
+        }
+        R 0 CONFIG SET maxmemory [expr {[s 0 used_memory] - [s 0 mem_not_counted_for_evict] - 200000}]
+        set tag [mm_key_in_slot evc: 100]
+        for {set i 0} {$i < 30} {incr i} {
+            R 0 SET "{$tag}:w$i" [string repeat x 1000]
+            after 100
+        }
+        assert_morethan [s 0 evicted_keys] 100
+        after 2000
+        assert_equal 1 [mm_links_digest {0 2 2 0} evicting]
+        assert_equal 1 [mm_links_digest {1 3 3 1} match]
+        assert_equal 0 [mm_links_digest {0 3} evicting]
+        assert_equal {local peer} [list [mm_origin_field 0 [mm_origin_id_of 2] evicting] [mm_origin_field 2 [mm_origin_id_of 0] evicting]]
+        assert_equal {1 0 1 0} [lmap i {0 1 2 3} {s -$i mm_evicting_origins}]
+        assert_equal {0 0 0 0} [lmap i {0 1 2 3} {s -$i mm_divergence_detected}]
+        R 0 CONFIG SET maxmemory 0
+        wait_for_condition 300 100 {
+            [R 0 DBSIZE] == 1030 && [mm_links_digest {0 2 2 0 1 3 3 1} match]
+        } else {
+            fail "A0 did not get its keys back: [R 0 DBSIZE]"
+        }
+    }
+}

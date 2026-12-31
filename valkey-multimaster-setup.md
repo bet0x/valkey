@@ -20,6 +20,7 @@ This document explains how to configure, run and operate Multi-Master replicatio
 - [8) Useful ops](#8-useful-ops)
    - [Load an RDB of a node in isolation](#load-an-rdb-of-a-node-in-isolation)
    - [Memory of a node with maxmemory](#memory-of-a-node-with-maxmemory)
+   - [The convergence check with evictions](#the-convergence-check-with-evictions)
    - [Old origin IDs](#old-origin-ids)
 - [9) Notes](#9-notes)
 - [10) Multi-master between clusters (cluster mode)](#10-multi-master-between-clusters-cluster-mode)
@@ -676,7 +677,8 @@ The section starts with a summary for a quick check (for example a health check 
   - `diverged`: the digest of an origin differs. A node can fail to get the digest of its upstream. An example is a
     leaf of a tree: the upstream sends its frames only in its stream. Such a node learns the divergence from the
     upstream. While the upstream sees the divergence, it replies `+MMDIVERGED` to `REPLCONF mm-digest`
-    (`mm_diverged_origins`, `mm_divergence_detected`).
+    (`mm_diverged_origins`, `mm_divergence_detected`). Evictions do not give this status: `mm_evicting_origins` counts
+    the origins with `digest=evicting`.
   - `no_peers`: the config has no peer.
   - `degraded`: a peer link is not up. This applies also to a replica in cluster mode and to a replica of a standalone
     node with `multi-master-peers`. On such a replica, the peer links are the link to its primary. A writer replica
@@ -780,7 +782,10 @@ Other fields (not a complete list):
   A replica that becomes a primary (`REPLICAOF NO ONE`) sends `MVCCSTATE RULES` with its new rules to its own
   replicas.
 - `mm_origin_<n>:id=...`: one line for each origin. Fields:
-  - `digest=`: the verdict of the convergence check with the origin (`unknown`, `match`, `differ`, `diverged`)
+  - `digest=`: the verdict of the convergence check with the origin (`unknown`, `match`, `differ`, `diverged`,
+    `evicting`)
+  - `evicting=`: `local` if this node evicts keys that the origin has, `peer` if the origin does it, `both`, or `no`.
+    See "The convergence check with evictions"
   - `epoch=`: the result of the epoch check
   - `epoch_last=`: the last compared epoch
   - `busy=`: the busy flag of the origin
@@ -1662,6 +1667,32 @@ this node as upstream, the node keeps the queue and rejects client writes with `
 The clocks of deleted and evicted keys (tombstones) count for `maxmemory`. They stay until all peers are in sync or until
 `mvcc-tombstone-max-age`. So in a long outage of a peer they slowly take the place of keys: about 110 bytes for each
 evicted key with a short name. `mvcc-tombstone-max-memory` limits them.
+
+### The convergence check with evictions
+
+Each node evicts keys for its own `maxmemory`, and an eviction does not go to the peers. So two nodes that evict have
+different keys, and their digests are different. A repair cannot correct this: a merge brings the evicted keys back, and
+the next evictions remove other keys. So the check does not confirm a divergence, and starts no repair, while one node
+of the pair evicts. `mm_status` stays `ok`, the pair has `digest=evicting`, and `mm_evicting_origins` is not 0.
+
+**Limit:** while a pair has `digest=evicting`, the check does not find a real difference of values between the two nodes.
+The merges for lost frames, for a restart and for a new peer work as before.
+
+The state of a pair starts with an eviction. It ends in one of these cases:
+
+- The digests are equal again.
+- The node cannot evict any more: `maxmemory 0` or `maxmemory-policy noeviction`.
+- The evicted keys fit in the free memory of the node (estimated with the mean size of a key), or a quarter of
+  `maxmemory` is free.
+
+After the second and the third case, the check works again. It finds the difference, and the repair brings the evicted
+keys back (with `mm-divergence-repair yes`). A divergence that was confirmed before the first eviction stays until its
+repair merged the data.
+
+A node of an older version does not know this state. It does not send it, so the other nodes use only their own
+evictions. It also confirms a divergence with a node that evicts, and asks for repairs again and again (the wait between
+two repairs gets longer, up to 64 times `mm-divergence-confirm-time`). Update all nodes, or set `mm-divergence-repair no`
+on the older nodes while they are in the mesh.
 
 ### Old origin IDs
 
@@ -3367,7 +3398,7 @@ The recommendations:
 
 | Workload | Commands or type | Two nodes write at the same time | Recommendation |
 |---|---|---|---|
-| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`, but a node that has a primary (each node of a mesh) does this only with `replica-ignore-maxmemory no`: with the default `yes` it ignores `maxmemory`, and its memory grows. An eviction does not go to the other multi-master nodes. The replay queues do not count in `maxmemory`, the clocks of deleted and evicted keys do (see "Memory of a node with maxmemory"). | Fits. Set `replica-ignore-maxmemory no`, and keep free memory for a full queue of each upstream (`rreplay-pending-max-memory`) |
+| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`, but a node that has a primary (each node of a mesh) does this only with `replica-ignore-maxmemory no`: with the default `yes` it ignores `maxmemory`, and its memory grows. An eviction does not go to the other multi-master nodes, so the nodes hold different keys and the convergence check does not work between them (see "The convergence check with evictions"). The replay queues do not count in `maxmemory`, the clocks of deleted and evicted keys do (see "Memory of a node with maxmemory"). | Fits. Set `replica-ignore-maxmemory no`, and keep free memory for a full queue of each upstream (`rreplay-pending-max-memory`) |
 | Sessions | One string, or a hash | String: the newer `SET` replaces the full session. Hash: writes of different fields stay. If a `DEL` (logout) is older than an `HSET` on another node, the hash comes back with only the fields of that `HSET`, and without its TTL. | With care: send a user to one node. Treat a session without its user field as deleted. Set the TTL again after each write |
 | User profile | Hash fields (`HSET`, `HDEL`) | Different fields: both stay. The same field: the newer write wins. | Fits. Do not keep the profile in one string: then one of the two changes is lost |
 | Counters | `INCR`, `INCRBY`, `HINCRBY`, `ZINCRBY` | All increments count (note 12). Two nodes can give the same reply. An `INCR` that is older than a `SET`, `DEL` or `GETDEL` of the counter is lost, also if `GETDEL` did not return it. | Fits for totals. Does not fit for unique numbers (note 17). Do not reset a counter: use a new key for each period |

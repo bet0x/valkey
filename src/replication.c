@@ -5783,6 +5783,11 @@ typedef struct mmOriginProgress {
     unsigned long long match_seq; /* mm_digest_match_seq of the last equal digests at the same progress (mmDigestCompare()). */
     long long match_epoch;        /* The newest epoch with equal digests (mmEpochCompare()), 0 if none. */
     long long epoch_differ_first;
+    unsigned long long evict_mark; /* mm_evictions when this node last had the keys of the origin (mmEvictsKeysOf()). */
+    int peer_evicts;               /* MM_EPOCH_FLAG_EVICTS of the origin. */
+    int no_slots;                  /* Cluster mode: the link to the origin has no common slots at the last heartbeat. */
+    int evict_logged;
+    int repair_merged; /* This node merged all keys of the origin after the check confirmed a divergence. */
     long long epoch_last_cmp;
     long long epoch_peer_last;
     int npeer_epochs;
@@ -5832,12 +5837,14 @@ static unsigned long long mm_digest_match_seq = 0;
 #define MM_DIGEST_MATCH 1
 #define MM_DIGEST_DIFFER 2
 #define MM_DIGEST_DIVERGED 3
+#define MM_DIGEST_EVICTING 4
 
 static const char *mmDigestStateName(int state) {
     switch (state) {
     case MM_DIGEST_MATCH: return "match";
     case MM_DIGEST_DIFFER: return "differ";
     case MM_DIGEST_DIVERGED: return "diverged";
+    case MM_DIGEST_EVICTING: return "evicting";
     default: return "unknown";
     }
 }
@@ -5846,6 +5853,71 @@ static const char *mmDigestStateName(int state) {
  * check found it. */
 static int mmOriginDiverged(const mmOriginProgress *p) {
     return p->digest_state == MM_DIGEST_DIVERGED || p->epoch_state == MM_DIGEST_DIVERGED;
+}
+
+static unsigned long long mm_evictions = 0; /* Keys that this node evicted since its start. */
+static uint64_t mm_eviction_clock = 0;      /* The clock of the last eviction. */
+
+/* This node evicted a key (performEvictions()). The peers keep it, so the digests of the two nodes are different. */
+void replicationMMNoteEviction(void) {
+    if (!server.active_replica || !server.multi_master) return;
+    uint64_t now = (uint64_t)ustime();
+    mm_eviction_clock = server.mvcc_clock > now ? server.mvcc_clock : now;
+    mm_evictions++;
+}
+
+/* Return 1 if evictions of this node make its digest different from the digest of the origin of p, and a merge cannot
+ * correct it: this node can evict, it evicted keys after the last equal digests with the origin and after the last merge
+ * of all keys of the origin (evict_mark), and these keys do not fit in its free memory (estimated with the mean size of
+ * its keys, and at most a quarter of maxmemory: a node with that much free memory does not evict now). Else the check
+ * works as on a node without maxmemory (also on a link without common slots, no_slots): a node that evicts no more
+ * (another policy, more memory) gets its keys back with the repair. */
+static int mmEvictsKeysOf(const mmOriginProgress *p) {
+    if (p == NULL || p->no_slots || mm_evictions == p->evict_mark || !server.maxmemory || server.maxmemory_policy == MAXMEMORY_NO_EVICTION) return 0;
+    unsigned long long used = zmalloc_used_memory(), keys = 0, skip = freeMemoryGetNotCountedMemory();
+    used = used > skip ? used - skip : 0;
+    if (used >= server.maxmemory) return 1;
+    for (int j = 0; j < server.dbnum; j++)
+        if (server.db[j]) keys += kvstoreSize(server.db[j]->keys);
+    if (keys == 0) return 1;
+    unsigned long long missing = (mm_evictions - p->evict_mark) * (used / keys), quarter = server.maxmemory / 4;
+    return server.maxmemory - used < (missing < quarter ? missing : quarter);
+}
+
+/* Return 1 if this node or the origin of p evicts keys (mmEvictsKeysOf(), here or on the origin). */
+static int mmPairEvicts(const mmOriginProgress *p) {
+    return p->peer_evicts || mmEvictsKeysOf(p);
+}
+
+/* The verdict of the convergence check with the origin of p for INFO and MULTIMASTER PEERS: evicting if the check at the
+ * same progress has no equal digests and one of the two nodes evicts keys. */
+static int mmOriginVerdict(const mmOriginProgress *p) {
+    if (mmOriginDiverged(p)) return MM_DIGEST_DIVERGED;
+    if (p->digest_state != MM_DIGEST_MATCH && p->heartbeat && mmPairEvicts(p)) return MM_DIGEST_EVICTING;
+    return p->digest_state == MM_DIGEST_EVICTING ? MM_DIGEST_DIFFER : p->digest_state;
+}
+
+/* The digests of this node and of the origin are different in the check of state. Return 1 if evictions explain it: the
+ * check then confirms no divergence and asks for no repair, as each merge only brings back the keys that the next
+ * evictions remove. A divergence that was confirmed before stays, until its repair merged all keys of the origin
+ * here. */
+static int mmDigestDifferEvicts(sds origin, mmOriginProgress *p, int *state) {
+    if (!mmPairEvicts(p)) return 0;
+    if (mmOriginDiverged(p) && p->repair_merged) {
+        if (p->digest_state == MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_EVICTING;
+        if (p->epoch_state == MM_DIGEST_DIVERGED) p->epoch_state = MM_DIGEST_EVICTING;
+        p->repair_asked = p->repair_retries = 0;
+    }
+    if (*state == MM_DIGEST_DIVERGED) return 0;
+    *state = MM_DIGEST_EVICTING;
+    if (!p->evict_logged) {
+        p->evict_logged = 1;
+        serverLog(LL_NOTICE,
+                  "MM convergence check: origin %s and this node have different keys, because %s evicts keys (maxmemory). "
+                  "The check finds no divergence between these nodes until their digests are equal again.",
+                  origin, !p->peer_evicts ? "this node" : (mmEvictsKeysOf(p) ? "each of them" : "the origin"));
+    }
+    return 1;
 }
 
 static uint64_t mmCoverFloor(void);
@@ -7430,6 +7502,7 @@ static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
 #define MM_DIGEST_FLAG_GC_BUSY 2
 #define MM_DIGEST_VERDICT_TTL 3
 #define MM_EPOCH_FLAG_BUSY 1
+#define MM_EPOCH_FLAG_EVICTS 2
 #define MM_EPOCH_RUN_GAP 10
 #define MM_REPAIR_RETRY_SHIFT_MAX 6
 
@@ -7473,6 +7546,7 @@ static int mmDigestConfirm(sds origin, mmOriginProgress *p, int *state, long lon
         char at[48] = "";
         if (epoch) snprintf(at, sizeof(at), "epoch %lld, ", epoch);
         if (!was) {
+            p->repair_merged = 0;
             server.mm_divergence_detected++;
             serverLog(LL_WARNING,
                       "MM convergence check: origin %s and this node processed the same frames, but their digests are "
@@ -7592,6 +7666,12 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
     if (p->peer_digest == digest) {
         p->match_seq = ++mm_digest_match_seq;
         mmDigestEqual(origin, p, &p->digest_state);
+        p->differ_since = 0;
+        p->evict_mark = mm_evictions;
+        p->evict_logged = 0;
+        return 0;
+    }
+    if (mmDigestDifferEvicts(origin, p, &p->digest_state)) {
         p->differ_since = 0;
         return 0;
     }
@@ -7777,6 +7857,14 @@ static int mmEpochCompare(sds origin, mmOriginProgress *p, long long j, uint64_t
         p->epoch_differ_first = 0;
         if (j > p->match_epoch) p->match_epoch = j;
         mmDigestEqual(origin, p, &p->epoch_state);
+        if (mm_eviction_clock < (uint64_t)j * MM_EPOCH_US) {
+            p->evict_mark = mm_evictions;
+            p->evict_logged = 0;
+        }
+        return 0;
+    }
+    if (mmDigestDifferEvicts(origin, p, &p->epoch_state)) {
+        p->epoch_differ_first = 0;
         return 0;
     }
     if (p->epoch_state != MM_DIGEST_DIVERGED) p->epoch_state = MM_DIGEST_DIFFER;
@@ -7820,7 +7908,8 @@ static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
  * - epoch: the newest epoch that the origin closed (mmEpochLatest()), in decimal
  * - lsdb: the LSDB digest of the mesh at the close, in hexadecimal
  * - digest: the epoch digest, in hexadecimal
- * - flags: MM_EPOCH_FLAG_BUSY if the origin is busy (replicationMMConvergenceBusy()); other bits are ignored
+ * - flags: MM_EPOCH_FLAG_BUSY if the origin is busy (replicationMMConvergenceBusy()), MM_EPOCH_FLAG_EVICTS if the origin
+ *   evicts keys that this node has (mmEvictsKeysOf()); other bits are ignored
  * "-:<flags>" if the origin has no epoch result. Its older results that wait here for the result of this node then go:
  * they can be from before a merge of the origin (mmEpochResultsDrop()). Return 1 if the origin must do a repair sync
  * from this node, 0 if not, -1 if the value is not valid. */
@@ -7846,6 +7935,7 @@ static int mmEpochHeartbeat(client *c, sds value) {
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_busy = (flags & MM_EPOCH_FLAG_BUSY) != 0;
+    p->peer_evicts = (flags & MM_EPOCH_FLAG_EVICTS) != 0;
     p->epoch_seen = server.unixtime;
     if (j == 0) p->npeer_epochs = 0;
     if (j && j != p->epoch_peer_last) {
@@ -10943,11 +11033,17 @@ static sds mmClockSkewError(void) {
  * it skips the frame and keeps its covers below it (mmDataCoverLinkLost()). If the link stops, the upstream did not read
  * the heartbeats after the lost frames. In cluster mode these frames hold the heartbeat: -MMMOVED can refuse such a frame
  * on a link that stays, and no copy of it is left. */
-/* The value of REPLCONF mm-epoch (mmEpochHeartbeat()) in buf. Return its length. */
-static int mmEpochHeartbeatValue(char *buf, size_t size) {
+/* The flags of REPLCONF mm-epoch on the link of runtime (mmEpochHeartbeat()). */
+static int mmEpochFlags(const valkeyUpstreamRuntime *runtime) {
+    mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+    return (replicationMMConvergenceBusy() ? MM_EPOCH_FLAG_BUSY : 0) | (mmEvictsKeysOf(p) ? MM_EPOCH_FLAG_EVICTS : 0);
+}
+
+/* The value of REPLCONF mm-epoch (mmEpochHeartbeat()) on the link of runtime in buf. Return its length. */
+static int mmEpochHeartbeatValue(const valkeyUpstreamRuntime *runtime, char *buf, size_t size) {
     long long j;
     uint64_t lsdb, digest;
-    int flags = replicationMMConvergenceBusy() ? MM_EPOCH_FLAG_BUSY : 0;
+    int flags = mmEpochFlags(runtime);
     if (!mmEpochLatest(&j, &lsdb, &digest)) return snprintf(buf, size, "-:%d", flags);
     return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)lsdb, (unsigned long long)digest, flags);
 }
@@ -10958,9 +11054,12 @@ static int mmEpochHeartbeatValue(char *buf, size_t size) {
 static int mmEpochHeartbeatValueLink(valkeyUpstreamRuntime *runtime, const unsigned char *own, char *buf, size_t size) {
     long long j;
     uint64_t sethash, digest;
-    int flags = replicationMMConvergenceBusy() ? MM_EPOCH_FLAG_BUSY : 0;
     unsigned char link[CLUSTER_SLOTS / 8];
-    if (!mmEpochLatest(&j, &sethash, &digest) || !mmClusterLinkSlots(runtime, own, link) ||
+    int slots = mmClusterLinkSlots(runtime, own, link);
+    mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+    if (p) p->no_slots = !slots;
+    int flags = mmEpochFlags(runtime);
+    if (!mmEpochLatest(&j, &sethash, &digest) || !slots ||
         !mmEpochSlotsResult(j, link, &sethash, &digest))
         return snprintf(buf, size, "-:%d", flags);
     return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)sethash, (unsigned long long)digest, flags);
@@ -10993,8 +11092,6 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     int digest_len = -1;
     char gc[48];
     int gc_len = -1;
-    char epoch[96];
-    int epoch_len = -1;
     unsigned char own[CLUSTER_SLOTS / 8];
     int own_known = 0;
     sds links_full = NULL;
@@ -11050,7 +11147,8 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         }
         if (runtime->mm_digest_unsupported) continue;
         if (!runtime->mm_epoch_unsupported && !mmClusterProto()) {
-            if (epoch_len < 0) epoch_len = mmEpochHeartbeatValue(epoch, sizeof(epoch));
+            char epoch[96];
+            int epoch_len = mmEpochHeartbeatValue(runtime, epoch, sizeof(epoch));
             const char *eargv[] = {"REPLCONF", "mm-epoch", epoch};
             size_t elens[] = {8, 8, (size_t)epoch_len};
             queueUpstreamForwardCommand(runtime->link_client, 3, eargv, elens);
@@ -11258,6 +11356,7 @@ struct mmRepairRequest {
     int peer_seen_busy;            /* full: the origin was busy after that ask. */
     int session_fails;             /* Standalone: merge sessions of the request that failed in a row after their connection, without a refusal of the peer. */
     long long ask_ms;              /* full: mstime() at the last ask of the repair (mmRepairUsesRunningSync()). */
+    unsigned long long evict_mark; /* mm_evictions when the last sync of the request started (mmRepairSyncStart()). */
     long long old_sync_ms;         /* full: mm_psync_ms of the running full sync from the primary that the repair does not use (logged once). */
 };
 
@@ -11629,6 +11728,16 @@ static void mmOriginGapEnd(sds origin, mmOriginProgress *p, unsigned long long m
 static void mmRepairSyncStart(mmRepairRequest *r) {
     mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
     r->hole_hi = p && p->hole ? p->hole_hi : 0;
+    r->evict_mark = mm_evictions;
+}
+
+/* The sync of r completed. After a sync with all keys (full), this node has the keys that it evicted before the start of
+ * the sync (mmEvictsKeysOf()). */
+static void mmRepairSyncDone(const mmRepairRequest *r) {
+    mmOriginProgress *p = r->full && r->last_switch && r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+    if (p == NULL) return;
+    if (r->evict_mark > p->evict_mark) p->evict_mark = r->evict_mark;
+    p->repair_merged = 1;
 }
 
 /* The hole of the origin no longer applies (a new process of the origin, or its forward link stopped: the next link
@@ -11913,6 +12022,7 @@ static void mmRepairCron(void) {
     if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!need_sync || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0 ? r->hole_hi : 0);
+        mmRepairSyncDone(r);
         serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -12062,6 +12172,16 @@ void replicationMMHealth(mmHealth *h) {
     h->synced = h->ready && server.mm_merging == 0 && h->peers_configured > 0 && h->peers_connected >= h->peers_configured && !diverged && !repair;
 }
 
+/* The origins whose convergence check does not work now, because evictions make the digests different. */
+static int mmEvictingOrigins(void) {
+    int n = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) n += mmOriginVerdict(dictGetVal(de)) == MM_DIGEST_EVICTING;
+    dictReleaseIterator(di);
+    return n;
+}
+
 sds replicationMMOriginProgressInfo(sds info) {
     info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_session_fallbacks:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_readd_continued:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
@@ -12080,9 +12200,9 @@ sds replicationMMOriginProgressInfo(sds info) {
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
-                        "mm_partial_held:%lu\r\nmm_partial_newest_wins:%llu\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
+                        "mm_partial_held:%lu\r\nmm_partial_newest_wins:%llu\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_evicting_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
                         mvcc_held.last, mvcc_held.newest_total, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
-                        server.mm_divergence_repairs, diverged, server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
+                        server.mm_divergence_repairs, diverged, mmEvictingOrigins(), server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
     info = mmEpochInfo(info);
     info = sdscatprintf(info, "mm_epoch_compared:%llu\r\nmm_epoch_mismatches:%llu\r\n", mm_epoch_compared, mm_epoch_mismatches);
     int n = 0;
@@ -12092,17 +12212,18 @@ sds replicationMMOriginProgressInfo(sds info) {
         mmOriginProgress *p = dictGetVal(de);
         const mmDataTag *tag = mmClusterProto() ? NULL : mmDataTagOf(dictGetKey(de));
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu,data_gen=%llu,data_boot=%llu,relays=%d,relay_synced=%d\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu,data_gen=%llu,data_boot=%llu,relays=%d,relay_synced=%d,evicting=%s\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated),
-                            mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state),
+                            mmDigestStateName(mmOriginVerdict(p)),
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
                             mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(dictGetKey(de), p),
                             (unsigned long long)p->dcover, (unsigned long long)(tag ? tag->gen : 0), tag ? tag->boot : 0ULL,
-                            p->relays, p->relay_synced);
+                            p->relays, p->relay_synced,
+                            p->peer_evicts ? (mmEvictsKeysOf(p) ? "both" : "peer") : (mmEvictsKeysOf(p) ? "local" : "no"));
     }
     dictReleaseIterator(di);
     return info;
@@ -35549,6 +35670,7 @@ static void mmMergeSessionDone(const char *host, int port) {
         mmRepairRequest *r = listNodeValue(ln);
         if (r->port != port || strcasecmp(r->host, host)) continue;
         if (r->again) {
+            mmRepairSyncDone(r);
             r->again = 0;
             r->last_switch = 0;
             r->session_fails = 0;
@@ -35557,6 +35679,7 @@ static void mmMergeSessionDone(const char *host, int port) {
         }
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) mmOriginGapEnd(r->origin, p, r->hole_hi);
+        mmRepairSyncDone(r);
         serverLog(LL_NOTICE, "MM merge from peer %s:%d (origin %s) completed: its lost frames are repaired.", host, port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -50446,7 +50569,7 @@ static void mmPeersCommand(client *c) {
         mmReplyFieldLongLong(c, "clock", (long long)p->clock);
         mmReplyFieldLongLong(c, "cover", (long long)p->cover);
         mmReplyFieldLongLong(c, "age", (long long)(server.unixtime - p->updated));
-        mmReplyFieldStr(c, "digest", mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state));
+        mmReplyFieldStr(c, "digest", mmDigestStateName(mmOriginVerdict(p)));
         mmReplyFieldLongLong(c, "retiring", mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)));
     }
     dictReleaseIterator(di);

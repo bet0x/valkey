@@ -4508,6 +4508,7 @@ void replicationMVCCGcCron(void);
 int replicationMMAwaySaveDone(int ok);
 int replicationMMAwaySaveAgain(void);
 void replicationMMKeyMissingNote(void);
+void replicationMMNoteEviction(void);
 void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val);
 struct mmElemsBefore;
 struct mmElemsBefore *replicationMMElemsBefore(client *c);

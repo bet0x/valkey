@@ -413,6 +413,7 @@ static long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
     latencyStartMonitor(eviction_latency);
     int deleted = dbGenericDelete(db, keyobj, server.lazyfree_lazy_eviction, DB_FLAG_KEY_EVICTED);
     replicationMMKeyMissingNote();
+    replicationMMNoteEviction();
     serverAssertWithInfo(NULL, keyobj, deleted);
     latencyEndMonitor(eviction_latency);
     latencyAddSampleIfNeeded("eviction-del", eviction_latency);

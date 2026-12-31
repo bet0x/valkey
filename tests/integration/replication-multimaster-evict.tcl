@@ -673,3 +673,69 @@ start_server [list overrides $mme_overrides] {
     }
 }
 }
+
+# The convergence check with evictions. Two nodes that evict have different keys, so the check confirms no divergence for
+# them, and no repair brings the evicted keys back again and again.
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    set A [srv -1 client]
+    set P [srv 0 client]
+    $A replicaof add [srv 0 host] [srv 0 port]
+    $P replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+    mme_load $A c 3000 3000 1000
+    wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence"}
+    foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+
+    test {MM evict check: evictions of one node start no divergence and no repair, without writes and with writes} {
+        $A config set maxmemory-policy allkeys-random
+        $A config set maxmemory [expr {[s -1 used_memory] - 500000}]
+        mme_load $A c 10 10 1000
+        assert_morethan [s -1 evicted_keys] 100
+        after 5000
+        foreach n [list $A $P] want {local peer} {
+            assert_match "*digest=evicting,*evicting=$want*" [$n info everything]
+            assert_equal 1 [status $n mm_evicting_origins]
+            assert_equal ok [status $n mm_status]
+        }
+        for {set i 0} {$i < 60} {incr i} {
+            mme_load $A c$i 50 50 1000
+            after 100
+        }
+        wait_for_condition 100 100 {[string match "*epoch=evicting*" [$P info everything]]} else {fail "the epoch check did not compare"}
+        foreach n [list $A $P] {
+            assert_equal 0 [status $n mm_divergence_detected]
+            assert_equal 0 [status $n mm_divergence_repairs]
+            assert_equal ok [status $n mm_status]
+        }
+        assert_lessthan [$A dbsize] [$P dbsize]
+    }
+
+    test {MM evict check: a node that does not evict any more gets its keys back, and the check works again} {
+        $A config set maxmemory 0
+        wait_for_condition 300 100 {[mme_same $A $P]} else {fail "A has [$A dbsize] keys, P [$P dbsize]"}
+        wait_for_condition 100 100 {[string match "*digest=match*" [$A info everything]] && [string match "*digest=match*" [$P info everything]]} else {
+            fail "the digests are not equal"
+        }
+        foreach n [list $A $P] {
+            assert_equal 0 [status $n mm_evicting_origins]
+            assert_match "*evicting=no*" [$n info everything]
+        }
+        assert_equal 1 [expr {[status $A mm_divergence_repairs] + [status $P mm_divergence_repairs] > 0}]
+    }
+
+    test {MM evict check: a divergence that was confirmed before the first eviction stays until its repair} {
+        foreach n [list $A $P] {$n config set mm-divergence-repair no}
+        $A eval {server.set_repl(server.REPL_NONE); return server.call('del', 'c:1')} 0
+        wait_for_condition 100 100 {[status $A mm_status] eq {diverged} && [status $P mm_status] eq {diverged}} else {fail "no divergence"}
+        $A config set maxmemory [expr {[s -1 used_memory] - 500000}]
+        mme_load $A c 10 10 1000
+        after 3000
+        foreach n [list $A $P] {assert_equal diverged [status $n mm_status]}
+        foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[status $A mm_status] eq {ok} && [status $P mm_status] eq {ok}} else {
+            fail "A [status $A mm_status], P [status $P mm_status]"
+        }
+    }
+}
+}
