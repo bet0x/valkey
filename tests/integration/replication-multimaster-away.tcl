@@ -2877,4 +2877,47 @@ mma_mesh 3 {mm-divergence-repair no} {
         assert_equal 1 [status $C mm_ops_late_unknown]
     }
 }
+
+# C leaves the mesh and makes a partial write of an element, then A deletes the key and writes it again. The GC of A passes the
+# clock of the write. A never had the write, so C keeps the element (replicationMMAwayOpKept()): its old write
+# applies on the value and mm_ops_late_applied counts it, although the delete is newer. A repair brings it to the other nodes.
+mma_mesh 3 {mm-divergence-repair no} {
+    test "MM away: the partial write of a removed node applies on an element that stays after a newer delete of the key" {
+        lassign $nodes A B C
+        $A hset kept:hash f 1 g 1
+        $A zadd kept:zset 1 f 1 g
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        mma_wait_covered $nodes
+        mma_late_leave $nodes $net {0 1}
+        $C hincrby kept:hash f 5
+        $C zincrby kept:zset 5 f
+        set late [clock microseconds]
+        after 10
+        $A del kept:hash kept:zset
+        $A hset kept:hash a1 v
+        $A zadd kept:zset 7 a1
+        foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 2}
+        foreach n [list $A $B] {
+            wait_for_condition 300 100 {[status $n mm_ops_gc_floor] > $late && [status $n mvcc_tombstones] == 0 && [status $n mvcc_element_clocks] == 0} else {
+                fail "the GC did not pass the delete: [$n info multimaster]"
+            }
+        }
+        foreach n $nodes {assert_equal 0 [status $n mm_ops_late_applied]}
+        foreach i {0 1} {
+            [lindex $nodes $i] replicaof add {*}[mm_net_addr $net 2]
+            $C replicaof add {*}[mm_net_addr $net $i]
+        }
+        wait_for_condition 300 100 {[$C hget kept:hash a1] eq {v}} else {fail "C did not merge: [$C hgetall kept:hash]"}
+        assert_equal {6 {f 6 a1 7}} [list [$C hget kept:hash f] [$C zrange kept:zset 0 -1 withscores]]
+        assert_equal 2 [status $C mm_ops_late_applied]
+        foreach n $nodes {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$A hexists kept:hash f]} else {fail "no convergence: [lmap n $nodes {$n hgetall kept:hash}]"}
+        foreach n $nodes {
+            assert_equal {6 v} [$n hmget kept:hash f a1]
+            assert_equal {f 6 a1 7} [$n zrange kept:zset 0 -1 withscores]
+            assert_equal {0 0} [list [status $n mm_ops_late_lost] [status $n mm_ops_late_unknown]]
+            $n debug mm-tombstone-check
+        }
+    }
+}
 }
