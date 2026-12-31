@@ -608,6 +608,44 @@ mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The first merge of cluster B (R1) from cluster A (R0) takes about 3 seconds: its RDB is slow.
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: a key written during the first merge of two clusters stays deleted after a long cut" {
+        foreach i {0 1} {
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        for {set i 0} {$i < 30} {incr i} {R 0 SET base:$i v}
+        R 0 CONFIG SET rdb-key-save-delay 100000
+        mm_two_clusters_connect 1 0 1 0
+        wait_for_condition 100 50 {[s 0 rdb_bgsave_in_progress] == 1 && [s 0 active_upstream_runtime_links] == 1} else {fail "no RDB for cluster B"}
+        set n 0
+        while {[s 0 rdb_bgsave_in_progress] == 1 || [mmca_sum {0 1} mm_cluster_claim_frozen] || [mmca_sum {0 1} mm_repair_queue]} {
+            R 0 SET win:$n v
+            R 0 HSET winh:$n f v
+            incr n
+            after 50
+            assert_lessthan $n 400
+        }
+        R 0 CONFIG SET rdb-key-save-delay 0
+        assert_morethan $n 40
+        wait_for_condition 100 100 {[mmca_count 1 win*] == 2 * $n && [mmca_sum {0 1} mm_cluster_synced_origins] == 2} else {fail "the keys did not reach cluster B"}
+        after 2100
+        mmca_cut 0 1
+        for {set i 0} {$i < $n} {incr i} {
+            R 1 DEL win:$i
+            R 1 DEL winh:$i
+        }
+        R 0 SET new v
+        mmca_pad {0 1}
+        mmca_gc 1
+        mmca_heal 0 1
+        mmca_converged 0 1
+        foreach i {0 1} {assert_equal {0 30 1} [list [mmca_count $i win*] [mmca_count $i base:*] [R $i EXISTS new]]}
+        assert_equal [expr {2 * $n}] [s 0 mm_away_keys_removed]
+    }
+} 0
+
 # Remove the other cluster from multi-master-peers on the nodes idxs, and wait until they have no links.
 proc mmca_peers_remove {idxs} {
     foreach i $idxs {R $i CONFIG SET multi-master-peers ""}

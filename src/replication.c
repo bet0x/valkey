@@ -467,7 +467,8 @@ static void mmGapsRaised(const char *origin, uint64_t from, uint64_t to, const m
 
 /* Cluster mode (spec 027): what the data of a node had, by origin. ranges: the node had each write of the origin with a
  * clock in (lo, hi] for a slot that it owned from since[slot] on. start: the clock at the start of the process of the
- * origin that sends its claims. synced: the ranges start after it (the first contact merge from the origin). max: no write
+ * origin that sends its claims. synced: the ranges of the claims start after it (the snapshot of the first contact merge from
+ * the origin). max: no write
  * of the origin in the data is newer. merged_peer and merged_own: the clocks of the origin and of this node at the last full
  * merge of an RDB of the origin. group: the peer cluster of the origin (0: not known). peer_base: the last
  * base of the origin that this node knows, from its RDB or from the RDB of another node (base, or a slot that it got).
@@ -2911,6 +2912,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
         sdsfree(addr);
         runtime->repair_sent_ms = mstime();
+        mmProofOwnFramesLost();
         request = "REPLCONF mm-repair";
     } else if (session) {
         sds addr = sdscatfmt(sdsempty(), "%s:%i", host, port);
@@ -29562,18 +29564,20 @@ static int upstreamRuntimeIsDead(valkeyUpstreamRuntime *runtime) {
  * the last value) while frames of this node are lost and the repair is not complete (queue cap, a lost queue after a
  * restart, a sync request for lost frames): the peer nodes did not get the writes of these frames yet. The claim never
  * goes back. A peer node that is removed as dead does not hold the claim (upstreamRuntimeIsDead()).
- * mmClusterClaimHold() returns 1 if the claim must not move, and gives the lowest clock of a waiting frame
+ * mmClusterClaimHold() returns 1 if the claim must not move, 2 if only a merge of a peer node from this node is not
+ * complete (no frame is lost after the request of the merge), and gives the lowest clock of a waiting frame
  * in *minp (UINT64_MAX if there is none). */
 static int mmClusterClaimHold(uint64_t *minp) {
     uint64_t min = UINT64_MAX;
-    int hold = server.mm_restart_repair != 0;
+    int hold = server.mm_restart_repair != 0, merge = 0;
     listIter li;
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (upstreamRuntimeIsDead(runtime)) continue;
-        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending) hold = 1;
+        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0) hold = 1;
+        if (runtime->repair_pending) merge = 1;
         mmClusterClaimFrames(runtime->replay_pending_frames, &min, &hold);
     }
     if (server.mm_peer_clusters) {
@@ -29586,17 +29590,19 @@ static int mmClusterClaimHold(uint64_t *minp) {
     }
     if (mmClusterActive()) mmWriterClaimFrames(&min, &hold);
     if (minp) *minp = min;
-    return hold;
+    return hold ? 1 : (merge ? 2 : 0);
 }
 
 /* The claim of the heartbeat. During a hold the clock of this node still goes on, as without a hold: the RDB of a node
  * without writes would else have a clock from before its proof (mmProof base), and a peer node that merges it would not
- * count it as a full RDB (mmProofSideSet()). */
+ * count it as a full RDB (mmProofSideSet()). While only a merge from this node is not complete, each own write after its
+ * request has a frame, so the clock of mmProofOwnFramesLost() stays: the RDB of the merge has the writes before it. */
 static uint64_t mmClusterHeartbeatClock(void) {
     uint64_t min;
-    if (mmClusterClaimHold(&min)) {
+    int hold = mmClusterClaimHold(&min);
+    if (hold) {
         mvccNextLocalClock();
-        mmProofOwnFramesLost();
+        if (hold == 1) mmProofOwnFramesLost();
         return mm_cluster_claim;
     }
     uint64_t claim = min == UINT64_MAX ? mvccNextLocalClock() : min - 1;
@@ -36975,7 +36981,7 @@ sds replicationMMClusterInfo(sds info) {
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
                         mm_slot_applied_count, mm_slot_applied_dropped,
-                        (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
+                        (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL) != 0, mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
                         mm_cluster_unlink_peer_drops, mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
                         mm_mesh_left_refused);
     if (!server.cluster_enabled) {
@@ -46064,7 +46070,9 @@ static void mmProofAwayStart(const rdbSaveInfo *rsi) {
 
 /* The merge of an RDB of a peer node is complete. clock: the clock of this node at its start. Each write in the RDB is in
  * the data of this node, or a newer write replaced it. So this node takes the highest clocks of the peer. If the peer
- * owns each slot of this node, this node also had each write that the peer had. */
+ * owns each slot of this node, this node also had each write that the peer had. The writes of the peer after the snapshot
+ * of the RDB came as frames, also during the merge: their range starts at the snapshot (synced). A lost frame moves the
+ * start of the range (REPLCONF mm-own-from), or synced (mmProofSkipped()). */
 static void mmProofMerged(const rdbSaveInfo *rsi, uint64_t clock) {
     if (!mmClusterActive() || strlen(rsi->mm_origin_id) != CONFIG_RUN_ID_SIZE) return;
     mmProof f;
@@ -46110,7 +46118,8 @@ static void mmProofMerged(const rdbSaveInfo *rsi, uint64_t clock) {
     if (rsi->mvcc_clock > o->merged_peer) o->merged_peer = rsi->mvcc_clock;
     o->merged_own = clock;
     o->merged_at = server.mvcc_clock;
-    if (o->synced == 0) o->synced = mmProofNow();
+    uint64_t top = mmProofTop(mmProofFind(&f, rsi->mm_origin_id));
+    if (o->synced == 0) o->synced = top ? top : mmProofNow();
     mmProofFree(&f);
 }
 
