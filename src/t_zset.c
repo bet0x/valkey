@@ -1225,6 +1225,7 @@ static void zsetTypeRandomElement(robj *zsetobj, unsigned long zsetsize, listpac
 /* Multi-master: a ZADD with NX, XX, GT or LT goes out as ZADD of only the members that it added or updated, without
  * the options. Another node can have other scores, so the options can give another result there. A member that the
  * write did not change does not go out, so it does not win against a concurrent write of another node.
+ * Not for a write with GT or LT that goes out as operations (mmOpsBeforeCall()).
  * Not in a replayed frame: its commands go out as they are. Return 1 if the caller must not send the command. */
 static int zaddMMPropagateChanged(client *c, int scoreidx, int elements, const unsigned char *changed, int count) {
     if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0 || count == 0) return 0;
@@ -1334,7 +1335,7 @@ static void zaddGenericCommand(client *c, int flags) {
         if (elelen > maxelelen) maxelelen = elelen;
     }
 
-    if (!incr && (nx || xx || gt || lt) && server.active_replica && server.multi_master && server.rreplay_exec_depth == 0)
+    if (!incr && (nx || xx || gt || lt) && server.active_replica && server.multi_master && server.rreplay_exec_depth == 0 && !mmOpsApplying())
         changed = zcalloc(elements);
 
     /* Lookup the key and create the sorted set if does not exist. */

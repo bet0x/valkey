@@ -357,6 +357,55 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal {a 13 b 1} [lsort -stride 2 [r zrange o:z:0 0 -1 withscores]]
     }
 
+    test {MM ops: ZADD GT and LT keep the highest and the lowest score, in the clock order} {
+        mmo_converge $peer o:zg {{100 ZADD KEY 100 p 5 q}} {{200 OP ZADD GT 200 p} {300 OP ZADD GT 150 p} {250 OP ZADD LT 3 q} {260 OP ZADD LT 4 q}}
+        assert_equal {p 200 q 3} [lsort -stride 2 [r zrange o:zg:0 0 -1 withscores]]
+        mmo_converge $peer o:zh {{100 ZADD KEY 100 p}} {{200 OP ZADD GT 200 p} {300 ZADD KEY 10 p} {400 OP ZADD GT 50 p} {350 OP ZADD GT XX 9 n} {360 OP ZADD GT 1 m}}
+        assert_equal {m 1 p 50} [lsort -stride 2 [r zrange o:zh:0 0 -1 withscores]]
+        mmo_converge $peer o:zi {} {{200 OP ZADD GT 7 p} {250 OP ZINCRBY 1 p} {300 OP ZADD GT 7.5 p} {350 ZREM KEY p} {400 OP ZADD LT 9 p}}
+        assert_equal {p 9} [r zrange o:zi:0 0 -1 withscores]
+    }
+
+    test {MM ops: a client ZADD GT or LT goes out as one operation for each member that it changed} {
+        r zadd o:zo 100 a 100 b 100 A
+        set repl [attach_to_replication_stream]
+        assert_equal 3 [r zadd o:zo GT CH 200 a 50 b 150 A 7 c]
+        assert_equal 0 [r zadd o:zo GT CH 10 a 10 b]
+        assert_equal 2 [r zadd o:zn LT 5 x 3 x 4 x 1 y]
+        assert_error {*not a valid float*} {r zadd o:zo GT 900 a nofloat b}
+        assert_equal 0 [r zadd o:zo GT XX 1 n1 2 n2]
+        assert_equal 1 [r zadd o:zo GT 1 d]
+        r set o:end 1
+        set ops {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            set l [string map {\{ { } \} { }} $cmd]
+            foreach {- key ts score member} [regexp -all -inline {(o:z[on]) (\d+) [0-9a-f]{40} (?:ZADD|zadd) (?:GT|LT) (?:CH )?(\S+) (\S+)} $l] {
+                lappend ops [list $key $score $member]
+            }
+            if {[string match {*o:end 1*} $cmd]} break
+        }
+        close_replication_stream $repl
+        assert_equal {{o:zo 200 a} {o:zo 150 A} {o:zo 7 c} {o:zn 3 x} {o:zn 1 y} {o:zo 1 d}} $ops
+        assert_equal {A 150 a 200 b 100 c 7 d 1} [lsort -stride 2 [r zrange o:zo 0 -1 withscores]]
+        assert_equal {x 3 y 1} [lsort -stride 2 [r zrange o:zn 0 -1 withscores]]
+    }
+
+    test {MM ops: an older ZADD GT of a peer with a higher score wins over a newer local ZADD GT, for each member} {
+        r zadd o:zl 100 p 100 q
+        set t [expr {[clock microseconds] + 1000}]
+        after 50
+        assert_equal 2 [r zadd o:zl GT CH 150 p 150 q]
+        mmo_apply $peer o:zl [list "$t OP ZADD GT 200 p" "[expr {$t + 1}] OP ZADD GT 120 q" "[expr {$t + 2}] OP ZADD GT 5 new"]
+        assert_equal {new 5 p 200 q 150} [lsort -stride 2 [r zrange o:zl 0 -1 withscores]]
+        assert_equal 1 [r zadd o:zm GT 1 a 2 a]
+        assert_equal 1 [r zadd o:zm GT 1 b 2 a]
+        mmo_apply $peer o:zm [list "$t ZADD KEY 1 z"]
+        assert_equal {a 2 b 1 z 1} [lsort -stride 2 [r zrange o:zm 0 -1 withscores]]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: INCREX with NX, XX, LBOUND, UBOUND and SATURATE converges to the clock order} {
         mmo_converge $peer o:ixb {{100 SET KEY 5}} {{200 OP INCREX BYINT 3 UBOUND 9 SATURATE} {220 OP INCREX NX} {250 OP INCR} {280 OP INCREX BYINT 4 UBOUND 10 SATURATE} {300 OP INCREX BYINT -20 LBOUND 0}}
         assert_equal 10 [r get o:ixb:0]

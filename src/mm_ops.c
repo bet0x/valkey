@@ -8,7 +8,7 @@
  *
  * A partial write changes a part of a string key, a hash field or a sorted set member, and its result depends on the
  * old value: APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, INCR and the other counters, INCREX, HINCRBY,
- * HINCRBYFLOAT, ZINCRBY, ZADD INCR. Such a write goes to the other nodes as MMOP <key> <ts> <origin> <command> <args>.
+ * HINCRBYFLOAT, ZINCRBY, ZADD INCR|GT|LT. Such a write goes to the other nodes as MMOP <key> <ts> <origin> <command> <args>.
  *
  * Each node keeps, for each key, the partial writes that are newer than the last full write of their target, in clock
  * order, each with an undo record. A write that comes out of order undoes the newer writes, applies itself, and
@@ -33,6 +33,7 @@
 #include "crc64.h"
 
 #include <ctype.h>
+#include <math.h>
 
 #define MMO_STRING 0
 #define MMO_HASH 1
@@ -1533,15 +1534,15 @@ static int mmoInnerKind(robj **in, int inc, sds *elem) {
         return MMO_ZSET;
     }
     if (p == zaddCommand) {
-        int i = 2, incr = 0;
+        int i = 2, partial = 0;
         for (; i < inc; i++) {
             sds opt = objectGetVal(in[i]);
-            if (!strcasecmp(opt, "INCR"))
-                incr = 1;
-            else if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "GT") && strcasecmp(opt, "LT") && strcasecmp(opt, "CH"))
+            if (!strcasecmp(opt, "INCR") || !strcasecmp(opt, "GT") || !strcasecmp(opt, "LT"))
+                partial = 1;
+            else if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "CH"))
                 break;
         }
-        if (!incr || inc - i != 2) return -1;
+        if (!partial || inc - i != 2) return -1;
         *elem = sdsdup(objectGetVal(in[inc - 1]));
         return MMO_ZSET;
     }
@@ -1549,15 +1550,15 @@ static int mmoInnerKind(robj **in, int inc, sds *elem) {
 }
 
 /* Return 1 if the client command is a partial write that goes out as MMOP: the commands of mmoInnerKind(), PFMERGE,
- * and ZADD only with INCR. */
+ * and ZADD only with INCR, GT or LT. */
 static int mmoCommandIsPartial(client *c) {
     void (*p)(client *) = c->cmd->proc;
     if (p == pfmergeCommand) return 1;
     if (p == zaddCommand) {
         for (int i = 2; i < c->argc && sdsEncodedObject(c->argv[i]); i++) {
             sds opt = objectGetVal(c->argv[i]);
-            if (!strcasecmp(opt, "INCR")) return 1;
-            if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "GT") && strcasecmp(opt, "LT") && strcasecmp(opt, "CH")) return 0;
+            if (!strcasecmp(opt, "INCR") || !strcasecmp(opt, "GT") || !strcasecmp(opt, "LT")) return 1;
+            if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "CH")) return 0;
         }
         return 0;
     }
@@ -5141,6 +5142,11 @@ static int mmoLocalContext(client *c) {
     return 1;
 }
 
+/* Return 1 while a command runs as a partial write: from mmOpsBeforeCall() to mmOpsAfterCall(), or a run of the log. */
+int mmOpsApplying(void) {
+    return mmo.applying > 0;
+}
+
 /* Return 1 if the log of the key has an entry that is newer than the clock (ts, tb) (tb NULL: before all clocks with the
  * time ts). */
 int mmOpsHasNewer(int dbid, robj *key, uint64_t ts, const char *tb) {
@@ -5168,6 +5174,69 @@ uint64_t mmOpsNewestWrite(int dbid, robj *key, sds elem, const char **tb) {
     return en->ts;
 }
 
+/* The members of one ZADD: the keys belong to the arguments of the command. */
+static dictType mmoMemberDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = zfree,
+};
+
+/* ZADD key GT|LT ... with more than one member: put the score and the member that count for each member, in the order of
+ * the command, in *pairs (indexes of the scores in in), and return their number. For a member that comes two times it is
+ * the highest score (GT) or the lowest (LT). Return 0 for another command, one member, INCR or a score that is not
+ * valid (the command then fails and changes nothing). */
+static int mmoZaddPairs(struct serverCommand *cmd, robj **in, int inc, int **pairs, int *first) {
+    if (cmd->proc != zaddCommand) return 0;
+    int i = 2, gt = 0, lt = 0;
+    for (; i < inc; i++) {
+        sds opt = objectGetVal(in[i]);
+        if (!strcasecmp(opt, "INCR")) return 0;
+        if (!strcasecmp(opt, "GT"))
+            gt = 1;
+        else if (!strcasecmp(opt, "LT"))
+            lt = 1;
+        else if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "CH"))
+            break;
+    }
+    if (gt == lt || inc - i < 4 || (inc - i) % 2) return 0;
+    *first = i;
+    int n = 0, valid = 1;
+    int *p = zmalloc(sizeof(int) * ((inc - i) / 2));
+    dict *seen = dictCreate(&mmoMemberDictType);
+    for (int j = i; valid && j < inc; j += 2) {
+        double score, old;
+        valid = getDoubleFromObject(in[j], &score) == C_OK && !isnan(score);
+        if (!valid) break;
+        dictEntry *existing, *de = dictAddRaw(seen, objectGetVal(in[j + 1]), &existing);
+        if (de) {
+            dictSetSignedIntegerVal(de, n);
+            p[n++] = j;
+            continue;
+        }
+        int at = (int)dictGetSignedIntegerVal(existing);
+        getDoubleFromObject(in[p[at]], &old);
+        if (gt ? score > old : score < old) p[at] = j;
+    }
+    dictRelease(seen);
+    if (!valid) {
+        zfree(p);
+        return 0;
+    }
+    *pairs = p;
+    return n;
+}
+
+/* Return 1 if the element write en, whose undo record has the score before the write, changed the score. */
+static int mmoZsetChanged(serverDb *db, robj *key, const mmoEntry *en) {
+    robj *o = dbFind(db, objectGetVal(key));
+    double score, old;
+    if (o == NULL || o->type != OBJ_ZSET || zsetScore(o, en->elem, &score) == C_ERR) return 0;
+    if (!(en->flags & MMO_EXISTED)) return 1;
+    memcpy(&old, en->bytes, sizeof(old));
+    return score != old;
+}
+
 /* Start a local partial write: take its clock, expire the key if its TTL is before that clock (as every node does when
  * it applies the write), and keep the undo record. */
 int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
@@ -5189,8 +5258,19 @@ int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
         }
     }
     sds elem = NULL;
-    int kind = pfmerge ? MMO_STRING : mmoInnerKind(in, inc, &elem);
+    int *pairs = NULL, first = 0;
+    int npairs = pfmerge ? 0 : mmoZaddPairs(c->cmd, in, inc, &pairs, &first);
+    robj **one = NULL;
+    if (npairs) {
+        one = zmalloc(sizeof(robj *) * (first + 2));
+        memcpy(one, in, sizeof(robj *) * first);
+        one[first] = in[pairs[0]];
+        one[first + 1] = in[pairs[0] + 1];
+    }
+    int kind = pfmerge ? MMO_STRING : mmoInnerKind(one ? one : in, one ? first + 2 : inc, &elem);
     if (kind < 0) {
+        zfree(one);
+        zfree(pairs);
         for (int i = 0; i < inc; i++) decrRefCount(in[i]);
         zfree(in);
         return 0;
@@ -5207,7 +5287,21 @@ int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
         ts = replicationMMNextLocalClock();
     }
     sds tb = mmoOwnTieBreak();
-    mmoEntry *en = mmoEntryNew(ts, tb, kind, elem, in, inc);
+    mmoEntry *en = mmoEntryNew(ts, tb, kind, elem, one ? one : in, one ? first + 2 : inc);
+    mc->more = NULL;
+    mc->more_count = 0;
+    if (en && npairs > 1) mc->more = zmalloc(sizeof(void *) * (npairs - 1));
+    for (int i = 1; mc->more && i < npairs; i++) {
+        one[first] = in[pairs[i]];
+        one[first + 1] = in[pairs[i] + 1];
+        kind = mmoInnerKind(one, first + 2, &elem);
+        mmoEntry *x = mmoEntryNew(replicationMMNextLocalClock(), tb, kind, elem, one, first + 2);
+        if (x == NULL) continue;
+        if (dbFind(db, objectGetVal(c->argv[1]))) mmoCaptureElement(db, c->argv[1], x);
+        mc->more[mc->more_count++] = x;
+    }
+    zfree(one);
+    zfree(pairs);
     sdsfree(tb);
     mmoKey *lk = en && en->kind == MMO_STRING ? mmoKeyGet(db->id, c->argv[1], 0) : NULL;
     if (en && en->kind == MMO_STRING)
@@ -5237,7 +5331,29 @@ void mmOpsAfterCall(client *c, mmOpsCall *mc) {
     mmoEntry *en = mc->entry;
     if (server.dirty == mc->dirty) {
         mmoEntryFree(en);
+        for (int i = 0; i < mc->more_count; i++) mmoEntryFree(mc->more[i]);
         mc->entry = NULL;
+        mc->more_count = 0;
+        return;
+    }
+    if (mc->more_count) {
+        int n = 0;
+        for (int i = -1; i < mc->more_count; i++) {
+            mmoEntry *x = i < 0 ? en : mc->more[i];
+            if (!mmoZsetChanged(c->db, mc->key, x)) {
+                mmoEntryFree(x);
+                continue;
+            }
+            x->flags |= MMO_CHANGED;
+            mmoKey *k = mmoKeyGet(mc->dbid, mc->key, 1);
+            mmoInsertAt(k, k->n, x);
+            if (n++ == 0)
+                mc->entry = x;
+            else
+                mc->more[n - 2] = x;
+        }
+        if (n == 0) mc->entry = NULL;
+        mc->more_count = n ? n - 1 : 0;
         return;
     }
     en->flags |= MMO_CHANGED;
@@ -5263,21 +5379,23 @@ void mmOpsAfterCall(client *c, mmOpsCall *mc) {
 }
 
 /* Propagate a local partial write as MMOP, with the clock of the write. PFMERGE goes out as HLLMERGE with the result:
- * each node merges it into its value. */
+ * each node merges it into its value. A ZADD with GT or LT goes out as one MMOP for each member that it changed. */
 void mmOpsPropagate(mmOpsCall *mc, int target, int slot) {
-    mmoEntry *en = mc->entry;
-    int argc;
-    robj **argv;
-    if (en == NULL) return;
-    argv = mmoEntryArgv(mc->key, en, &argc);
-    server.mm_op_ts = en->ts;
-    alsoPropagate(mc->dbid, argv, argc, target, slot);
-    for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
-    zfree(argv);
+    if (mc->entry == NULL) return;
+    for (int m = -1; m < mc->more_count; m++) {
+        mmoEntry *en = m < 0 ? mc->entry : mc->more[m];
+        int argc;
+        robj **argv = mmoEntryArgv(mc->key, en, &argc);
+        server.mm_op_ts = en->ts;
+        alsoPropagate(mc->dbid, argv, argc, target, slot);
+        for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
+        zfree(argv);
+    }
 }
 
 void mmOpsCallRelease(mmOpsCall *mc) {
     if (mc->key) decrRefCount(mc->key);
+    zfree(mc->more);
     memset(mc, 0, sizeof(*mc));
 }
 

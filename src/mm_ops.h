@@ -34,15 +34,19 @@ typedef struct mmTtlWrite {
     int has_before;
 } mmTtlWrite;
 
-/* A local partial write of a multi-master node, from mmOpsBeforeCall() to mmOpsCallRelease(). */
+/* A local partial write of a multi-master node, from mmOpsBeforeCall() to mmOpsCallRelease(). more: the entries of the
+ * other members of a ZADD with GT or LT. */
 typedef struct mmOpsCall {
     int active;
     int dbid;
     long long dirty;
     void *entry;
+    void **more;
+    int more_count;
     struct serverObject *key;
 } mmOpsCall;
 
+int mmOpsApplying(void);
 int mmOpsBeforeCall(struct client *c, mmOpsCall *mc);
 int mmOpsHasNewer(int dbid, struct serverObject *key, uint64_t ts, const char *tb);
 uint64_t mmOpsNewestClock(int dbid, struct serverObject *key);

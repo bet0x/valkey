@@ -242,7 +242,7 @@ start_server {overrides {save {}}} {
         }
     }
 
-    test {MM ZADD and GEOADD with NX, XX, GT or LT go to the peer as ZADD of the changed members only} {
+    test {MM ZADD and GEOADD with NX, XX, GT or LT go to the peer with the changed members only} {
         $nodeB select 9
         $nodeB del c:zg c:geo
         $nodeB zadd c:zg 5 m 1 k
@@ -264,10 +264,10 @@ start_server {overrides {save {}}} {
         }
         close_replication_stream $repl
         assert_equal 5 [llength $got]
-        assert_equal {zadd c:zg 4 k} [lindex $got 0]
+        assert_match {mmop c:zg * zadd gt 4 k} [lindex $got 0]
         assert_equal {zadd c:zg 2 p} [lindex $got 1]
         assert_equal {zadd c:zg 6 m} [lindex $got 2]
-        assert_equal {zadd c:zg 0 m} [lindex $got 3]
+        assert_match {mmop c:zg * zadd lt 0 m} [lindex $got 3]
         assert_equal {zadd c:geo} [lrange [lindex $got 4] 0 1]
         assert_equal 4 [llength [lindex $got 4]]
         assert_equal pa [lindex $got 4 3]
