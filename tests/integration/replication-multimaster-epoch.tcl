@@ -640,6 +640,60 @@ start_server [list overrides $mm_epoch_overrides] {
 }
 }
 }
+
+# Without the forward each node gets the writes of a peer only from that peer, so a cut link stops the writes of one node
+# only: C gets a newer delete of B before the older write of A.
+set mm_epoch_no_forward {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_no_forward] {
+start_server [list overrides $mm_epoch_no_forward] {
+start_server [list overrides $mm_epoch_no_forward] {
+    set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+    lassign $nodes nodeA nodeB nodeC
+    set net [mm_net_setup {-2 -1 0}]
+
+    test {MM epoch: an older write that comes after a newer delete of a key that the node does not have gives no false mismatch} {
+        for {set i 0} {$i < 3} {incr i} {
+            for {set j 0} {$j < 3} {incr j} {
+                if {$i != $j} { [lindex $nodes $i] replicaof add {*}[mm_net_addr $net $j] }
+            }
+        }
+        wait_for_condition 200 100 {
+            [status $nodeA mm_epoch_compared] > 4 && [status $nodeB mm_epoch_compared] > 4 && [status $nodeC mm_epoch_compared] > 4
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        # A writes the keys in the second S, and B removes them after the boundary T = S+2: they are in the cut of T. C
+        # gets the deletes of B first and then the writes of A, so it never has the keys.
+        mm_epoch_wait_ms 550 600
+        mm_net_cut $net {2} {0} drop
+        set boundary [expr {([clock milliseconds] / 1000 + 2) * 1000}]
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        $nodeA set ep:late5:s v
+        $nodeA sadd ep:late5:set m
+        while {[clock milliseconds] < $boundary + 50} { after 5 }
+        assert_equal 2 [$nodeB del ep:late5:s ep:late5:set]
+        $nodeB set ep:late5:end 1
+        wait_for_condition 100 10 {[$nodeC get ep:late5:end] eq 1} else {fail "C did not get the writes of B"}
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 8 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 8 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 8
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        foreach r $nodes {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+            assert_equal 0 [$r exists ep:late5:s ep:late5:set]
+        }
+    }
+
+    mm_net_stop $net
+}
+}
+}
 } else {
     puts "Skip the MM epoch tests with proxies: the loopback addresses 127.0.0.2 and higher are not available."
 }

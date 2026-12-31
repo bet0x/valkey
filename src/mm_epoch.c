@@ -1221,7 +1221,9 @@ void mmEpochSettle(void) {
  * - ts in the last second before the boundary: the key is excluded from the epoch, if its key clock is still older than
  *   that second (the write did not change the key clock), or was older at the start of the execution unit (a newer
  *   write of the unit must not freeze it), or if the key is frozen (the write came after a newer write)
- * - ts older: a frozen key makes the epoch not valid, the node cannot know the state of the key at the cut
+ * - ts older: a frozen key makes the epoch not valid, the node cannot know the state of the key at the cut. A key that
+ *   is not in the epoch and has a key clock at or after the boundary does too: a delete of a key that this node did not
+ *   have changed no term, so it froze nothing, and the write is older than that delete
  * A write older than the boundary of an epoch that has a flush after its boundary (flush_cut) makes the epoch not
  * valid: the sum of the flushed keys has the state from before the write.
  * Call it for each frame, also if it did not change the data: all nodes exclude the same keys. */
@@ -1289,7 +1291,11 @@ void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, in
                 continue;
             }
             mmeKey *ek = mmeEpochKey(e, n);
-            if (ek == NULL || ek->excluded) continue;
+            if (ek == NULL) {
+                if (ts + MM_EPOCH_US < mmeBoundary(e) && w >= e->j) mmeEpochInvalid(e);
+                continue;
+            }
+            if (ek->excluded) continue;
             if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
                 ek->excluded = 1;
                 mmeEpochBeforeToggle(e, n->key, ek->before);
