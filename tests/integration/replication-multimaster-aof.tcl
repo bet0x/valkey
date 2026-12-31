@@ -1438,25 +1438,32 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         wait_for_digest_match [list $A $P]
     }
 
+    # P tries to write a record each second, but a slow fsync (appendfsync always) can stop its event loop for seconds. So the
+    # test waits for the records and for the GC clock of A, not for a time. The key al:seen comes after the INCR on the
+    # link: then P has the INCR, and the test knows if its key is on hold. A key on hold that the test does not know
+    # stays on hold for the whole test, and P then correctly writes no record.
     test {MM AOF: a node that always has frames that wait for their key writes data cover records, and the GC of its peer goes on} {
         $A config set rreplay-pending-max-entries 10000
         mm_aof_mesh_ready [list $A $P] al:ready
         $P debug mm-ops-hold 1
         set busy [valkey_deferring_client 0]
-        set seconds 8
-        set records [status $P mm_data_cover_aof_records]
+        set seconds 60
+        set first [status $P mm_data_cover_aof_records]
+        set records 0
+        set gc 0
         set low 1
         set late 0
         set waits {}
         set start [clock microseconds]
-        for {set i 0} {[clock microseconds] - $start < $seconds * 1000000} {incr i} {
+        for {set i 0} {($records < 3 || $gc <= $start || $late <= 10) && [clock microseconds] - $start < $seconds * 1000000} {incr i} {
             $busy write "[formatCommand eval {for i = 1, 2000000 do end return 1} 0][formatCommand incr al:$i]"
             $busy flush
             after 3
             $A incr al:$i
             $busy read
             $busy read
-            for {set try 0} {$try < 20 && [status $P mm_ops_pending_keys] == [llength $waits]} {incr try} {after 5}
+            $A set al:seen $i
+            wait_for_condition 2000 5 {[$P get al:seen] eq $i} else {fail "the writes of A do not reach P"}
             if {[status $P mm_ops_pending_keys] > [llength $waits]} {
                 lappend waits al:$i
                 incr late
@@ -1467,16 +1474,16 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
             }
             if {[llength $waits]} {set low [expr {min($low, [status $P mm_ops_pending_keys])}]}
             after 50
+            set records [expr {[status $P mm_data_cover_aof_records] - $first}]
+            set gc [status $A mvcc_gc_progress_clock]
         }
         $busy close
-        set records [expr {[status $P mm_data_cover_aof_records] - $records}]
-        set behind [expr {[clock microseconds] - [status $A mvcc_gc_progress_clock]}]
-        set result "$late late writes in $seconds s, at least $low waits, $records records, the GC clock of the peer is [expr {$behind / 1000}] ms behind"
+        set result "$late late writes in [expr {([clock microseconds] - $start) / 1000}] ms, at least $low waits, $records records, the GC clock of the peer is [expr {($gc - $start) / 1000}] ms after the start"
         if {$::verbose} {puts $result}
         assert_equal 1 $low
         assert_morethan $late 10
         assert_morethan_equal $records 3
-        assert_lessthan $behind 6000000
+        assert_morethan $gc $start
         $P debug mm-ops-hold 0
         wait_for_condition 100 50 {[status $P mm_ops_pending_keys] == 0} else {fail "a frame waits after the hold"}
         wait_for_digest_match [list $A $P]
