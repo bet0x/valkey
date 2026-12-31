@@ -1441,11 +1441,14 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
     # P tries to write a record each second, but a slow fsync (appendfsync always) can stop its event loop for seconds. So the
     # test waits for the records and for the GC clock of A, not for a time. The key al:seen comes after the INCR on the
     # link: then P has the INCR, and the test knows if its key is on hold. A key on hold that the test does not know
-    # stays on hold for the whole test, and P then correctly writes no record.
+    # stays on hold for the whole test, and P then correctly writes no record. An AOF rewrite applies the keys on hold, so the
+    # test first waits for the rewrite after the restart repair of the test before it.
     test {MM AOF: a node that always has frames that wait for their key writes data cover records, and the GC of its peer goes on} {
         $A config set rreplay-pending-max-entries 10000
         mm_aof_mesh_ready [list $A $P] al:ready
+        wait_for_condition 200 50 {[status $P aof_rewrite_scheduled] == 0 && [status $P aof_rewrite_in_progress] == 0} else {fail "the AOF rewrite after the restart repair does not end"}
         $P debug mm-ops-hold 1
+        set holds [status $P mm_ops_holds]
         set busy [valkey_deferring_client 0]
         set seconds 60
         set first [status $P mm_data_cover_aof_records]
@@ -1464,7 +1467,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
             $busy read
             $A set al:seen $i
             wait_for_condition 2000 5 {[$P get al:seen] eq $i} else {fail "the writes of A do not reach P"}
-            if {[status $P mm_ops_pending_keys] > [llength $waits]} {
+            if {[status $P mm_ops_holds] > $holds + $late} {
                 lappend waits al:$i
                 incr late
             }
