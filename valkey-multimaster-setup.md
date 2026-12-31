@@ -1726,7 +1726,10 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    - FCALL and EVAL replicate their effects as commands.
 7. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
 8. AOF (`appendonly yes`) keeps the MVCC state. The rewrite base has it, and the AOF gets `MVCCSTATE` records with the
-   clocks of the keys that changed. After a restart from the AOF, the node keeps its clocks, its origin ID and its
+   clocks of the keys that changed. For a hash, set, sorted set or stream with more than 64 element clocks, a record has
+   only the elements that changed (`MVCCSTATE ELEMS`). A version before this record loads the data, but it ignores the
+   record and logs a warning, so its element clocks can be too old. Before a downgrade, stop the writes, run
+   `BGREWRITEAOF` and wait for its end. After a restart from the AOF, the node keeps its clocks, its origin ID and its
    upstreams. Each `SHUTDOWN` ends the AOF with the mark of a clean shutdown (`MVCCSTATE SHUTDOWN`). This includes
    `SHUTDOWN NOSAVE` and SIGTERM, because the node writes the AOF in each shutdown. The mark holds the frame queues of
    the links and the progress state. It also holds the own replication ID with its offset. It also holds the position

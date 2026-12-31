@@ -14392,6 +14392,8 @@ typedef struct mvccKeyElems {
     uint64_t charged_at; /* The clock of these bytes (mvccKeyElemsSetKey()). */
     struct mvccAges *ages; /* Upper limits of the clocks of the elements whose clocks a forced GC removed (NULL: none). */
     int slim;              /* The entry is there only for ages: the GC cutoff passed its key clock (mvccAgesSlim()). */
+    int aof_known;         /* The AOF has the element clocks and field TTL registers, except those of aof_names (mvccElemNote()). */
+    dict *aof_names;       /* The elements whose clock or field TTL register changed after that (NULL: none). */
 } mvccKeyElems;
 
 /* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
@@ -14500,8 +14502,32 @@ static long long mvccElemClockBytes(const_sds name) {
 /* An estimate of the memory of an element entry without its element clocks: the entry, its table and four tie-breaks. */
 #define MVCC_KEY_ELEMS_BYTES (sizeof(mvccKeyElems) + sizeof(dictEntry) + 384)
 
-/* Set the clock c of the element name of an element table (mvccElemClockAdd()). */
-static void mvccElemClockSet(const_sds name, mvccClock *c, uint64_t ts, const char *tie_break) {
+static int mvccAofTracking(void);
+
+/* The next record of e in the AOF has all its elements (mvccElemNote()). */
+static void mvccElemsNoteAll(mvccKeyElems *e) {
+    e->aof_known = 0;
+    if (e->aof_names) dictRelease(e->aof_names);
+    e->aof_names = NULL;
+}
+
+/* The clock or the field TTL register of the element name of e changes. The AOF record of a key with many elements has
+ * only the elements that changed since its last record (ELEMS item, mvccStateRecordAddState()): one write of a hash
+ * with 100000 fields wrote the clocks of all fields. A change that the AOF does not follow, or a change of more than
+ * half of the elements, gives a record with all elements. */
+static void mvccElemNote(mvccKeyElems *e, const_sds name) {
+    if (!e->aof_known) return;
+    if (!mvccAofTracking() || (e->aof_names && dictSize(e->aof_names) > dictSize(e->elems) / 2)) {
+        mvccElemsNoteAll(e);
+        return;
+    }
+    if (e->aof_names == NULL) e->aof_names = dictCreate(&mvccNameSetDictType);
+    if (dictFind(e->aof_names, name) == NULL) dictAdd(e->aof_names, sdsdup(name), NULL);
+}
+
+/* Set the clock c of the element name of e (mvccElemClockAdd()). */
+static void mvccElemClockSet(mvccKeyElems *e, const_sds name, mvccClock *c, uint64_t ts, const char *tie_break) {
+    mvccElemNote(e, name);
     uint64_t old = mvccElemGcTs(c);
     mvccClockSet(c, ts, tie_break);
     uint64_t now = mvccElemGcTs(c);
@@ -14510,17 +14536,24 @@ static void mvccElemClockSet(const_sds name, mvccClock *c, uint64_t ts, const ch
     replicationMVCCElemStateNote(now, 0, mvccElemClockBytes(name));
 }
 
-/* Add the clock (ts, tie_break) of the element name to an element table, which takes name. Return 0 if the table has a
- * clock of the element: the caller keeps name. */
-static int mvccElemClockAdd(dict *elems, sds name, uint64_t ts, const char *tie_break) {
+/* Add the clock (ts, tie_break) of the element name to e, which takes name. Return 0 if e has a clock of the element:
+ * the caller keeps name. */
+static int mvccElemClockAdd(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
     mvccClock *c = zcalloc(sizeof(*c));
     mvccClockSet(c, ts, tie_break);
-    if (dictAdd(elems, name, c) != DICT_OK) {
+    if (dictAdd(e->elems, name, c) != DICT_OK) {
         mvccClockDictValDestructor(c);
         return 0;
     }
+    mvccElemNote(e, name);
     replicationMVCCElemStateNote(mvccElemGcTs(c), 1, mvccElemClockBytes(name));
     return 1;
+}
+
+/* Remove the clock of the element name of e. */
+static void mvccElemClockDel(mvccKeyElems *e, const_sds name) {
+    mvccElemNote(e, name);
+    dictDelete(e->elems, name);
 }
 
 static void mvccAgesCount(int count, long long bytes);
@@ -14968,6 +15001,7 @@ static void mvccKeyElemsMemFree(mvccKeyElems *e) {
     for (uint32_t i = 0; i < e->nlasts; i++) zfree(e->lasts[i].clock.tie_break);
     zfree(e->lasts);
     if (e->fttl) dictRelease(e->fttl);
+    if (e->aof_names) dictRelease(e->aof_names);
     for (uint32_t i = 0; i < e->nprev; i++) zfree(e->prev[i].clock.tie_break);
     zfree(e->prev);
     zfree(e);
@@ -15068,6 +15102,12 @@ static void mvccFieldTtlSet(mvccKeyElems *e, sds name, uint64_t ts, const char *
     mvccClockSet(&r->clock, ts, tie_break);
     r->expire = expire;
     r->epoch = 0;
+    mvccElemNote(e, name);
+}
+
+static void mvccFieldTtlDel(mvccKeyElems *e, const_sds name) {
+    mvccElemNote(e, name);
+    dictDelete(e->fttl, name);
 }
 
 /* Release the table of field TTL registers if it is empty. Not during an iteration of it. */
@@ -15481,12 +15521,12 @@ static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
     dictIterator *di = dictGetSafeIterator(e->elems);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL)
-        if (mvccHasElement(val, dictGetKey(de))) dictDelete(e->elems, dictGetKey(de));
+        if (mvccHasElement(val, dictGetKey(de))) mvccElemClockDel(e, dictGetKey(de));
     dictReleaseIterator(di);
     if (e->fttl) {
         di = dictGetSafeIterator(e->fttl);
         while ((de = dictNext(di)) != NULL)
-            if (mvccHasElement(val, dictGetKey(de))) dictDelete(e->fttl, dictGetKey(de));
+            if (mvccHasElement(val, dictGetKey(de))) mvccFieldTtlDel(e, dictGetKey(de));
         dictReleaseIterator(di);
         mvccFieldTtlCompact(e);
     }
@@ -16392,7 +16432,7 @@ static void mvccFieldTtlNoteValueWrite(mvccKeyElems *e, struct serverCommand *cm
             mvccHashFieldTtl(db, argv[1], name, &cur);
             mvccFieldTtlSet(e, name, c.ts, c.tie_break, cur);
         } else if (!keep && r && !mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break})) {
-            dictDelete(e->fttl, name);
+            mvccFieldTtlDel(e, name);
         }
         sdsfree(name);
     }
@@ -16404,9 +16444,9 @@ static void mvccFieldTtlNoteValueWrite(mvccKeyElems *e, struct serverCommand *cm
 static void mvccStampElemName(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
     dictEntry *de = dictFind(e->elems, name);
     if (de == NULL) {
-        mvccElemClockAdd(e->elems, name, ts, tie_break);
+        mvccElemClockAdd(e, name, ts, tie_break);
     } else {
-        mvccElemClockSet(name, dictGetVal(de), ts, tie_break);
+        mvccElemClockSet(e, name, dictGetVal(de), ts, tie_break);
         sdsfree(name);
     }
 }
@@ -17541,7 +17581,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
         sds name = dictGetKey(de);
         mvccClock *c = dictGetVal(de);
         if (!mvccClockIsNewer(c->ts, c->tie_break, &(mvccClock){ts, (char *)tie_break})) {
-            dictDelete(e->elems, name);
+            mvccElemClockDel(e, name);
             continue;
         }
         if (o != NULL && type != OBJ_STREAM) add_argc = mvccOldDeleteKeep(keyobj, o, e, name, ts, tie_break, add, add_argc, field_ttls);
@@ -18207,7 +18247,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         int valid = mvccAgesValid(e);
         mvccGcRaiseReset(e, c);
         if (valid) mvccAgesStamp(e);
-        dictDelete(e->elems, dictGetKey(ede));
+        mvccElemClockDel(e, dictGetKey(ede));
         mvcc_gc.elems_removed++;
     }
     dictReleaseIterator(di);
@@ -18222,7 +18262,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
             int valid = mvccAgesValid(e);
             if (r->clock.ts > e->reset.ts) mvccClockSet(&e->reset, r->clock.ts, r->clock.tie_break);
             if (valid) mvccAgesStamp(e);
-            dictDelete(e->fttl, dictGetKey(ede));
+            mvccFieldTtlDel(e, dictGetKey(ede));
             mvcc_gc.elems_removed++;
         }
         dictReleaseIterator(di);
@@ -18249,6 +18289,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
  * tables are freed now, as the value. */
 static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep) {
     int async = 0;
+    mvccElemsNoteAll(e);
     if (!lazy) {
         dictEmpty(e->elems, NULL);
     } else if (dictSize(e->elems) || !keep) {
@@ -18388,6 +18429,7 @@ static void mvccGcBigScan(void *privdata, void *entry) {
     int valid = mvccAgesValid(ctx->e);
     mvccGcRaiseReset(ctx->e, c);
     if (valid) mvccAgesStamp(ctx->e);
+    mvccElemNote(ctx->e, dictGetKey(de));
     dictDelete(ctx->d, dictGetKey(de));
     ctx->removed++;
 }
@@ -19402,7 +19444,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         p += ntohl(nlen_be);
         mvccClock c = {0, NULL};
         ok = mvccDecodeClock(&p, end, &c);
-        if (!ok || !mvccElemClockAdd(e->elems, name, c.ts, c.tie_break)) sdsfree(name);
+        if (!ok || !mvccElemClockAdd(e, name, c.ts, c.tie_break)) sdsfree(name);
         zfree(c.tie_break);
     }
     uint8_t type;
@@ -19588,13 +19630,18 @@ static dictType mvccNameSetDictType = {
  * same key clocks, tie-breaks, element clocks and flush clocks:
  * - the base of an AOF rewrite has the MVCC AUX fields (RDB preamble), or MVCCSTATE records of the full state (no preamble)
  * - each key whose MVCC state changes is marked. Before the AOF buffer is written, one record for each marked key holds
- *   its full state, so a later record replaces an earlier one
+ *   its full state, so a later record replaces an earlier one. The record of a key with many elements has the full state
+ *   without the elements that did not change since the last record (ELEMS), if the AOF has that record
  * - a flush is a record at the point of the flush, after the records of the keys marked before it, because a flush
  *   compares the key clocks at that point
  * A merge does not mark keys: a merge with changes rewrites the AOF. Until that rewrite ends, a SHUTDOWN writes no mark
  * of a clean shutdown (replicationMMAofShutdownMark()), so a restart from the AOF repairs from the peers.
  * Format: MVCCSTATE <item> [<item> ...], with the items
  *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
+ *   ELEMS <mvcc-key> <ts> <tie-break> <element entry> <removed>: as KEY, but the entry has only the elements that changed
+ *     (their clocks and field TTL registers), and removed has the changed elements without a clock ([u32 len][element]
+ *     for each). The other elements of the key stay. Only in the AOF. A version without this item ignores the rest
+ *     of the record and logs a warning
  *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
  *   CLOCK <ts>: the HLC of the node
  *   GCHIGH <ts>: the highest GC cutoff of the node (only with mm-set-conflict add-wins)
@@ -19628,6 +19675,7 @@ static dictType mvccNameSetDictType = {
  *     replicationMMAofShutdownMark()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
+#define MVCC_AOF_ELEMS_MIN 64 /* A key with more elements gets ELEMS items after its first KEY item in the AOF. */
 
 typedef struct mvccStateRecord {
     robj **argv;
@@ -19711,24 +19759,73 @@ static void mvccStateRecordAddPartial(mvccStateRecord *r, sds mvcc_key, uint64_t
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)since));
 }
 
+static dictType mvccElemViewDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = zfree,
+};
+
+/* The element entry of an ELEMS item: e with only the elements of e->aof_names. removed gets those without a clock. */
+static sds mvccEncodeChangedElems(sds mvcc_key, mvccKeyElems *e, sds *removed) {
+    mvccKeyElems part = *e;
+    part.elems = dictCreate(&mvccElemViewDictType);
+    part.fttl = e->fttl ? dictCreate(&mvccElemViewDictType) : NULL;
+    *removed = sdsempty();
+    if (e->aof_names) {
+        dictIterator *di = dictGetIterator(e->aof_names);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            dictEntry *ce = dictFind(e->elems, name);
+            mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+            if (ce)
+                dictAdd(part.elems, name, dictGetVal(ce));
+            else
+                mvccEncodeName(removed, name);
+            if (r) dictAdd(part.fttl, name, r);
+        }
+        dictReleaseIterator(di);
+    }
+    sds blob = mvccEncodeKeyElems(mvcc_key, &part);
+    dictRelease(part.elems);
+    if (part.fttl) dictRelease(part.fttl);
+    return blob;
+}
+
 /* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry, and a
  * PARTIAL item for a key that can lack older writes (a KEY item without it removes that state). No
  * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
- * sets the empty tie-break and not no tie-break. */
-static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
+ * sets the empty tie-break and not no tie-break. With changed, the element entry can have only the elements that
+ * changed (ELEMS item, mvccElemNote()). */
+static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts, int changed) {
     mvccTieBuf tie_buf;
     const char *tie_break = ts ? mvccKcTie(server.mvcc_key_clock, mvcc_key, &tie_buf) : NULL;
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     size_t tblen = tie_break ? strlen(tie_break) : 0;
     if (tie_break && tblen == 0) tblen = 1;
-    mvccStateRecordAdd(r, createStringObject("KEY", 3));
+    mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
+    sds removed = NULL, entry;
+    if (changed && e && e->aof_known)
+        entry = mvccEncodeChangedElems(mvcc_key, e, &removed);
+    else
+        entry = e ? mvccEncodeKeyElems(mvcc_key, e) : sdsempty();
+    mvccStateRecordAdd(r, removed ? createStringObject("ELEMS", 5) : createStringObject("KEY", 3));
     mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)ts));
     mvccStateRecordAdd(r, createStringObject(tie_break ? tie_break : "", tblen));
-    mvccStateRecordAdd(r, createObject(OBJ_STRING, ee ? mvccEncodeKeyElems(mvcc_key, dictGetVal(ee)) : sdsempty()));
+    mvccStateRecordAdd(r, createObject(OBJ_STRING, entry));
+    if (removed) mvccStateRecordAdd(r, createObject(OBJ_STRING, removed));
     r->keys++;
     uint64_t since = mvccPartialGet(mvcc_key);
     if (since) mvccStateRecordAddPartial(r, mvcc_key, since);
+    if (!changed || !e) return;
+    mvccElemsNoteAll(e);
+    e->aof_known = dictSize(e->elems) > MVCC_AOF_ELEMS_MIN;
+}
+
+static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
+    mvccStateRecordAddState(r, mvcc_key, ts, 0);
 }
 
 static void mvccStateRecordAddDrop(mvccStateRecord *r, const unsigned char *slots) {
@@ -20006,7 +20103,7 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
             mvccStateRecordAddListBase(r, mvcc_key, sdslen(mvcc_key), base_ts, base_origin);
         if (mmListAofAnnounce(mvcc_key, sdslen(mvcc_key))) mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
         mvcc_ages_target = MVCC_AGES_AOF;
-        mvccStateRecordAddKey(r, mvcc_key, clockp ? *clockp : 0);
+        mvccStateRecordAddState(r, mvcc_key, clockp ? *clockp : 0, 1);
         mvcc_ages_target = 0;
         if (r->keys == MVCC_STATE_KEYS_PER_RECORD) mvccStateRecordWrite(r, queued);
     }
@@ -20311,9 +20408,60 @@ static void mvccSlotStateCron(void) {
     postExecutionUnitOperations();
 }
 
-/* Apply a KEY item: the key gets exactly this state. A record that did not change (mvccAgesEncode()) stays. Return
- * C_ERR if the item is not valid. */
-static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry) {
+/* The entry e of an ELEMS item gets the elements of the key that did not change: the tables of the current entry of the
+ * key, with the changes of e and without the elements of removed. Return 0 if removed is not valid. */
+static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed) {
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
+    mvccKeyElems *last = de ? dictGetVal(de) : NULL;
+    const char *p = removed, *end = removed + sdslen(removed);
+    uint32_t len;
+    while (p < end) {
+        if (!mvccDecodeBytes(&p, end, &len, sizeof(len)) || (size_t)(end - p) < ntohl(len)) return 0;
+        p += ntohl(len);
+    }
+    if (last == NULL) {
+        serverLog(LL_WARNING, "MVCCSTATE: the AOF has changes of the elements of a key without its elements. The element clocks of the key can be incomplete.");
+        return 1;
+    }
+    for (p = removed; p < end; p += ntohl(len)) {
+        mvccDecodeBytes(&p, end, &len, sizeof(len));
+        sds name = sdsnewlen(p, ntohl(len));
+        mvccElemClockDel(last, name);
+        if (last->fttl) mvccFieldTtlDel(last, name);
+        sdsfree(name);
+    }
+    dictIterator *di = dictGetIterator(e->elems);
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de);
+        mvccClock *c = dictGetVal(de);
+        dictEntry *le = dictFind(last->elems, name);
+        if (le)
+            mvccElemClockSet(last, name, dictGetVal(le), c->ts, c->tie_break);
+        else
+            mvccElemClockAdd(last, sdsdup(name), c->ts, c->tie_break);
+        if (last->fttl) mvccFieldTtlDel(last, name);
+    }
+    dictReleaseIterator(di);
+    if (e->fttl) {
+        di = dictGetIterator(e->fttl);
+        while ((de = dictNext(di)) != NULL) {
+            mvccFieldTtl *r = dictGetVal(de);
+            mvccFieldTtlSet(last, dictGetKey(de), r->clock.ts, r->clock.tie_break, r->expire);
+        }
+        dictReleaseIterator(di);
+    }
+    dict *elems = e->elems, *fttl = e->fttl;
+    e->elems = last->elems;
+    e->fttl = last->fttl;
+    last->elems = elems;
+    last->fttl = fttl;
+    mvccFieldTtlCompact(e);
+    return 1;
+}
+
+/* Apply a KEY item (removed NULL) or an ELEMS item: the key gets exactly this state. A record that did not change
+ * (mvccAgesEncode()) stays. Return C_ERR if the item is not valid. */
+static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry, sds removed) {
     uint64_t dbid_be;
     if (sdslen(mvcc_key) < sizeof(dbid_be) || ts < 0) return C_ERR;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
@@ -20331,8 +20479,12 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
             return C_ERR;
         }
     }
-    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
+    if (removed && (e == NULL || !mvccElemsTakeUnchanged(mvcc_key, e, removed))) {
+        if (e) mvccKeyElemsDestructor(e);
+        return C_ERR;
+    }
+    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     if (ts == 0) {
         mvccRemoveKeyClock(mvcc_key);
     } else {
@@ -20448,8 +20600,11 @@ void mvccstateCommand(client *c) {
             mm_frame_clock_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4])) == C_OK) {
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), NULL) == C_OK) {
             j += 5;
+        } else if (!strcasecmp(item, "ELEMS") && j + 5 < c->argc && c->id == CLIENT_ID_AOF && mvccStateClock(c->argv[j + 2], &clk, 1) &&
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5])) == C_OK) {
+            j += 6;
         } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
                    mvccStateClock(c->argv[j + 2], &clk, 0) && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
                    dbid >= -1 && dbid < server.dbnum) {
@@ -22286,7 +22441,7 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
         char buf[CONFIG_RUN_ID_SIZE + 3];
         mvccClock value = mvccElemLimit(le, name, buf);
         if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &value)) {
-            dictDelete(le->fttl, name);
+            mvccFieldTtlDel(le, name);
             continue;
         }
         long long cur;
@@ -22457,7 +22612,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (lost > 0 && !peer_wins) mmAwayElemFound(&away_found, away_mk, name, clock);
             if (lost < 0) {
                 peer_wins = 0;
-                if (le_de == NULL && !exact) mvccElemClockAdd(le->elems, sdsdup(name), lc->ts, lc->tie_break);
+                if (le_de == NULL && !exact) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
             }
         } else if (away_mk && le_de == NULL && mvccHasElement(peer, name) && !mvccHasElement(local, name)) {
             uint64_t clock;
@@ -22465,7 +22620,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (lost > 0 && peer_wins) away_refused++;
             if (lost) peer_wins = lost < 0;
         }
-        if (!peer_wins && exact && le_de == NULL && lc->ts) mvccElemClockAdd(le->elems, sdsdup(name), lc->ts, lc->tie_break);
+        if (!peer_wins && exact && le_de == NULL && lc->ts) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
         if (!peer_wins && ages && peer_ages && (complete || mvccHasElement(local, name))) mvccAgesJoinSkip(pe, name, !complete && !mvccHasElement(peer, name));
         if (!peer_wins) continue;
         if (complete) {
@@ -22510,14 +22665,14 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         }
         if (unclocked) continue;
         if (add_wins && pe_de == NULL && pc->ts < replicationMMGcHigh()) {
-            if (le_de) dictDelete(le->elems, name);
+            if (le_de) mvccElemClockDel(le, name);
             if (mvccHasElement(peer, name)) ages_lost = 1;
             continue;
         }
         if (le_de)
-            mvccElemClockSet(name, dictGetVal(le_de), pc->ts, pc->tie_break);
+            mvccElemClockSet(le, name, dictGetVal(le_de), pc->ts, pc->tie_break);
         else
-            mvccElemClockAdd(le->elems, sdsdup(name), pc->ts, pc->tie_break);
+            mvccElemClockAdd(le, sdsdup(name), pc->ts, pc->tie_break);
     }
     dictReleaseIterator(di);
     dictRelease(names);
@@ -23123,6 +23278,7 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int
     if (pe && move) {
         mvccClockSet(&e->reset, pe->reset.ts, pe->reset.tie_break);
         dict *elems = e->elems, *fttl = e->fttl;
+        mvccElemsNoteAll(e);
         e->elems = pe->elems;
         e->fttl = pe->fttl;
         pe->elems = elems;
@@ -23136,7 +23292,7 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             mvccClock *src = dictGetVal(de);
-            mvccElemClockAdd(e->elems, sdsdup(dictGetKey(de)), src->ts, src->tie_break);
+            mvccElemClockAdd(e, sdsdup(dictGetKey(de)), src->ts, src->tie_break);
         }
         dictReleaseIterator(di);
     }
@@ -24436,9 +24592,9 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
         mvccOldElem *el = &k->elems[i];
         dictEntry *de = dictFind(e->elems, el->name);
         if (de)
-            mvccElemClockSet(el->name, dictGetVal(de), el->clock.ts, el->clock.tie_break);
+            mvccElemClockSet(e, el->name, dictGetVal(de), el->clock.ts, el->clock.tie_break);
         else
-            mvccElemClockAdd(e->elems, sdsdup(el->name), el->clock.ts, el->clock.tie_break);
+            mvccElemClockAdd(e, sdsdup(el->name), el->clock.ts, el->clock.tie_break);
         if (type == OBJ_STREAM) {
             if (!el->present && o && strcmp(el->name, "0-0")) rem[rem_argc++] = createStringObject(el->name, sdslen(el->name));
         } else if (el->present && type == OBJ_PATH_HASH) {
@@ -43262,7 +43418,7 @@ static void mmAwayPruneStream(sds mk, robj *val, const rdbSaveInfo *rsi) {
         if (!mmAwayElemHad(&mm_away.in, mk, pe, dictGetKey(de), ce ? c : NULL, &pe->reset, 0, &clock, &open) || streamGenericParseIDOrReply(NULL, &nameobj, &id, 0, 1, NULL) != C_OK ||
             !streamDeleteItem(st, &id)) continue;
         if (streamCompareID(&id, &st->max_deleted_entry_id) > 0) st->max_deleted_entry_id = id;
-        if (ce) dictDelete(pe->elems, dictGetKey(de));
+        if (ce) mvccElemClockDel(pe, dictGetKey(de));
         refused++;
     }
     dictReleaseIterator(di);
@@ -43715,8 +43871,8 @@ static int mmAwayElemsRemove(mmAwayKey *k) {
             else
                 argv[argc++] = createStringObject(k->names[i], sdslen(k->names[i]));
             removed++;
-            if (ce) dictDelete(e->elems, k->names[i]);
-            if (e && e->fttl) dictDelete(e->fttl, k->names[i]);
+            if (ce) mvccElemClockDel(e, k->names[i]);
+            if (e && e->fttl) mvccFieldTtlDel(e, k->names[i]);
         }
         if (e) mvccFieldTtlCompact(e);
         if (type == OBJ_PATH_HASH) mvccPathHashExecDeletes(dbid, keyobj, paths, (int)removed);

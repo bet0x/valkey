@@ -38,6 +38,26 @@ proc mm_aof_stable_state {r} {
     fail "the MVCC state does not stop changing"
 }
 
+# The multi-master state of each element in names of each key in keys (MULTIMASTER KEYINFO), and the TTL of each field of a hash.
+proc mm_aof_elements_state {r keys} {
+    set all {}
+    foreach {key names} $keys {
+        foreach name $names {
+            lappend all [list $key $name [$r multimaster keyinfo $key $name]]
+        }
+        if {[$r type $key] eq {hash}} {lappend all [$r hpexpiretime $key FIELDS [llength $names] {*}$names]}
+    }
+    return $all
+}
+
+# The first element whose state (mm_aof_elements_state) is different in a and b, or an empty list.
+proc mm_aof_elements_diff {a b} {
+    foreach x $a y $b {
+        if {$x ne $y} {return [list $x $y]}
+    }
+    return {}
+}
+
 proc mm_aof_crash_restart {} {
     r config rewrite
     exec kill -9 [srv 0 pid]
@@ -112,6 +132,90 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
             assert_morethan_equal [status r mm_frame_clock] $frame
         }
         r config set aof-use-rdb-preamble yes
+    }
+
+    # Before, the record of a key had the clocks of all its elements: 136 KB for one HSET of a hash with 50000 fields.
+    test {MM AOF: one write of a key with many elements writes only the state of the changed elements, and a crash keeps the state} {
+        # The base of the test before has no RDB preamble: it does not keep the origin ID.
+        r flushall
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        set n 3000
+        set names {}
+        set ids {}
+        for {set i 1} {$i <= $n} {incr i} {
+            lappend names m$i
+            lappend ids $i-1
+            lappend hset m$i v
+            lappend zadd $i m$i
+        }
+        foreach key {big:h big:h2 big:h3} {r hset $key {*}$hset}
+        r sadd big:s {*}$names
+        r zadd big:z {*}$zadd
+        r multi
+        foreach id $ids {r xadd big:x $id f v}
+        r exec
+        set keys [list big:h $names big:h2 $names big:h3 $names big:s $names big:z $names big:x $ids]
+
+        set far [expr {[clock milliseconds] + 100000000}]
+        set size [status r aof_current_size]
+        for {set i 1} {$i <= 10} {incr i} {
+            r hset big:h m$i w new$i x
+            r hdel big:h m[expr {$i + 100}]
+            r hpexpireat big:h $far FIELDS 2 m[expr {$i + 200}] m[expr {$i + 300}]
+            r hset big:h m[expr {$i + 300}] w
+            r hpersist big:h FIELDS 1 m[expr {$i + 200}]
+            r srem big:s m$i
+            r sadd big:s new$i
+            r zadd big:z 5 m$i
+            r zrem big:z m[expr {$i + 100}]
+            r xdel big:x $i-1
+        }
+        r pexpireat big:h $far
+        set size [expr {[status r aof_current_size] - $size}]
+        assert_lessthan $size 100000
+
+        # The state of these keys starts again: a delete, a write of the full key, and a change of most of the elements.
+        r del big:h2
+        r hset big:h2 m1 a
+        r hset big:h2 {*}$hset
+        r hset big:h2 m2 b
+        r copy big:h big:h3 replace
+        r hset big:h3 m3 c
+        r hdel big:h2 {*}[lrange $names 100 2500]
+        r hset big:h2 m4 d
+
+        set state [mm_aof_stable_state r]
+        set elements [mm_aof_elements_state r $keys]
+        for {set i 0} {$i < 2} {incr i} {
+            mm_aof_crash_restart
+            assert_equal $state [mm_aof_state r]
+            assert_equal {} [mm_aof_elements_diff $elements [mm_aof_elements_state r $keys]]
+        }
+
+        # The same after a rewrite, and after the GC removed the element clocks.
+        r hset big:h m5 e
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r hset big:h m6 e
+        r hdel big:h m7
+        r config set mvcc-tombstone-max-age 1
+        after 1100
+        r zadd big:z 7 m8
+        wait_for_condition 100 100 {
+            [dict get [r multimaster keyinfo big:z] elements] < 10 && [dict get [r multimaster keyinfo big:h] elements] < 10
+        } else {
+            fail "the GC did not remove the element clocks"
+        }
+        r config set mvcc-tombstone-max-age 86400
+        r hset big:h m8 f
+        r zadd big:z 9 m9
+        set state [mm_aof_stable_state r]
+        set elements [mm_aof_elements_state r $keys]
+        mm_aof_crash_restart
+        assert_equal $state [mm_aof_state r]
+        assert_equal {} [mm_aof_elements_diff $elements [mm_aof_elements_state r $keys]]
+        verify_no_log_message 0 "*changes of the elements of a key without its elements*" 0
     }
 
     test {MM AOF: MVCCSTATE is refused on a client connection} {
