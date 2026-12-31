@@ -374,6 +374,86 @@ start_server [list overrides [concat $mmw_overrides {rdbchecksum no aof-integrit
     }
 }
 
+# Start a rewrite and return when its base is in place and the write of its manifest runs, with DEBUG MM-AOF-MANIFEST args.
+proc mmw_manifest {r args} {
+    mmw_start $r 0
+    $r debug mm-aof-manifest {*}$args
+    set lines [count_log_message 0 "Successfully renamed the temporary AOF base file"]
+    $r debug mm-snapshot resume
+    wait_for_condition 500 10 {[count_log_message 0 "Successfully renamed the temporary AOF base file"] > $lines} else {fail "no new base"}
+}
+
+proc mmw_bases {r} {
+    return [llength [glob [mmw_dir $r]/*.base.*]]
+}
+
+start_server [list overrides $mmw_overrides] {
+    r debug mm-gc-pause 1
+
+    test {MM AOF rewrite: the event loop does not wait for the manifest of the new base, and the old files stay until it is on disk} {
+        mmw_fill r 50
+        set base [mmw_base r]
+        mmw_manifest r 3000 0 0
+        set start [clock milliseconds]
+        mmw_write r 50 open
+        assert_error "*already in progress*" {r bgrewriteaof}
+        assert_equal {1 0} [list [s aof_rewrite_in_progress] [catch {file size $base}]]
+        assert_lessthan [expr {[clock milliseconds] - $start}] 2000
+        assert_equal $base [mmw_base r]
+        r debug mm-aof-manifest 0 0 0
+        waitForBgrewriteaof r
+        assert_equal {ok 1} [list [s aof_last_bgrewrite_status] [mmw_bases r]]
+        assert {$base ne [mmw_base r]}
+    }
+
+    test {MM AOF rewrite: appendonly no, DEBUG LOADAOF and a shutdown wait for the manifest of the new base} {
+        foreach op {off load shutdown} {
+            set base [mmw_base r]
+            mmw_manifest r 1000 0 0
+            mmw_write r 50 $op
+            set state [mmw_state r]
+            switch $op {
+                off {r config set appendonly no}
+                load {r debug loadaof}
+                shutdown {restart_server 0 true false}
+            }
+            r debug mm-gc-pause 1
+            assert_equal [list $state 0 1] [list [mmw_state r] [s aof_rewrite_in_progress] [mmw_bases r]]
+            assert {$base ne [mmw_base r]}
+            r debug mm-aof-manifest 0 0 0
+            r config set appendonly yes
+            waitForBgrewriteaof r
+        }
+    }
+
+    test {MM AOF rewrite: an error of the fsync of the AOF directory keeps the files of both manifests, and the next rewrite removes them} {
+        mmw_manifest r 0 0 1
+        waitForBgrewriteaof r
+        assert_equal {err 2} [list [s aof_last_bgrewrite_status] [mmw_bases r]]
+        mmw_write r 50 error
+        r debug mm-aof-manifest 0 0 0
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        assert_equal {ok 1} [list [s aof_last_bgrewrite_status] [mmw_bases r]]
+    }
+
+    foreach {step delay} {{before the rename} {20000 0 0} {before the fsync of the directory} {0 20000 0}} {
+        test "MM AOF rewrite: kill -9 in the write of the manifest of the new base, $step, loses nothing" {
+            set base [mmw_base r]
+            mmw_manifest r {*}$delay
+            mmw_write r 50 crash
+            set state [mmw_state r]
+            assert_equal {1 2} [list [s aof_rewrite_in_progress] [mmw_bases r]]
+            assert_equal [expr {$step eq {before the rename}}] [expr {$base eq [mmw_base r]}]
+            mmw_crash
+            assert_equal $state [mmw_state r]
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal {ok 1} [list [s aof_last_bgrewrite_status] [mmw_bases r]]
+        }
+    }
+}
+
 # The merged keys are not in the AOF before the rewrite after the merge. The first rewrite fails (its child is killed), and
 # then no rewrite can start: a directory has the name of the next INCR file.
 start_server [list overrides [concat $mmw_overrides {forkless-policy require-fork}]] {

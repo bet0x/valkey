@@ -951,9 +951,9 @@ int hasActiveChildProcess(void) {
 }
 
 /* Returns true if a background save (fork or forkless), a forkless AOF rewrite
- * or a child process is active. */
+ * or a child process is active, or if the manifest of an AOF rewrite is not on disk yet. */
 int hasActiveSaveOrChild(void) {
-    return hasActiveChildProcess() || isSaveInProgress() || isForklessAofSaveActive();
+    return hasActiveChildProcess() || isSaveInProgress() || isForklessAofSaveActive() || aofManifestJobOpen();
 }
 
 void resetChildState(void) {
@@ -2160,6 +2160,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Write the AOF buffer on disk,
      * must be done before handleClientsWithPendingWrites,
      * in case of appendfsync=always. */
+    if (aofManifestJobEnd(0)) replicationStartPendingFork();
     replicationMMAofOffsetMove();
     replicationMMReleaseHeldReplies();
     replicationMMNoteFack();
@@ -5785,6 +5786,7 @@ int finishShutdown(void) {
 
     /* Kill the AOF saving child as the AOF we already have may be longer
      * but contains the full dataset anyway. */
+    aofManifestJobEnd(1);
     if (aofRewriteInProgress()) {
         /* If we have AOF enabled but haven't written the AOF yet, don't
          * shutdown or else the dataset will be lost. */

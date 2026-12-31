@@ -736,8 +736,32 @@ void markRewrittenIncrAofAsHistory(aofManifest *am) {
     am->dirty = 1;
 }
 
-/* Write the formatted manifest string to disk. */
-int writeAofManifestFile(sds buf) {
+/* DEBUG MM-AOF-MANIFEST: the wait before the fsync of the manifest file and before the fsync of its directory, in
+ * milliseconds, and 1 if the fsync of the directory gives an error. */
+static struct {
+    _Atomic int file_ms;
+    _Atomic int dir_ms;
+    _Atomic int dir_fail;
+} aof_manifest_debug;
+
+void aofManifestDebug(int file_ms, int dir_ms, int dir_fail) {
+    aof_manifest_debug.file_ms = file_ms;
+    aof_manifest_debug.dir_ms = dir_ms;
+    aof_manifest_debug.dir_fail = dir_fail;
+}
+
+static int aofManifestDirSync(const char *path) {
+    if (aof_manifest_debug.dir_ms) usleep(aof_manifest_debug.dir_ms * 1000);
+    if (aof_manifest_debug.dir_fail) {
+        errno = EIO;
+        return -1;
+    }
+    return fsyncFileDir(path);
+}
+
+/* Write the formatted manifest string to disk. Without do_fsync, only to the page cache. renamed gets 1 when the file is
+ * in place, also if the fsync of its directory then fails. */
+static int writeAofManifestFile(sds buf, int do_fsync, int *renamed) {
     int ret = C_OK;
     ssize_t nwritten;
     int len;
@@ -773,7 +797,8 @@ int writeAofManifestFile(sds buf) {
         buf += nwritten;
     }
 
-    if (valkey_fsync(fd) == -1) {
+    if (do_fsync && aof_manifest_debug.file_ms) usleep(aof_manifest_debug.file_ms * 1000);
+    if (do_fsync && valkey_fsync(fd) == -1) {
         serverLog(LL_WARNING, "Fail to fsync the temp AOF file %s: %s.", tmp_am_name, strerror(errno));
 
         ret = C_ERR;
@@ -788,8 +813,10 @@ int writeAofManifestFile(sds buf) {
         goto cleanup;
     }
 
+    if (renamed) *renamed = 1;
+
     /* Also sync the AOF directory as new AOF files may be added in the directory */
-    if (fsyncFileDir(am_filepath) == -1) {
+    if (do_fsync && aofManifestDirSync(am_filepath) == -1) {
         serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
 
         ret = C_ERR;
@@ -807,8 +834,9 @@ cleanup:
 
 /* Persist the aofManifest information pointed to by am to disk.
  * The main thread waits for the fsync of the file and of its directory. On a busy
- * disk that can stop the event loop for a second at the start and at the end of an
- * AOF rewrite: on a multi-master node the latency event mm-aof-manifest shows it. */
+ * disk that can stop the event loop for a second at the start of an AOF rewrite: on
+ * a multi-master node the latency event mm-aof-manifest shows it. At the end of an
+ * AOF rewrite a multi-master node does it in a bio thread (aofManifestJob). */
 int persistAofManifest(aofManifest *am) {
     if (am->dirty == 0) {
         return C_OK;
@@ -816,7 +844,7 @@ int persistAofManifest(aofManifest *am) {
 
     sds amstr = getAofManifestAsString(am);
     int ret;
-    mmLatencyRun("mm-aof-manifest", ret = writeAofManifestFile(amstr));
+    mmLatencyRun("mm-aof-manifest", ret = writeAofManifestFile(amstr, 1, NULL));
     sdsfree(amstr);
     if (ret == C_OK) am->dirty = 0;
     return ret;
@@ -885,6 +913,7 @@ void aofUpgradePrepare(aofManifest *am) {
  * the delete task to the bio thread.
  */
 int aofDelHistoryFiles(void) {
+    aofManifestJobEnd(1);
     if (server.aof_manifest == NULL || server.aof_disable_auto_gc == 1 ||
         !listLength(server.aof_manifest->history_aof_list)) {
         return C_OK;
@@ -1226,9 +1255,10 @@ static struct {
 
 #define AOF_FORKLESS_MAX_STOPS 2 /* After so many stops the next rewrite uses fork: a flush does not stop a child. */
 
-/* Return 1 if an AOF rewrite runs, in a child or without a fork. */
+/* Return 1 if an AOF rewrite runs, in a child or without a fork, or if its manifest is not on disk yet
+ * (aofManifestJob). */
 int aofRewriteInProgress(void) {
-    return server.child_type == CHILD_TYPE_AOF || server.aof_rewrite_forkless;
+    return server.child_type == CHILD_TYPE_AOF || server.aof_rewrite_forkless || aofManifestJobOpen();
 }
 
 /* The process ID in the name of the temporary base file (aofRemoveTempFile()): a rewrite without a fork uses the ID of
@@ -1238,9 +1268,11 @@ static pid_t aofRewritePid(void) {
 }
 
 /* Kills an AOFRW child process if exists. A rewrite without a fork ends here too: its file goes away now, and the
- * thread of the save stops later. Until then isForklessAofSaveActive() is true and no other save or rewrite starts. */
+ * thread of the save stops later. Until then isForklessAofSaveActive() is true and no other save or rewrite starts.
+ * A rewrite whose base is complete ends as usual, after the write of its manifest (aofManifestJob). */
 void killAppendOnlyChild(void) {
     int statloc;
+    if (aofManifestJobEnd(1)) return;
     if (server.aof_rewrite_forkless) {
         serverLog(LL_NOTICE, "Stopping the running AOF rewrite without fork");
         aofRemoveTempFile(aofRewritePid(), 0);
@@ -1265,6 +1297,7 @@ void killAppendOnlyChild(void) {
  * at runtime using the CONFIG command. */
 void stopAppendOnly(void) {
     serverAssert(server.aof_state != AOF_OFF);
+    aofManifestJobEnd(1);
     aof_sync_next_flush = 0;
     if (server.aof_fd != -1) {
         flushAppendOnlyFile(1);
@@ -1307,6 +1340,7 @@ void stopAppendOnly(void) {
 int startAppendOnly(void) {
     serverAssert(server.aof_state == AOF_OFF);
 
+    aofManifestJobEnd(1);
     server.aof_state = AOF_WAIT_REWRITE;
     /* Under reply blocking nothing becomes durable until the initial rewrite
      * runs, and a forkless replica sync waits for its writes to be durable
@@ -1379,6 +1413,7 @@ static int rdbFileHasChecksum(const char *path) {
  * restartAOFAfterSYNC(). */
 int restartAOFWithSyncRdb(void) {
     serverAssert(server.aof_state == AOF_OFF);
+    aofManifestJobEnd(1);
 
     int ret = C_ERR;
     int newfd = -1, rdbfile_renamed = 0;
@@ -4504,6 +4539,172 @@ int getBaseAndIncrAppendOnlyFilesNum(aofManifest *am) {
     return num;
 }
 
+/* The manifest temp_am, with the new base, is on disk: the AOF rewrite is complete. */
+static void backgroundRewriteSucceeded(aofManifest *temp_am) {
+    /* We can safely let `server.aof_manifest` point to 'temp_am' and free the previous one. */
+    aofManifestFreeAndUpdate(temp_am);
+
+    if (server.aof_state != AOF_OFF) {
+        /* AOF enabled. */
+        server.aof_current_size = getAppendOnlyFileSize(server.aof_manifest->base_aof_info->file_name, NULL) + server.aof_last_incr_size;
+        server.aof_rewrite_base_size = server.aof_current_size;
+    }
+
+    /* We don't care about the return value of `aofDelHistoryFiles`, because the history
+     * deletion failure will not cause any problems. */
+    aofDelHistoryFiles();
+
+    server.aof_lastbgrewrite_status = C_OK;
+    server.stat_aofrw_consecutive_failures = 0;
+    aof_forkless.use_fork = aof_forkless.stops = 0;
+
+    bool was_suspended = server.aof_repl_offsets_suspended;
+    server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
+    if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
+        serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
+    }
+
+    serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
+    /* Change state from WAIT_REWRITE to ON if needed */
+    if (server.aof_state == AOF_WAIT_REWRITE) {
+        server.aof_state = AOF_ON;
+
+        /* Update the fsynced replication offset that just now become valid.
+         * This could either be the one we took in startAppendOnly, or a
+         * newer one set by the bio thread. */
+        long long fsynced_reploff_pending =
+            atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
+        server.fsynced_reploff = fsynced_reploff_pending;
+    }
+}
+
+/* The end of each AOF rewrite, also of one that failed. */
+static void backgroundRewriteCleanup(void) {
+    /* Clear AOF buffer and delete temp incr aof for next rewrite. */
+    if (server.aof_state == AOF_WAIT_REWRITE) {
+        sdsfree(server.aof_buf);
+        server.aof_buf = sdsempty();
+        aofResetRetryBuf();
+        aofDelTempIncrAofFile();
+    }
+    server.aof_rewrite_time_last = time(NULL) - server.aof_rewrite_time_start;
+    server.aof_rewrite_time_start = -1;
+    /* Schedule a new rewrite if we are waiting for it to switch the AOF ON, or while
+     * integrity is enabled and some AOF file was written without it. */
+    if (server.aof_state == AOF_WAIT_REWRITE ||
+        (server.aof_state == AOF_ON && server.aof_integrity_check && !aofManifestAllIntegrity(server.aof_manifest)))
+        server.aof_rewrite_scheduled = 1;
+}
+
+/* The manifest at the end of an AOF rewrite of a multi-master node, which a bio thread writes: the fsync of the file and
+ * of the directory took up to a second on a busy disk, and the event loop waited for it. Until the main thread takes the
+ * result (aofManifestJobEnd()), the rewrite is in progress, the manifest in memory is the one before the rewrite, and
+ * the files of both manifests stay: a crash loads one of them, with the same data. */
+typedef struct aofManifestJob {
+    aofManifest *am;  /* The new manifest. */
+    sds text;         /* Its text. */
+    sds text_gc;      /* Its text without the history files, or NULL if they stay (aof-disable-auto-gc). */
+    list *history;    /* The paths of the history files. */
+    sds base_path;    /* The new BASE file. */
+    sds incr_path;    /* The new INCR file of the first rewrite after appendonly yes, or NULL. */
+    int renamed;      /* The new manifest is in place. */
+    int ret;          /* C_OK: it is on disk. */
+    int gc_ret;       /* C_OK: text_gc is in place. */
+    _Atomic int done; /* The bio thread ended. */
+} aofManifestJob;
+
+static aofManifestJob *aof_manifest_job = NULL;
+
+/* Return 1 while the bio thread writes the manifest of an AOF rewrite, or while its result waits for the main thread. */
+int aofManifestJobOpen(void) {
+    return aof_manifest_job != NULL;
+}
+
+/* The bio thread: write the new manifest to disk. After its fsync and the fsync of the directory gave no error, unlink
+ * the history files, then write the manifest without them. This one needs no fsync: a manifest with a history file that
+ * does not exist loads. */
+void aofManifestJobRun(void *arg) {
+    aofManifestJob *job = arg;
+    job->ret = writeAofManifestFile(job->text, 1, &job->renamed);
+    if (job->ret == C_OK && job->text_gc) {
+        listIter li;
+        listNode *ln;
+        listRewind(job->history, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            char *name = strrchr(listNodeValue(ln), '/');
+            serverLog(LL_NOTICE, "Removing the history file %s in the background", name ? name + 1 : (char *)listNodeValue(ln));
+            bg_unlink(listNodeValue(ln));
+        }
+        job->gc_ret = writeAofManifestFile(job->text_gc, 0, NULL);
+    }
+    atomic_store_explicit(&job->done, 1, memory_order_release);
+    if (write(server.aof_pipe[1], "x", 1) == -1) return;
+}
+
+/* Give the manifest am of the ended AOF rewrite to the bio thread (aofManifestJob). */
+static void aofManifestJobStart(aofManifest *am, sds base_path, sds incr_path) {
+    aofManifestJob *job = zcalloc(sizeof(*job));
+    job->am = am;
+    job->text = getAofManifestAsString(am);
+    job->base_path = base_path;
+    job->incr_path = incr_path;
+    if (!server.aof_disable_auto_gc && listLength(am->history_aof_list)) {
+        aofManifest *gc = aofManifestDup(am);
+        listEmpty(gc->history_aof_list);
+        job->text_gc = getAofManifestAsString(gc);
+        aofManifestFree(gc);
+        job->history = listCreate();
+        listSetFreeMethod(job->history, sdsfreeVoid);
+        listIter li;
+        listNode *ln;
+        listRewind(am->history_aof_list, &li);
+        while ((ln = listNext(&li)) != NULL)
+            listAddNodeTail(job->history, makePath(server.aof_dirname, ((aofInfo *)listNodeValue(ln))->file_name));
+    }
+    aof_manifest_job = job;
+    bioCreateMMAofManifestJob(job);
+}
+
+/* The main thread takes the result of the bio thread and ends the AOF rewrite. wait: wait for the bio thread, before the
+ * AOF stops, starts or is loaded again. Without wait, return 0 if the bio thread did not end.
+ * An error before the new manifest is in place: the new files go, as with the write in the main thread. An error of the
+ * fsync of the directory after it: a crash can load the old or the new manifest, so all files stay, and the rewrite
+ * failed. The next rewrite makes a new base and a new manifest. */
+int aofManifestJobEnd(int wait) {
+    aofManifestJob *job = aof_manifest_job;
+    if (job == NULL) return 0;
+    while (!atomic_load_explicit(&job->done, memory_order_acquire)) {
+        if (!wait) return 0;
+        usleep(100);
+    }
+    aof_manifest_job = NULL;
+    if (job->ret == C_OK) {
+        job->am->dirty = job->gc_ret != C_OK;
+        if (job->text_gc) listEmpty(job->am->history_aof_list);
+        backgroundRewriteSucceeded(job->am);
+    } else {
+        server.aof_lastbgrewrite_status = C_ERR;
+        server.stat_aofrw_consecutive_failures++;
+        if (job->renamed) {
+            serverLog(LL_WARNING, "The AOF rewrite failed: the new AOF manifest is in place, but it is possibly not on disk. The old AOF files stay.");
+            aofManifestFreeAndUpdate(job->am);
+        } else {
+            bg_unlink(job->base_path);
+            if (job->incr_path) bg_unlink(job->incr_path);
+            aofManifestFree(job->am);
+        }
+    }
+    replicationMMAofRewriteEnded(job->ret == C_OK);
+    backgroundRewriteCleanup();
+    sdsfree(job->text);
+    sdsfree(job->text_gc);
+    sdsfree(job->base_path);
+    sdsfree(job->incr_path);
+    if (job->history) listRelease(job->history);
+    zfree(job);
+    return 1;
+}
+
 /* A background append only file rewriting (BGREWRITEAOF) terminated its work.
  * Handle this. */
 void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
@@ -4590,6 +4791,12 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             temp_am->base_aof_info->has_checksum = 1;
         }
 
+        if (server.active_replica && server.multi_master) {
+            aofManifestJobStart(temp_am, new_base_filepath, new_incr_filepath);
+            aofRemoveTempFile(aofRewritePid(), 0);
+            return;
+        }
+
         /* Persist our modifications. */
         if (persistAofManifest(temp_am) == C_ERR) {
             bg_unlink(new_base_filepath);
@@ -4606,42 +4813,8 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         sdsfree(new_base_filepath);
         if (new_incr_filepath) sdsfree(new_incr_filepath);
 
-        /* We can safely let `server.aof_manifest` point to 'temp_am' and free the previous one. */
-        aofManifestFreeAndUpdate(temp_am);
-
-        if (server.aof_state != AOF_OFF) {
-            /* AOF enabled. */
-            server.aof_current_size = getAppendOnlyFileSize(new_base_filename, NULL) + server.aof_last_incr_size;
-            server.aof_rewrite_base_size = server.aof_current_size;
-        }
-
-        /* We don't care about the return value of `aofDelHistoryFiles`, because the history
-         * deletion failure will not cause any problems. */
-        aofDelHistoryFiles();
-
-        server.aof_lastbgrewrite_status = C_OK;
-        server.stat_aofrw_consecutive_failures = 0;
-        aof_forkless.use_fork = aof_forkless.stops = 0;
-
-        bool was_suspended = server.aof_repl_offsets_suspended;
-        server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
-        if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
-            serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
-        }
-
-        serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
+        backgroundRewriteSucceeded(temp_am);
         mm_rewrite_ok = 1;
-        /* Change state from WAIT_REWRITE to ON if needed */
-        if (server.aof_state == AOF_WAIT_REWRITE) {
-            server.aof_state = AOF_ON;
-
-            /* Update the fsynced replication offset that just now become valid.
-             * This could either be the one we took in startAppendOnly, or a
-             * newer one set by the bio thread. */
-            long long fsynced_reploff_pending =
-                atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
-            server.fsynced_reploff = fsynced_reploff_pending;
-        }
 
         serverLog(LL_VERBOSE, "Background AOF rewrite signal handler took %lldus", ustime() - now);
     } else if (!bysignal && exitcode != 0) {
@@ -4666,18 +4839,5 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 cleanup:
     replicationMMAofRewriteEnded(mm_rewrite_ok);
     aofRemoveTempFile(aofRewritePid(), 0);
-    /* Clear AOF buffer and delete temp incr aof for next rewrite. */
-    if (server.aof_state == AOF_WAIT_REWRITE) {
-        sdsfree(server.aof_buf);
-        server.aof_buf = sdsempty();
-        aofResetRetryBuf();
-        aofDelTempIncrAofFile();
-    }
-    server.aof_rewrite_time_last = time(NULL) - server.aof_rewrite_time_start;
-    server.aof_rewrite_time_start = -1;
-    /* Schedule a new rewrite if we are waiting for it to switch the AOF ON, or while
-     * integrity is enabled and some AOF file was written without it. */
-    if (server.aof_state == AOF_WAIT_REWRITE ||
-        (server.aof_state == AOF_ON && server.aof_integrity_check && !aofManifestAllIntegrity(server.aof_manifest)))
-        server.aof_rewrite_scheduled = 1;
+    backgroundRewriteCleanup();
 }

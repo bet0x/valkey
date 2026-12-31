@@ -586,6 +586,8 @@ void debugCommand(client *c) {
             "    Multi-master: when set to 1, the pending late frames of each key stay on hold until it is 0, a client command waits for them, or the slot drop removes them.",
             "MM-AOFRW-DELAY <minutes> <seconds>",
             "    Multi-master: the limit after repeated failures of the AOF rewrite has a delay of <minutes>, and the next try can start in <seconds>.",
+            "MM-AOF-MANIFEST <file-ms> <dir-ms> <dir-fail>",
+            "    Multi-master: the write of the AOF manifest waits <file-ms> before the fsync of the file and <dir-ms> before the fsync of its directory. With <dir-fail> 1 the fsync of the directory gives an error.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WRITER-ECHO-CHECK <count>",
@@ -745,6 +747,7 @@ void debugCommand(client *c) {
             return;
         }
 
+        aofManifestJobEnd(1);
         if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
         emptyData(-1, EMPTYDB_NO_FLAGS, NULL);
         protectClient(c);
@@ -814,6 +817,9 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-aofrw-delay") && c->argc == 4) {
         aofRewriteDebugDelay(atoi(objectGetVal(c->argv[2])), atoi(objectGetVal(c->argv[3])));
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-aof-manifest") && c->argc == 5) {
+        aofManifestDebug(atoi(objectGetVal(c->argv[2])), atoi(objectGetVal(c->argv[3])), atoi(objectGetVal(c->argv[4])));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-switch-oldest") && c->argc == 3) {
         server.debug_mm_switch_oldest = (atoi(objectGetVal(c->argv[2])) != 0);

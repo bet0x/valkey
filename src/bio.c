@@ -86,6 +86,7 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_CLUSTER_SAVE] = 5,
     [BIO_MM_RDB_CHECK] = 4,
     [BIO_MM_RECEIVE] = 6, /* on_demand: the thread starts with the first job. */
+    [BIO_MM_AOF_MANIFEST] = 0,
 };
 
 typedef struct {
@@ -175,6 +176,11 @@ typedef union bio_job {
         int type;
         void *receive; /* The transfer, see replicationMMReceiveRun(). */
     } mm_receive_args;
+
+    struct {
+        int type;
+        void *manifest_job; /* See aofManifestJobRun(). */
+    } mm_aof_manifest_args;
 } bio_job;
 
 void *bioProcessBackgroundJobs(void *arg);
@@ -370,6 +376,13 @@ int bioCreateMMReceiveJob(void *receive) {
     return 0;
 }
 
+/* Not in the worker of the AOF fsync: the fsync of each second must not wait for this one. */
+void bioCreateMMAofManifestJob(void *manifest_job) {
+    bio_job *job = allocBioJob(0);
+    job->mm_aof_manifest_args.manifest_job = manifest_job;
+    bioSubmitJob(BIO_MM_AOF_MANIFEST, job);
+}
+
 #define CONFIG_SAVE_LOG_ERROR_RATE 30 /* Seconds between errors logging. */
 void *bioProcessBackgroundJobs(void *arg) {
     bio_worker_data *const bwd = arg;
@@ -453,6 +466,8 @@ void *bioProcessBackgroundJobs(void *arg) {
             replicationMMRdbCheckRun(job->mm_rdb_check_args.check);
         } else if (job_type == BIO_MM_RECEIVE) {
             replicationMMReceiveRun(job->mm_receive_args.receive);
+        } else if (job_type == BIO_MM_AOF_MANIFEST) {
+            aofManifestJobRun(job->mm_aof_manifest_args.manifest_job);
         } else if (job_type == BIO_CLUSTER_SAVE) {
             static time_t last_save_error_log = 0;
             if (clusterSaveConfigFromBio(job->cluster_save_args.content, job->cluster_save_args.do_fsync) == C_ERR) {
