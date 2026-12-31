@@ -2940,8 +2940,8 @@ void bgIteration_keyModified(int dbid, const_sds key) {
 
 
 /* An iterator that is complete or terminated does not use its early entries any more, and bgIteration_keyDelete does not
- * remove the deleted entries from them.  A new entry can then have the address of one of them, which stopped the server
- * here.  Only the multi-master rules skip these iterators, so that other nodes behave as upstream. */
+ * remove the deleted entries from them.  A new entry can then have the address of one of them, which would stop the
+ * server here, so these iterators are skipped. */
 // PUBLIC API
 void bgIteration_updateDbEntryPtr(dbEntry *old, dbEntry *new) {
     if (!bgIteration_iterationActive() || old == new) return;
@@ -2953,7 +2953,7 @@ void bgIteration_updateDbEntryPtr(dbEntry *old, dbEntry *new) {
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if ((it->completed || it->terminated) && replicationMMRules()) continue;
+        if (it->completed || it->terminated) continue;
         if (hashtableDelete(it->early_iterate_entries, old)) {
             if (BGITERATION_DEBUG) {
                 debugBuffer = sdscatprintf(debugBuffer, "EARLY LIST UPDATE %p -> %p\n", (void *)old, (void *)new);

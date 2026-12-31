@@ -3553,11 +3553,9 @@ TEST_F(BgIterationTest, queueTargetGrowsWithExpeditedKeysWaiting) {
     expectAnythingCleanup(it);
 }
 
-/* A terminated iterator keeps the pointers of the entries that are deleted after its end.  With multi-master, an entry that
- * moves to such an address must not stop the server. */
+/* A terminated iterator keeps the pointers of the entries that are deleted after its end.  An entry that moves to such an
+ * address must not stop the server. */
 TEST_F(BgIterationTest, movedEntryTakesAddressOfDeletedEntryAfterTermination) {
-    server.active_replica = 1;
-    server.multi_master = 1;
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
     dbEntry *moved = getItem(LAST_ITEM), *deleted = getItem(LAST_ITEM - 1);
@@ -3573,6 +3571,4 @@ TEST_F(BgIterationTest, movedEntryTakesAddressOfDeletedEntryAfterTermination) {
     bgIteration_updateDbEntryPtr(moved, deleted);
 
     expectAnythingCleanup(it);
-    server.active_replica = 0;
-    server.multi_master = 0;
 }
