@@ -1748,10 +1748,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     $B debug mm-gc-pause 1
     set peer [mmo_peer 0]
 
-    # The clocks of the partial writes are after the wall time, the TTL write is newer than all of them, and its TTL is before them.
+    # The clocks of the partial writes are after the wall time, the TTL write is newer than all of them, and its TTL is before them. The
+    # TTL is far enough in the future (10 minutes): a test with 720 orders can take more than one minute on a slow host.
     proc mmo_ttl_clocks {} {
-        set t [expr {[clock microseconds] + 70000000}]
-        list $t [expr {[clock milliseconds] + 60000}] [expr {$t + 1000000}]
+        set t [expr {[clock microseconds] + 670000000}]
+        list $t [expr {[clock milliseconds] + 600000}] [expr {$t + 1000000}]
     }
 
     test {MM ops: a TTL write that is newer than the partial writes of counters, HyperLogLog writes and elements does not expire the key in any order} {
@@ -2600,8 +2601,8 @@ start_server {overrides {save {}}} {
     }
 
     test {MM ops: writes before and after a TTL write with a TTL before its clock give the same keys on the nodes and the replica} {
-        set t [expr {[clock microseconds] + 70000000}]
-        set at [expr {[clock milliseconds] + 60000}]
+        set t [expr {[clock microseconds] + 670000000}]
+        set at [expr {[clock milliseconds] + 600000}]
         set m [expr {$t + 1000000}]
         set cases [list \
             m:te:h [list "$t HSET KEY f 1" "$m PEXPIREAT KEY $at" "[expr {$t + 150}] HSET KEY g 5"] {hash {f 1 g 5}} $at \
@@ -2626,8 +2627,8 @@ start_server {overrides {save {}}} {
     }
 
     test {MM ops: a local write after a local TTL write with a TTL before the clock of the node expires the key at the clock of the TTL write on the nodes and the replica} {
-        set t [expr {[clock microseconds] + 70000000}]
-        set at [expr {[clock milliseconds] + 60000}]
+        set t [expr {[clock microseconds] + 670000000}]
+        set at [expr {[clock milliseconds] + 600000}]
         set cases {
             m:lt:h {HSET KEY f 1} {hset KEY g 5} {hash {g 5}}
             m:lt:k {SET KEY 1} {set KEY 2 keepttl} {string 2}
@@ -2681,8 +2682,8 @@ start_server {overrides {save {}}} {
     }
 
     test {MM ops: a late partial write after a local TTL write that is newer than the log keeps the value and the TTL on the nodes and the replica} {
-        set t [expr {[clock microseconds] + 70000000}]
-        set at [expr {[clock milliseconds] + 60000}]
+        set t [expr {[clock microseconds] + 670000000}]
+        set at [expr {[clock milliseconds] + 600000}]
         set cases {
             m:tl:c {{SET KEY 10} {OP INCRBY 2} {OP INCRBY 3}} {OP INCRBY 1} {get 16}
             m:tl:f {{SET KEY 1.5} {OP INCRBYFLOAT 1}} {OP INCRBYFLOAT 2} {get 4.5}
@@ -3018,8 +3019,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $B debug mm-gc-pause 1
         set pa [mmo_peer -1]
         set pb [mmo_peer 0]
-        set t [expr {[clock microseconds] + 70000000}]
-        set at [expr {[clock milliseconds] + 60000}]
+        set t [expr {[clock microseconds] + 670000000}]
+        set at [expr {[clock milliseconds] + 600000}]
         set far [expr {$t / 1000 + 1000000}]
         set old [expr {$t / 1000 + 50}]
         set m [expr {$t + 1000000}]
