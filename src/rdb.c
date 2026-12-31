@@ -1661,11 +1661,20 @@ sds rdbMVCCKeyClockAppend(sds body, const_sds key, uint64_t ts, const char *tie_
     uint64_t ts_be = htonu64(ts);
     uint32_t keylen_be = htonl((uint32_t)sdslen(key));
     uint32_t tb_be = htonl(tie_break ? (uint32_t)tblen + 1 : 0);
-    body = sdscatlen(body, &ts_be, sizeof(ts_be));
-    body = sdscatlen(body, &keylen_be, sizeof(keylen_be));
-    body = sdscatlen(body, &tb_be, sizeof(tb_be));
-    body = sdscatlen(body, key, sdslen(key));
-    if (tblen) body = sdscatlen(body, tie_break, tblen);
+    size_t len = sizeof(ts_be) + sizeof(keylen_be) + sizeof(tb_be) + sdslen(key) + tblen;
+    body = sdsMakeRoomFor(body, len);
+    char *p = body + sdslen(body);
+    memcpy(p, &ts_be, sizeof(ts_be));
+    p += sizeof(ts_be);
+    memcpy(p, &keylen_be, sizeof(keylen_be));
+    p += sizeof(keylen_be);
+    memcpy(p, &tb_be, sizeof(tb_be));
+    p += sizeof(tb_be);
+    memcpy(p, key, sdslen(key));
+    p += sdslen(key);
+    if (tblen) memcpy(p, tie_break, tblen);
+    p[tblen] = '\0';
+    sdsIncrLen(body, len);
     return body;
 }
 

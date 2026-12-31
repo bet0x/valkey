@@ -32,6 +32,9 @@
 
 #define MM_SNAP_BATCH_BYTES (64 * 1024)
 #define MM_SNAP_QUEUE_BYTES (16 * 1024 * 1024)
+#define MM_SNAP_SCAN_BUCKETS 8
+#define MM_SNAP_SCAN_ENTRIES 128
+#define MM_SNAP_FILTER_BITS 21 /* 256 KB */
 
 int mm_snap_active = 0;
 int mm_snap_encoding = 0;
@@ -63,6 +66,9 @@ static struct {
     sds buf[MM_SNAP_TABLES];
     int table;
     dict *done;
+    uint64_t *filter; /* A bit for each key of done (mmSnapFilterBit()). */
+    dictEntry *batch[MM_SNAP_SCAN_ENTRIES];
+    int nbatch;
     const_sds scan_key;
     list *jobs;
     uint64_t digest;
@@ -443,11 +449,28 @@ static dictEntry *mmSnapUnsaved(int t, sds mk) {
     return de && !hashtableScanHasPassedKey(snap.tables[t], mk, snap.cursor[t]) ? de : NULL;
 }
 
+/* The bit of the key mk in snap.filter. The scan looks in the set "done" for each entry, and most keys are not in it: a
+ * clear bit says so without the hash and the cache misses of a lookup. It uses only the last bytes of the key. */
+static uint64_t mmSnapFilterBit(const_sds mk) {
+    size_t len = sdslen(mk);
+    uint64_t a, b;
+    memcpy(&a, mk + len - sizeof(a), sizeof(a));
+    memcpy(&b, mk + (len - sizeof(b)) / 2, sizeof(b));
+    return ((a ^ (b << 29 | b >> 35) ^ len) * 0x9E3779B97F4A7C15ULL) >> (64 - MM_SNAP_FILTER_BITS);
+}
+
+static int mmSnapIsDone(const_sds mk) {
+    uint64_t bit = mmSnapFilterBit(mk);
+    return (snap.filter[bit / 64] >> (bit % 64) & 1) && dictFind(snap.done, mk) != NULL;
+}
+
 /* Save all states of the key mk that the scan did not pass, and take the key out of the scan. The log goes last: its
  * encoder can remove a stale element entry of the key, which calls this function again. */
 static void mmSnapTakeKey(sds mk, int steps) {
     static const int order[MM_SNAP_TABLES] = {MM_SNAP_CLOCKS, MM_SNAP_LISTS, MM_SNAP_MARKS, MM_SNAP_PARTIAL, MM_SNAP_ELEMS, MM_SNAP_OPS};
     if (dictFind(snap.done, mk) == NULL) {
+        uint64_t bit = mmSnapFilterBit(mk);
+        snap.filter[bit / 64] |= 1ULL << (bit % 64);
         dictAdd(snap.done, sdsdup(mk), NULL);
         mm_snap_encoding++;
         for (int i = 0; i < MM_SNAP_TABLES; i++) {
@@ -522,11 +545,9 @@ int mmSnapClientWaits(int dbid, robj *key) {
 
 /* ---- The main thread: scan ---- */
 
-static void mmSnapScanEntry(void *privdata, void *entry) {
-    UNUSED(privdata);
-    dictEntry *de = entry;
+static void mmSnapScanEntry(dictEntry *de) {
     sds mk = dictGetKey(de);
-    if (dictSize(snap.done) && dictFind(snap.done, mk)) return;
+    if (mmSnapIsDone(mk)) return;
     if (mmSnapWeight(snap.table, de) > MM_SNAP_BIG_STATE) {
         mmSnapTakeKey(mk, 1);
         return;
@@ -536,6 +557,35 @@ static void mmSnapScanEntry(void *privdata, void *entry) {
     mmSnapCapture(snap.table, de, 0);
     mm_snap_encoding--;
     snap.scan_key = NULL;
+}
+
+static void mmSnapScanCollect(void *privdata, void *entry) {
+    UNUSED(privdata);
+    if (snap.nbatch == MM_SNAP_SCAN_ENTRIES) {
+        mmSnapScanEntry(entry);
+        return;
+    }
+    valkey_prefetch(entry);
+    snap.batch[snap.nbatch++] = entry;
+}
+
+/* Save the entries of the next buckets of the table t. Each entry, its key and its state are in different places of the
+ * memory, so the scan loads them for all entries of the batch together. No event runs in between: the cursor moves after
+ * the last entry. */
+static void mmSnapScan(int t) {
+    int small = t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL;
+    size_t cursor = snap.cursor[t];
+    snap.nbatch = 0;
+    for (int i = 0; i < MM_SNAP_SCAN_BUCKETS; i++) {
+        cursor = hashtableScan(snap.tables[t], cursor, mmSnapScanCollect, NULL);
+        if (cursor == 0) break;
+    }
+    for (int i = 0; i < snap.nbatch; i++) {
+        valkey_prefetch(dictGetKey(snap.batch[i]));
+        if (!small) valkey_prefetch(dictGetVal(snap.batch[i]));
+    }
+    for (int i = 0; i < snap.nbatch; i++) mmSnapScanEntry(snap.batch[i]);
+    snap.cursor[t] = cursor;
 }
 
 /* The checks at the end of the tables. */
@@ -562,12 +612,14 @@ void mmSnapEnd(void) {
     }
     freeDictAsync(snap.done);
     snap.done = NULL;
+    zfree(snap.filter);
+    snap.filter = NULL;
 }
 
 /* A time slice of the scan. Return true when all tables are saved: the iterator then goes on with the keys. */
 static bool mmSnapStep(void *privdata, uint64_t deadline) {
     UNUSED(privdata);
-    for (unsigned long i = 1; snap.table < MM_SNAP_TABLES; i++) {
+    while (snap.table < MM_SNAP_TABLES) {
         int t = snap.table;
         if (snap.failed) break;
         if (snap_debug.pause_table == t && snap.saved[t] >= snap_debug.pause_count) return false;
@@ -586,13 +638,13 @@ static bool mmSnapStep(void *privdata, uint64_t deadline) {
             hashtablePauseRehashing(snap.tables[t]);
             snap.paused[t] = 1;
         }
-        snap.cursor[t] = hashtableScan(snap.tables[t], snap.cursor[t], mmSnapScanEntry, NULL);
+        mmSnapScan(t);
         if (snap.cursor[t] == 0) {
             snap.passed[t] = 1;
             hashtableResumeRehashing(snap.tables[t]);
             snap.paused[t] = 0;
         }
-        if ((i & 7) == 0 && getMonotonicUs() >= deadline) return false;
+        if (getMonotonicUs() >= deadline) return false;
     }
     if (!snap.failed) mmSnapCheck();
     if (snap.failed) {
@@ -651,6 +703,7 @@ void mmSnapStart(bgIterator *it) {
     snap.tables[MM_SNAP_PARTIAL] = replicationMMPartialTable();
     snap.jobs = listCreate();
     snap.done = dictCreate(&mmSnapKeySetType);
+    snap.filter = zcalloc((1ULL << MM_SNAP_FILTER_BITS) / 8);
     snap.digest = server.mvcc_digest;
     if (snap_debug.verify)
         for (int t = 0; t < MM_SNAP_TABLES; t++) mmSnapVerifyStart(t);
