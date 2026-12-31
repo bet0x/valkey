@@ -429,3 +429,76 @@ start_multiple_servers 2 {tags {"repl external:skip cluster"} overrides {cluster
     }
 }
 set ::singledb $old_singledb
+
+# Two nodes get a write for a key that they do not have, each a different one: {name write of c, write of b, later write}.
+set ::mm_aw_missing {
+    hash   {HDEL KEY f}   {HDEL KEY g}   {HSET KEY z 1}
+    hexp   {HPEXPIREAT KEY 9999999999999 FIELDS 1 f} {HPEXPIREAT KEY 9999999999999 FIELDS 1 g} {HSET KEY z 1}
+    set    {SREM KEY f}   {SREM KEY g}   {SADD KEY z}
+    seen   {MVCCSREM KEY f 100:z} {MVCCSREM KEY g 100:z} {SADD KEY z}
+    zset   {ZREM KEY f}   {ZREM KEY g}   {ZADD KEY 1 z}
+    stream {XDEL KEY 1-1} {XDEL KEY 2-1} {XADD KEY 5-1 z 1}
+    list   {LPOP KEY}     {RPOP KEY}     {RPUSH KEY z}
+    ttl    {PEXPIREAT KEY 9999999999999} {PERSIST KEY} {SET KEY z}
+    mixed  {HDEL KEY f}   {PEXPIREAT KEY 9999999999999} {HSET KEY z 1}
+}
+
+# After the merge both nodes have the same clocks and digests, there is no divergence, and a later write that is newer than
+# both writes, or between them, gives the same data. evict 1: the nodes lost a key without a delete before. A missing key
+# can then be a lost one, so its clock is no delete (tombstone 0) on both nodes.
+foreach mode {lww add-wins} {
+foreach evict {0 1} {
+start_multiple_servers 2 [mm_aw_options mm-set-conflict $mode mm-divergence-repair no mm-divergence-confirm-time 2 repl-ping-replica-period 1] {
+    test "MM $mode: a merge gives the same clocks to a key that is missing on both nodes and got different writes, earlier eviction $evict" {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        set pa [mm_aw_peer -1]
+        set pb [mm_aw_peer 0]
+        foreach n [list $A $B] {
+            $n select 9
+            $n debug mm-gc-pause 1
+            if {$evict} {
+                $n set lost 1
+                $n eval {server.set_repl(server.REPL_NONE); server.call('del', 'lost')} 0
+            }
+        }
+        foreach {name wc wb later} $::mm_aw_missing {
+            foreach at {newer between} {
+                mm_aw_apply $pa $name:$at [list [list c 1 300 {*}$wc]]
+                mm_aw_apply $pb $name:$at [list [list b 1 310 {*}$wb]]
+            }
+        }
+        $A replicaof [srv 0 host] [srv 0 port]
+        $B replicaof [srv -1 host] [srv -1 port]
+        mm_aw_wait_link $A
+        mm_aw_wait_link $B
+        mm_aw_wait_equal $A $B
+        after 4000
+        foreach n [list $A $B] {
+            assert_equal 0 [status $n mm_divergence_detected]
+            assert_equal OK [$n debug mm-digest-check]
+        }
+        foreach {name wc wb later} $::mm_aw_missing {
+            set ia [$A multimaster keyinfo $name:newer]
+            set ib [$B multimaster keyinfo $name:newer]
+            foreach f {exists clock ttl_clock reset_clock partial_clock tombstone} {
+                assert_equal "$name $f [dict get $ia $f]" "$name $f [dict get $ib $f]"
+            }
+            assert_equal "$name 310 [expr {!$evict}]" "$name [dict get $ia clock] [dict get $ia tombstone]"
+        }
+        foreach {name wc wb later} $::mm_aw_missing {
+            foreach {at clock} {newer 400 between 305} {
+                foreach p [list $pa $pb] {
+                    incr ::mm_aw_base -100
+                    mm_aw_apply $p $name:$at [list [list d 50 $clock {*}$later]]
+                }
+                incr ::mm_aw_base 100
+                assert_equal "$name:$at [$A debug digest-value $name:$at] [$A pexpiretime $name:$at]" "$name:$at [$B debug digest-value $name:$at] [$B pexpiretime $name:$at]"
+            }
+        }
+        $pa close
+        $pb close
+    }
+}
+}
+}

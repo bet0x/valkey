@@ -13886,6 +13886,7 @@ void replicationMVCCMergeKeyEnd(void) {
 static unsigned long mvcc_merge_tomb_deleted, mvcc_merge_old_deletes;
 static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts);
+static int mvccMergePartialMissing(int dbid, robj *keyobj, sds mvcc_key, uint64_t ts, uint64_t since);
 
 /* The step of one peer key clock (mvcc_key, *clockp) after the load of its key, or after the load for a key that the
  * peer RDB has no value of. A peer key clock that is newer than the local clock (with the tie-break), without a loaded
@@ -13912,7 +13913,8 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
         decrRefCount(keyobj);
         return;
     }
-    if (mvccMergePeerKeyClockNewer((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
+    int newer = mvccMergePeerKeyClockNewer((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+    if (newer) {
         sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
         if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
             mvcc_merge_tomb_deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
@@ -13927,7 +13929,8 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
         int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
         mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
     }
-    mvccMergePartialDeleted(mvcc_key, *clockp);
+    uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
+    if (!(newer && mvccMergePartialMissing((int)dbid, keyobj, mvcc_key, *clockp, since)) && (since == 0 || *clockp > since)) mvccMergePartialDeleted(mvcc_key, *clockp);
     decrRefCount(keyobj);
 }
 
@@ -16450,10 +16453,12 @@ static void mmMissingUpTo(uint64_t clock);
 /* A write of a peer with clock ts (EXPIRE, PERSIST, HDEL, SREM, LTRIM and so on) changed nothing here. Such a write does
  * not make a key, so the peer has each of its keys that is missing here. If this node has no tombstone of the key, it
  * lost the key without a delete: the write raises the clock of the key on the peer, but the missing key still proves no
- * delete. A stamp of the write (mvccStampCommandKeys()) gives the missing key the same clock, which then is no delete
+ * delete. Only on a node that ever lost a key (mvcc_removed_clock): else the remove of an element came before its add, and
+ * the peer can have no key too. A stamp of the write (mvccStampCommandKeys()) gives the missing key the same clock, which then is no delete
  * too (mvccPartialGet()). */
 static void mvccNoteWriteOfMissing(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (!server.active_replica || !server.multi_master || ts == 0 || dbid < 0 || mvccIsKeyDeleteCommand(cmd)) return;
+    if (mvcc_removed_clock == 0) return;
     getKeysResult keys;
     initGetKeysResult(&keys);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &keys);
@@ -23791,15 +23796,26 @@ static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts) {
     if (since && since <= ts && !(mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key))) mvccPartialSet(mvcc_key, 0);
 }
 
+/* The merge took the newer peer key clock ts of a key that is missing on both nodes. If the peer lost the key without a
+ * delete (since, mvccPartialGet()), this clock is no delete here too: another node can have the key. Return 1 if so. */
+static int mvccMergePartialMissing(int dbid, robj *keyobj, sds mvcc_key, uint64_t ts, uint64_t since) {
+    if (since == 0 || ts > since || dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) != NULL) return 0;
+    if (since > mvccPartialGet(mvcc_key)) mvccPartialSet(mvcc_key, since);
+    if (since > mvcc_removed_clock) mvcc_removed_clock = since;
+    return 1;
+}
+
 /* Return 1 if the peer key clock ts of a key is no delete: the peer removed the key without a delete (mvccPartialGet()),
  * or made it again after that, and the load compared its value. The element clocks that the peer still has are deletes of
  * elements: a local collection then merges with them as with an empty peer collection. A key with a list state on the peer
- * keeps the rules of the list merge. Without that state the peer knows nothing of the list. */
+ * keeps the rules of the list merge. Without that state the peer knows nothing of the list. A key that is missing on both
+ * nodes merges its clocks as a deleted key, so both nodes have the same clocks (mvccMergePartialMissing()). */
 static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
     if (since == 0 || ts > since || mvccFindPeerList(rsi, mvcc_key) != NULL) return 0;
     if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 1;
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (local == NULL) return 0;
     if (mvccIsCollection(local) && mvccFindPeerKeyElems(rsi, mvcc_key) != NULL) mvccMergeCollectionAtTombstone(dbid, keyobj, rsi, mvcc_key, ts);
     return 1;
 }
