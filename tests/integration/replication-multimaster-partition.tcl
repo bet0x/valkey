@@ -73,6 +73,29 @@ start_server [list overrides $mm_part_overrides] {
         mm_net_assert_via_proxy $net
     }
 
+    # Without the source address in the config file, the restarted node merges from its peer about 100 ms after its start.
+    test {MM partition: a node that restarts during a cut stays cut off, and gets the writes after the heal} {
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {down} && [status $nodeB master_link_status] eq {down}
+        } else {
+            fail "the links did not go down"
+        }
+        $nodeA set mm:part:restart:a v
+        $nodeB set mm:part:restart:b v
+        $nodeB save
+        restart_server 0 true false 1 nosave
+        set nodeB [srv 0 client]
+        mm_net_assert_cut $net 0 1 3000
+        assert_equal {down 1 0} [list [status $nodeB master_link_status] [$nodeB exists mm:part:restart:b] [$nodeB exists mm:part:restart:a]]
+        assert_equal {down 0} [list [status $nodeA master_link_status] [$nodeA exists mm:part:restart:b]]
+        mm_net_heal $net
+        wait_for_condition 200 100 {[$nodeB exists mm:part:restart:a] && [$nodeA exists mm:part:restart:b]} else {fail "the writes did not come after the heal"}
+        wait_for_digest_match [list $nodeA $nodeB]
+        wait_for_condition 100 100 {[mm_net_links $net 0 1] > 0 && [mm_net_links $net 1 0] > 0} else {fail "a node does not use its source address"}
+        mm_net_assert_via_proxy [list [lindex $net 0] [dict replace [lindex $net 1] client $nodeB]]
+    }
+
     mm_net_stop $net
 }
 }

@@ -57,10 +57,25 @@ proc mm_net_proxy {level} {
                 proxy_port $proxy_port control_port $control_port pid $pid]
 }
 
+# Put the network configs (a list of names and values) in the config file of a server, in place of the old ones. A CONFIG
+# SET alone is lost at a restart: the node then connects from another address before a test can set it again, and no cut
+# stops it. Without configs, only remove the old ones.
+proc mm_net_config_file {file configs} {
+    set fd [open $file r]
+    set lines [split [string trimright [read $fd] "\n"] "\n"]
+    close $fd
+    set lines [lsearch -all -inline -not -regexp $lines {^(bind-source-addr|replica-announce-ip|replica-announce-port) }]
+    foreach {name value} $configs {lappend lines "$name $value"}
+    set fd [open $file w]
+    puts $fd [join $lines "\n"]
+    close $fd
+}
+
 # Put a proxy in front of each server at the levels (for example {-2 -1 0}) and send all links between them through the proxies:
 # - node i connects from the source address 127.0.0.<i+2> (bind-source-addr), so that a proxy can cut the links of some nodes only
 # - node i announces 127.0.0.1 and the port of its proxy (replica-announce-ip, replica-announce-port), so that a sync that a node asks for also goes through the proxy
-# Return a list with one dict for each node: level, client, host, port, src, proxy_port, control_port, pid.
+# The configs are also in the config file, so a node that restarts stays behind the proxies and in its cuts.
+# Return a list with one dict for each node: level, client, host, port, src, config_file, proxy_port, control_port, pid.
 # Connect the nodes with the addresses of mm_net_addr. The test client connects to the servers directly.
 proc mm_net_setup {levels} {
     set net {}
@@ -69,10 +84,11 @@ proc mm_net_setup {levels} {
         set node [mm_net_proxy $level]
         set src 127.0.0.[expr {$i + 2}]
         set r [dict get $node client]
-        $r config set bind-source-addr $src
-        $r config set replica-announce-ip 127.0.0.1
-        $r config set replica-announce-port [dict get $node proxy_port]
-        lappend net [dict replace $node src $src]
+        set configs [list bind-source-addr $src replica-announce-ip 127.0.0.1 replica-announce-port [dict get $node proxy_port]]
+        foreach {name value} $configs {$r config set $name $value}
+        set file [srv $level config_file]
+        mm_net_config_file $file $configs
+        lappend net [dict replace $node src $src config_file $file]
         incr i
     }
     return $net
@@ -113,6 +129,22 @@ proc mm_net_links {net i j} {
     return 0
 }
 
+# Fail if a link between node i and node j opens in the next ms milliseconds, or a link from an address that no node of the
+# network has (a node that lost its source address, so that no cut stops it).
+proc mm_net_assert_cut {net i j ms} {
+    set known [lmap node $net {dict get $node src}]
+    set end [expr {[clock milliseconds] + $ms}]
+    while {[clock milliseconds] < $end} {
+        foreach {to from} [list $i $j $j $i] {
+            foreach entry [mm_net_control [lindex $net $to] conns] {
+                lassign [split $entry =] ip n
+                if {$ip eq [lindex $known $from] || $ip ni $known} {fail "a link from $ip to node $to is open during the cut"}
+            }
+        }
+        after 20
+    }
+}
+
 # Fail if a node has a replication link (its primary, a configured upstream or a replica) that does not go through a proxy of the network.
 # A one-time sync of a merge has no port in INFO: wait for its end first.
 proc mm_net_assert_via_proxy {net} {
@@ -141,6 +173,7 @@ proc mm_net_assert_via_proxy {net} {
 proc mm_net_stop {net} {
     foreach node $net {
         catch {exec kill [dict get $node pid]}
+        catch {mm_net_config_file [dict get $node config_file] {}}
         set r [dict get $node client]
         catch {$r config set bind-source-addr ""}
         catch {$r config set replica-announce-ip ""}

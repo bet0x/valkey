@@ -3041,6 +3041,7 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             restart_server -1 true false
             set A [srv -1 client]
             set nodes [list $A $P]
+            mm_net_assert_cut $net 0 1 1000
             assert_equal 0 [mma_count $A lost:*]
         }
         foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
