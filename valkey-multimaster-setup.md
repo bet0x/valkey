@@ -1753,13 +1753,24 @@ The clocks of evicted keys also have a limit of their own, with no config: 5 per
 `noeviction`. Above it, the oldest ones go first. The clocks of deleted keys never go for this limit. What to know:
 
 - The clocks of the last 2 seconds stay. A node that evicts very many keys in 2 seconds can be above the limit in that time.
-- For each hash slot (one for all keys without cluster mode), the node keeps the newest time of a clock that went. It
-  refuses a late write that is not newer than this time, for a key that it does not have and that has no clock: the key
-  stays a cache miss, and never gets an old value or a part of a value. The write goes to the other nodes as before. A
-  late write of a key that this node never had is refused too, if it is older than that time.
-- A merge can bring such a key back with the value of the other node, which can be older than the evicted value.
-- INFO multimaster: `mm_evicted_clocks_memory` (an estimate of the bytes in use), `mm_evicted_clocks_removed` and
-  `mm_evicted_late_refused`.
+- For each hash slot (`CLUSTER KEYSLOT`, also without cluster mode), the node keeps the newest time of a clock that went.
+  It refuses a late write that is not newer than this time, for a key that it does not have and that has no clock: the
+  key stays a cache miss, and never gets an old value or a part of a value. The write goes to the other nodes as before.
+- The node cannot know if it ever had such a key. Example with an `allkeys-*` policy: node P is cut off for 1 hour and gets
+  `SET new:1 x`, and node A evicts keys in that hour. When P is back, `new:1` can stay missing on A, if A removed a newer
+  clock in the slot of the key. For a cache this is a miss, as after an eviction. A new write of the key on a node brings
+  it back, or a merge of all keys. The repair of a divergence is such a merge, but it does not start while the pair has
+  `digest=evicting`.
+- With a `volatile-*` policy a key without a TTL never goes, so it must not stay missing. The same is true for each key with
+  `noeviction` or `maxmemory 0`. When such a late write was refused, the node gets all keys of the peer with one merge, also
+  with `mm-divergence-repair no`. The merge starts when the peer has all older writes, so it brings no old value. While a
+  third node is down, that is at the first moment when the two nodes have the same frames. The time to the next merge
+  of this kind is at least 60 seconds, and longer each time (at most 64 minutes). After a restart, a node that removed such
+  clocks before does one merge from each peer.
+- Another merge (lost frames, a first contact) can bring such a key back with the value of the other node, which can be
+  older than the evicted value.
+- INFO multimaster: `mm_evicted_clocks_memory` (an estimate of the bytes in use), `mm_evicted_clocks_removed`,
+  `mm_evicted_late_refused`, and `mm_evicted_late_merges` (the merges for keys that this node does not evict).
 - In a slot migration, only a target with this feature gets the times. An older target can take such a late write.
 
 The clocks of deleted keys can stay longer than `mvcc-tombstone-max-age`: until each peer that can lack the delete is back

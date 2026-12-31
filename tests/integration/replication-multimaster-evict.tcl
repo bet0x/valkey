@@ -668,6 +668,64 @@ foreach aof {no yes} {
     }
 }
 
+# With a volatile policy a key without a TTL never goes. The late write of such a key in the slot of an evicted key is refused
+# too, because the node cannot know if it had a newer value. When the peer has all writes, one merge brings the key.
+start_server [list tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes}] {
+start_server [list overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes}] {
+    test {MM evict: late writes of keys without a TTL arrive on a node with a volatile policy, in the slots of evicted keys} {
+        set A [srv -1 client]
+        set P [srv 0 client]
+        mme_link $A $P
+        $A set stay 1
+        wait_for_condition 100 100 {[mme_same $A $P] && [$P exists stay]} else {fail "no convergence"}
+        foreach {n pass} [list $A a $P p] {
+            $n config set requirepass $pass
+            $n auth $pass
+            $n client kill type normal skipme yes
+            $n client kill type primary
+            $n client kill type replica
+        }
+        wait_for_condition 100 100 {[status $A mm_peers_connected] == 0 && [status $P mm_peers_connected] == 0} else {fail "a link is up"}
+        $P set {{a}both} old
+        $P set {{a}plain} v
+        $P incrby {{b}num} 5
+        $P rpush {{b}list} x y
+        after 5
+        $A set {{a}both} new ex 1000
+        $A set {{b}cache} 1 ex 1000
+        $A config set maxmemory-policy volatile-lru
+        $A config set maxmemory 1
+        wait_for_condition 100 100 {[$A keys *] eq {stay} && [status $A mm_evicted_clocks_removed] == 2} else {
+            fail "A has [$A keys *], [status $A mm_evicted_clocks_removed] clocks removed"
+        }
+        # The node stays full: the convergence check sees a node that evicts, and starts no repair.
+        foreach n [list $A $P] {$n config set requirepass ""}
+        wait_for_condition 300 100 {[$P get {{a}both}] eq {new} && [status $A mm_evicted_late_refused] >= 4} else {
+            fail "P has [$P get {{a}both}], A refused [status $A mm_evicted_late_refused]"
+        }
+        wait_for_condition 400 100 {[$A get {{a}plain}] eq {v} && [$A get {{b}num}] == 5 && [$A lrange {{b}list} 0 -1] eq {x y} && [$A get {{a}both}] ne {old}} else {
+            fail "A has [$A keys *], both [$A get {{a}both}], status [status $A mm_status], evicting [status $A mm_evicting_origins]"
+        }
+        assert_equal 1 [status $A mm_evicted_late_merges]
+        after 3000
+        assert_equal {v 5 1} [$A mget {{a}plain} {{b}num} stay]
+        assert_not_equal old [$A get {{a}both}]
+        assert_equal 1 [status $A mm_evicted_late_merges]
+
+        # After a restart the node does not know if it waits for such a merge. It has the floors, and does one merge from each peer.
+        $A save
+        restart_server -1 true false
+        set A [srv -1 client]
+        wait_for_condition 300 100 {[status $A mm_evicted_late_merges] == 1 && [status $A mm_repair_queue] == 0} else {
+            fail "[status $A mm_evicted_late_merges] merges, [status $A mm_repair_queue] in the queue, mesh closed [status $A mm_mesh_closed], [status $A mm_origin_0]"
+        }
+        after 2000
+        assert_equal 1 [status $A mm_evicted_late_merges]
+        assert_equal {v 5 1} [$A mget {{a}plain} {{b}num} stay]
+    }
+}
+}
+
 # The memory of the tombstone counters is part of the memory of an eviction. It must be small: performEvictions() goes on
 # until the evictions free more memory than they use.
 start_server [list tags {"repl external:skip"} overrides $mme_overrides] {

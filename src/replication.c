@@ -5985,6 +5985,7 @@ typedef struct mmOriginProgress {
     long long direct_ms;
     int digest_state;
     uint64_t peer_applied;
+    uint64_t same_clock; /* The clock of this node when the origin last had the same frames of each origin. */
     uint64_t peer_digest;
     int peer_repair;
     uint64_t peer_gc_clock;
@@ -7887,6 +7888,7 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
         mmDigestNotCompared(origin, p);
         return 0;
     }
+    p->same_clock = server.mvcc_clock;
     if (p->peer_digest == digest) {
         p->match_seq = ++mm_digest_match_seq;
         mmDigestEqual(origin, p, &p->digest_state);
@@ -16250,6 +16252,7 @@ static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
  * The oldest bucket also has all older ones. total: their sum. cutoff: the states below it go. above: the bytes of the states
  * that are not below it. pass: the cutoff of the scan that runs, 0: none. done: the cutoff of the last full scan. kept: the
  * bytes below it that this scan left: these keys have a value again, or clocks of deleted elements.
+ * asks: the origins with a refused write that this node cannot evict (mvccEvictedAsk()). load_ask: the floors come from a file.
  * floors: the clock of the newest removed state by slot, NULL: none. dirty: the slots whose floor the plain replicas do not
  * have. */
 /* The limits never pass the state of the last 2 seconds: the frames of a healthy link are in flight. */
@@ -16275,7 +16278,18 @@ static struct {
     unsigned long long removed;
     unsigned long long refused;
     long long logged;
+    dict *asks;
+    int load_ask;
+    unsigned long long merges;
 } mvcc_evicted;
+
+/* A merge of all keys that this node needs from an origin, if ask is 1. next: the time of the next merge at the earliest,
+ * wait: the seconds between two merges. */
+typedef struct mvccEvictedAskEntry {
+    int ask;
+    time_t next;
+    int wait;
+} mvccEvictedAskEntry;
 
 /* The bytes of the state, the key clock and the names of the key mk. */
 static size_t mvccEvictedCost(sds mk) {
@@ -16319,8 +16333,8 @@ static unsigned long long mvccEvictedBytes(void) {
 }
 
 static sds mvccEvictedInfo(sds info) {
-    return sdscatprintf(info, "mm_evicted_clocks_memory:%llu\r\nmm_evicted_clocks_removed:%llu\r\nmm_evicted_late_refused:%llu\r\n",
-                        mvccEvictedBytes(), mvcc_evicted.removed, mvcc_evicted.refused);
+    return sdscatprintf(info, "mm_evicted_clocks_memory:%llu\r\nmm_evicted_clocks_removed:%llu\r\nmm_evicted_late_refused:%llu\r\nmm_evicted_late_merges:%llu\r\n",
+                        mvccEvictedBytes(), mvcc_evicted.removed, mvcc_evicted.refused, mvcc_evicted.merges);
 }
 
 /* Raise the floor of a slot to clock. feed: the plain replicas need it too. */
@@ -16372,6 +16386,7 @@ static int mvccEvictedFloorsDecode(const char *p, size_t len) {
         if (ntohs(slot_be) >= CLUSTER_SLOTS || ntohu64(clock_be) > MVCC_CLOCK_MAX) return 0;
         mvccEvictedFloorRaise(ntohs(slot_be), ntohu64(clock_be), 0);
     }
+    mvcc_evicted.load_ask = 1;
     return 1;
 }
 
@@ -16386,6 +16401,105 @@ static int mvccEvictedGone(int dbid, robj *keyobj, uint64_t ts) {
         return 0;
     sds mk = mvccLookupKey(dbid, keyobj);
     return mvccPartialGet(mk) == 0 && !mmOpsHasState(mk, sdslen(mk)) && !mmListHasState(mk, sdslen(mk));
+}
+
+/* Return 1 if this node can evict a key with a TTL (ttl) or without one. */
+static int mvccEvictedCan(int ttl) {
+    if (!server.maxmemory || server.maxmemory_policy == MAXMEMORY_NO_EVICTION) return 0;
+    return ttl || (server.maxmemory_policy & MAXMEMORY_FLAG_ALLKEYS);
+}
+
+/* This node refused a write of origin (mvccEvictedRefuses()) that it cannot evict, so the key must not stay missing. It is not
+ * known if the write is older than the value that this node evicted. So the key comes with a merge of all keys of the origin,
+ * when the origin has each write up to the floors (mvccEvictedAskCron()). */
+static void mvccEvictedAsk(const char *origin) {
+    static dictType type = {
+        .entryGetKey = dictEntryGetKey,
+        .hashFunction = dictSdsCaseHash,
+        .keyCompare = dictSdsKeyCaseCompare,
+        .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+    };
+    if (mvcc_evicted.asks == NULL) mvcc_evicted.asks = dictCreate(&type);
+    sds id = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    dictEntry *de = dictFind(mvcc_evicted.asks, id);
+    mvccEvictedAskEntry *a = de ? dictGetVal(de) : NULL;
+    if (a == NULL) {
+        a = zcalloc(sizeof(*a));
+        dictAdd(mvcc_evicted.asks, sdsdup(id), a);
+    }
+    sdsfree(id);
+    a->ask = 1;
+}
+
+static uint64_t mvccEvictedFloorMax(void) {
+    uint64_t max = 0;
+    for (int slot = 0; mvcc_evicted.floors && slot < CLUSTER_SLOTS; slot++)
+        if (mvcc_evicted.floors[slot] > max) max = mvcc_evicted.floors[slot];
+    return max;
+}
+
+/* The upstream for the merge of all keys of origin, if it has each write up to floor (safe: the clock that all nodes passed): the
+ * origin, or for an origin without a link of this node to it, another node that relays its frames. NULL: none now. */
+static valkeyUpstreamRuntime *mvccEvictedAskPeer(sds origin, uint64_t floor, uint64_t safe) {
+    valkeyUpstreamRuntime *own = mmUpstreamRuntimeOfOrigin(origin);
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->host == NULL || runtime->peer_origin_id == NULL || (own && runtime != own)) continue;
+        mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
+        if (p && (safe >= floor || p->same_clock >= floor)) return runtime;
+    }
+    return NULL;
+}
+
+#define MVCC_EVICTED_ASK_WAIT 60
+#define MVCC_EVICTED_ASK_WAIT_MAX 3840
+
+/* Each second: queue the merge of all keys of an origin with a refused write that must not stay missing (mvccEvictedAsk()). It
+ * starts only when the origin has each write up to the newest floor: it had the same frames as this node after that clock
+ * (same_clock), or all nodes of the mesh passed it (mmOriginProgressSafeClock()). Then no value of it is older than the value
+ * that this node evicted. A value without a TTL that is older would stay for ever.
+ * A node that starts with floors does not know if it refused such a write before: it asks each origin one time.
+ * On a link that is always late there can be new refused writes after each merge: the time between two merges of an origin
+ * then gets two times longer each time, up to MVCC_EVICTED_ASK_WAIT_MAX seconds. */
+static void mvccEvictedAskCron(void) {
+    if ((!mvcc_evicted.load_ask && (mvcc_evicted.asks == NULL || dictSize(mvcc_evicted.asks) == 0)) || mvccEvictedCan(0) ||
+        server.loading || server.mm_origin_progress == NULL || server.upstream_runtime == NULL || (server.primary_host && mmClusterProto()))
+        return;
+    uint64_t safe = mmOriginProgressSafeClock(), max = mvccEvictedFloorMax();
+    dictIterator *di;
+    dictEntry *de;
+    if (mvcc_evicted.load_ask) {
+        if (max && safe < max) return;
+        di = dictGetIterator(server.mm_origin_progress);
+        while (max && (de = dictNext(di)) != NULL)
+            if (sdslen(dictGetKey(de)) == CONFIG_RUN_ID_SIZE && ((mmOriginProgress *)dictGetVal(de))->direct) mvccEvictedAsk(dictGetKey(de));
+        dictReleaseIterator(di);
+        mvcc_evicted.load_ask = 0;
+        if (mvcc_evicted.asks == NULL) return;
+    }
+    di = dictGetSafeIterator(mvcc_evicted.asks);
+    while ((de = dictNext(di)) != NULL) {
+        mvccEvictedAskEntry *a = dictGetVal(de);
+        sds origin = dictGetKey(de);
+        if (a->ask == 0) {
+            if (server.unixtime >= a->next + a->wait) dictDelete(mvcc_evicted.asks, origin);
+            continue;
+        }
+        valkeyUpstreamRuntime *runtime = server.unixtime < a->next ? NULL : mvccEvictedAskPeer(origin, max, safe);
+        if (runtime == NULL) continue;
+        serverLog(LL_NOTICE, "Multi-master: this node refused late writes of %s:%d for keys that it does not have, because it removed the clocks of evicted keys, and it does not evict such keys. A merge of all keys brings them.",
+                  runtime->host, runtime->port);
+        mmRepairRequestAdd(runtime->host, runtime->port, runtime->peer_origin_id, 1, MM_ASK_NONE);
+        mvcc_evicted.merges++;
+        a->ask = 0;
+        a->wait = a->wait ? a->wait * 2 : MVCC_EVICTED_ASK_WAIT;
+        if (a->wait > MVCC_EVICTED_ASK_WAIT_MAX) a->wait = MVCC_EVICTED_ASK_WAIT_MAX;
+        a->next = server.unixtime + a->wait;
+    }
+    dictReleaseIterator(di);
 }
 
 /* Set the clock since which a key has all writes (0: the key is complete). A new clock ends the hold of the key. */
@@ -16428,6 +16542,8 @@ static void mvccPartialClear(void) {
     mvcc_evicted.total = mvcc_evicted.above = mvcc_evicted.kept = 0;
     mvcc_evicted.cutoff = mvcc_evicted.pass = mvcc_evicted.done = 0;
     mvccEvictedFloorsClear(UINT64_MAX, NULL);
+    if (mvcc_evicted.asks) dictEmpty(mvcc_evicted.asks, NULL);
+    mvcc_evicted.load_ask = 0;
 }
 
 dict *replicationMMPartialTable(void) {
@@ -20201,6 +20317,7 @@ void replicationMVCCGcCron(void) {
     if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
     int count_only = server.debug_mm_gc_pause || paused;
     if (!count_only) mmLatencyRun("mm-gc-evicted", mvccEvictedTrim(0, ustime() + budget));
+    run_with_period(1000) mvccEvictedAskCron();
     if (!mvcc_gc.active) {
         if (!count_only) mvccGcFeedReplicas();
         return;
@@ -41510,11 +41627,24 @@ static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **ar
     return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
 }
 
+/* Return 1 if the write gives its keys a TTL. */
+static int mvccEvictedSetsTtl(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd->proc == setexCommand || cmd->proc == psetexCommand) return 1;
+    if (cmd->proc != setCommand) return 0;
+    for (int i = 3; i + 1 < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        const char *opt = objectGetVal(argv[i]);
+        if (!strcasecmp(opt, "ex") || !strcasecmp(opt, "px") || !strcasecmp(opt, "exat") || !strcasecmp(opt, "pxat")) return 1;
+    }
+    return 0;
+}
+
 /* Return 1 if a write of a peer with clock ts is only for keys that this node does not have, and whose clocks went for the
  * limit (mvccEvictedGone()): it is refused, also a partial write, which would make a key with only a part of its data. An MSET
  * or MSETEX with other keys too goes on without these keys (*out, NULL: no change). Deletes, flushes, functions and the
- * payloads with a frame of their own inside go on. The missing key counts as an eviction: the digest of the peer is different. */
-static int mvccEvictedRefuses(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, robj ***out, int *out_argc) {
+ * payloads with a frame of their own inside go on. If this node can evict the key, the missing key counts as an eviction: the
+ * digest of the peer is different. Else a merge brings the key later (mvccEvictedAsk()). tie_break starts with the origin. */
+static int mvccEvictedRefuses(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, robj ***out, int *out_argc) {
     *out = NULL;
     if (mvcc_evicted.floors == NULL || ts == 0 || dbid < 0 || mvccIsFlushCommand(cmd) || mvccIsKeyDeleteCommand(cmd) || mmFuncIsPayload(cmd) ||
         cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand || cmd->proc == smoveCommand || streamIsGroupCommand(argv, argc))
@@ -41543,7 +41673,10 @@ static int mvccEvictedRefuses(struct serverCommand *cmd, robj **argv, int argc, 
     if (gone && (gone == written || mset)) {
         mvcc_evicted.refused++;
         replicationMMKeyMissingNote();
-        replicationMMNoteEviction();
+        if (mvccEvictedCan(mvccEvictedSetsTtl(cmd, argv, argc)))
+            replicationMMNoteEviction();
+        else if (strlen(tie_break) > CONFIG_RUN_ID_SIZE)
+            mvccEvictedAsk(tie_break);
     }
     if (mset && gone && gone < written) {
         while (end < argc) left[nleft++] = argv[end++];
@@ -41571,7 +41704,7 @@ static int mvccEvictedRefuses(struct serverCommand *cmd, robj **argv, int argc, 
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     robj **left = NULL;
     int nleft = 0;
-    if (c && mvccEvictedRefuses(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, &left, &nleft)) return RREPLAY_APPLY_STALE;
+    if (c && mvccEvictedRefuses(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &left, &nleft)) return RREPLAY_APPLY_STALE;
     if (left) {
         int r = rreplayApplyPayload(c, payload_cmd, left, nleft, dbid, mvcc_ts, replay_tie_break);
         freeOwnedArgvVector(left, nleft);
