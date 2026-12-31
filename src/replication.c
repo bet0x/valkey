@@ -36581,6 +36581,7 @@ typedef struct mmMergeSession {
     mmMergeState state;
     int replies;
     int cover_sent; /* Standalone: REPLCONF mm-merge-cover went last before SYNC; an error reply to it is not a failure. */
+    int answered;   /* The peer sent a reply. */
     int refused;    /* The peer replied with an error before the RDB: it does not serve merge sessions (an older version). */
     sds rbuf;
     char *tmpfile;
@@ -36640,8 +36641,9 @@ static void mmMergeSessionFree(void) {
 
 /* The session failed. The request stays in the repair queue: the cron starts a new session later (mmFirstContactMergeCron(),
  * 5 seconds after the start of the failed one). A peer that cannot be reached gets a new session later: a primary
- * switch to it does not help. Standalone, the peer is an upstream of this node, and the session failed after its
- * connection (any request: first contact, lost frames, step 1 of a restart repair, a hole, a reject, a merge push, a
+ * switch to it does not help, and the way back to the old primary can be a full sync. That is also a peer that did not
+ * reply: a proxy in front of a node that is down accepts the connection and closes it. Standalone, the peer is an
+ * upstream of this node, and the session failed after a reply of the peer (any request: first contact, lost frames, step 1 of a restart repair, a hole, a reject, a merge push, a
  * divergence repair):
  * - the peer refused the session (an error reply before the RDB: an older version that does not serve merge sessions):
  *   the request becomes a full sync with merge from the peer (a primary switch, mmRepairCron()), the path before merge
@@ -36655,7 +36657,7 @@ static void mmMergeSessionFail(const char *err) {
     serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
               mmMergeStateName(mm_merge->state), err);
     mm_cluster_merge_failures++;
-    if (!mmClusterProto() && mm_merge->state != MM_MERGE_CONNECTING && server.active_replica && server.multi_master &&
+    if (!mmClusterProto() && mm_merge->answered && server.active_replica && server.multi_master &&
         mm_repair_queue && findConfiguredUpstreamNode(mm_merge->host, mm_merge->port) &&
         !mmClockAheadPeerWaits(mm_merge->host, mm_merge->port)) {
         listIter li;
@@ -36744,6 +36746,7 @@ static int mmMergeSessionPayload(const char *buf, size_t len) {
  * Return C_ERR if the session failed. */
 static int mmMergeSessionLine(const char *line, size_t len) {
     mmMergeSession *s = mm_merge;
+    if (len > 0) s->answered = 1;
     if (len > 0 && line[0] == '-' && s->cover_sent && s->replies == 1) {
         serverLog(LL_NOTICE, "MM merge from peer %s:%d: the peer does not filter the RDB by the data covers of this node: %.*s",
                   s->host, s->port, (int)(len - 1), line + 1);

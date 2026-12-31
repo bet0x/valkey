@@ -1627,6 +1627,33 @@ mma_mesh 2 {mm-divergence-repair no} {
     }
 }
 
+# P lost frames for A and can reach A, but A cannot reach P: the proxy of P accepts the connection and closes it, as a proxy in
+# front of a node that is down. The merge sessions from P fail without a reply. A stays with its primary C: a change of its primary to P
+# would fail too, and the way back to C would be a full sync, again and again.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test "MM away: a node keeps its primary while the merge sessions from another peer get no reply" {
+        lassign $nodes A
+        $A set base 1
+        mma_wait_settled $nodes
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A has no primary"}
+        lassign [expr {[status $A master_port] == [lindex [mm_net_addr $net 2] 1] ? {2 1} : {1 2}}] c p
+        set C [lindex $nodes $c]
+        set P [lindex $nodes $p]
+        mm_net_cut $net $p [list 0 $c] reject
+        wait_for_condition 100 100 {[status $P mm_peers_connected] == 0} else {fail "a link of P is up"}
+        for {set i 0} {$i < 30} {incr i} {$P set p:$i $i}
+        set full [status $C sync_full]
+        mm_net_control [lindex $net 0] "heal [dict get [lindex $net $p] src]"
+        set level [expr {1 - $size}]
+        wait_for_condition 400 100 {[count_log_message $level "failed (handshake)"] >= 5 || [count_log_message $level "Changing the primary to peer"]} else {fail "[count_log_message $level "failed (handshake)"] sessions failed"}
+        assert_equal 0 [count_log_message $level "Changing the primary to peer"]
+        assert_equal [list 0 $full up] [list [status $A mm_session_fallbacks] [status $C sync_full] [status $A master_link_status]]
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists p:0] && [$C exists p:0] && [mma_equal $nodes]} else {fail "no convergence"}
+        assert_equal 30 [llength [$A keys p:*]]
+    }
+}
+
 # C and P are together, and P relays the overwrites of A to C, so C has the exact value. A puts the keys on hold in its merge
 # with P, and P never gets the clock of that hold (no heartbeats of A). A gets RDBs with all keys (mm-merge-cover-off).
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
