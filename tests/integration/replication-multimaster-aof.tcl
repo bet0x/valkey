@@ -1517,6 +1517,29 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes acti
     }
 }
 
+# A plain replica of a version before this one wrote the remove of an element twice: the command, then the record of its primary.
+# propagation-error-behavior is panic in the tests: before, the node did not start with such an AOF.
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes}} {
+    test {MM AOF: a plain replica loads an AOF of an older version that has the records of removed elements} {
+        waitForBgrewriteaof r
+        set aof_dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]
+        set manifest [file join $aof_dir "[lindex [r config get appendfilename] 1].manifest"]
+        set fd [open [file join $aof_dir [get_last_incr_aof_name $manifest]] w]
+        puts -nonewline $fd [formatCommand select 0]
+        puts -nonewline $fd [formatCommand sadd s a b c]
+        puts -nonewline $fd [formatCommand multi]
+        puts -nonewline $fd [formatCommand srem s a]
+        puts -nonewline $fd [formatCommand mvccstate ELEMREM 0 srem s a]
+        puts -nonewline $fd [formatCommand exec]
+        puts -nonewline $fd [formatCommand sadd s d]
+        close $fd
+        r debug loadaof
+        r select 0
+        assert_equal {b c d} [lsort [r smembers s]]
+        assert_equal 0 [status r unexpected_error_replies]
+    }
+}
+
 # A GC mark names its origin by an index in a table with 63 origins. The marks of removed nodes fill it here (their
 # lines come from an AOF). When the keys of these marks are gone, a new origin gets an index.
 start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no appendonly yes save {} aof-use-rdb-preamble no}} {

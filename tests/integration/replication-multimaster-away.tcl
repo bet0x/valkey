@@ -438,7 +438,7 @@ proc mma_elem_outage {A P net keys body {before_cut {mma_wait_covered [list $A $
 if {[mm_net_supported]} {
 foreach {conflict types} {lww {hash set zset stream list pathhash} add-wins set} {
 mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-set-conflict $conflict appendonly yes] {
-    start_server [list overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}] {
+    start_server [list overrides {save {} appendonly yes active-replica no multi-master no repl-diskless-sync-delay 0}] {
         lassign $nodes A P
         set R [srv 0 client]
         $R replicaof [srv -1 host] [srv -1 port]
@@ -477,7 +477,7 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             foreach n $nodes {$n debug mm-tombstone-check}
         }
 
-        test "MM away: a plain replica and the AOF of the node have the removes of the elements ($conflict)" {
+        test "MM away: a plain replica and the AOF of both have the removes of the elements ($conflict)" {
             wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [status $R mm_digest] eq [status $P mm_digest] && [$R debug digest] eq [$P debug digest]} else {
                 fail "the replica has other data than its primary"
             }
@@ -485,10 +485,13 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
                 fail "the AOF rewrite after the merge does not end"
             }
             set before [$P debug digest]
-            $P debug loadaof
-            assert_equal $before [$P debug digest]
+            foreach n [list $P $R] {
+                waitForBgrewriteaof $n
+                $n debug loadaof
+                assert_equal $before [$n debug digest]
+            }
             foreach type $types {
-                foreach {key elems} $want {assert_equal "" [mma_elems_differ [list $P] $type $type:$key $elems]}
+                foreach {key elems} $want {assert_equal "" [mma_elems_differ [list $P $R] $type $type:$key $elems]}
             }
         }
     }

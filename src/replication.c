@@ -21889,7 +21889,8 @@ static int mvccStateClock(robj *o, uint64_t *ts, int zero_ok) {
  * node (marked keys, FLUSH and DROP records).
  * LIST and LISTBASE: the node that wrote the state can have removed the clock of an LSET, and the item does not tell it
  * (mmListSetsGone()).
- * ELEMREM <db> <command> <key> ...: a command that removes elements of a key (mmAwayFeed()), the last item of its record. */
+ * ELEMREM <db> <command> <key> ...: a command that removes elements of a key (mmAwayFeed()), the last item of its record.
+ * The AOF gets the command itself. An AOF of an older version also has the item after the command, and the load ignores it. */
 void mvccstateCommand(client *c) {
     if (!mvccStateClientAllowed(c)) {
         addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
@@ -21964,9 +21965,12 @@ void mvccstateCommand(client *c) {
             replicationMMUpdateContentTracking();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
-        } else if (!strcasecmp(item, "ELEMREM") && j + 4 < c->argc && c->flag.primary && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
-                   dbid >= 0 && dbid < server.dbnum) {
-            mvccExecLocal((int)dbid, cloneArgvWithRef(c->argv + j + 2, c->argc - j - 2), c->argc - j - 2);
+        } else if (!strcasecmp(item, "ELEMREM") && j + 4 < c->argc && (c->flag.primary || c->id == CLIENT_ID_AOF) &&
+                   getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK && dbid >= 0 && dbid < server.dbnum) {
+            if (c->flag.primary) {
+                preventCommandPropagation(c);
+                mvccExecLocal((int)dbid, cloneArgvWithRef(c->argv + j + 2, c->argc - j - 2), c->argc - j - 2);
+            }
             j = c->argc;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
