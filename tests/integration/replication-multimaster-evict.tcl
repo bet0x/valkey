@@ -669,15 +669,27 @@ foreach aof {no yes} {
 }
 
 # With a volatile policy a key without a TTL never goes. The late write of such a key in the slot of an evicted key is refused
-# too, because the node cannot know if it had a newer value. When the peer has all writes, one merge brings the key.
+# too, because the node cannot know if it had a newer value. When the peer has all writes that the node had, one merge brings the
+# key. A third node that is down and new writes on both nodes do not delay it.
 start_server [list tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes}] {
 start_server [list overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes}] {
+start_server [list overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes}] {
     test {MM evict: late writes of keys without a TTL arrive on a node with a volatile policy, in the slots of evicted keys} {
-        set A [srv -1 client]
-        set P [srv 0 client]
+        set A [srv -2 client]
+        set P [srv -1 client]
+        set C [srv 0 client]
         mme_link $A $P
+        foreach {n other} [list $A $C $C $A $P $C $C $P] {
+            $n replicaof add [lindex [$other config get bind] 1 0] [lindex [$other config get port] 1]
+        }
+        wait_for_condition 200 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1 && [status $C mm_mesh_closed] == 1} else {
+            fail "the mesh of three nodes did not close"
+        }
         $A set stay 1
-        wait_for_condition 100 100 {[mme_same $A $P] && [$P exists stay]} else {fail "no convergence"}
+        $C set third 1
+        wait_for_condition 100 100 {[mme_same $A $P] && [mme_same $A $C] && [$P mget stay third] eq {1 1} && [$A exists third]} else {fail "no convergence"}
+        catch {$C shutdown nosave}
+        wait_for_condition 100 100 {[status $A mm_peers_connected] == 1 && [status $P mm_peers_connected] == 1} else {fail "C is up"}
         foreach {n pass} [list $A a $P p] {
             $n config set requirepass $pass
             $n auth $pass
@@ -695,9 +707,14 @@ start_server [list overrides {save {} active-replica yes multi-master yes replic
         $A set {{b}cache} 1 ex 1000
         $A config set maxmemory-policy volatile-lru
         $A config set maxmemory 1
-        wait_for_condition 100 100 {[$A keys *] eq {stay} && [status $A mm_evicted_clocks_removed] == 2} else {
+        wait_for_condition 100 100 {[lsort [$A keys *]] eq {stay third} && [status $A mm_evicted_clocks_removed] == 2} else {
             fail "A has [$A keys *], [status $A mm_evicted_clocks_removed] clocks removed"
         }
+        # The script writes on the full node too.
+        set writers [list [exec {*}[valkeycli [srv -2 host] [srv -2 port] [list -a a -n [expr {$::singledb ? 0 : 9}] -r 100000000]] eval "#!lua flags=allow-oom\nreturn redis.call('incr', KEYS\[1\])" 1 wa > /dev/null 2> /dev/null &]]
+        lappend writers [exec {*}[valkeycli [srv -1 host] [srv -1 port] [list -a p -n [expr {$::singledb ? 0 : 9}] -r 100000000]] incr wp > /dev/null 2> /dev/null &]
+        wait_for_condition 50 100 {[$A get wa] > 100 && [$P get wp] > 100} else {fail "the writers do not run: [$A get wa] [$P get wp]"}
+
         # The node stays full: the convergence check sees a node that evicts, and starts no repair.
         foreach n [list $A $P] {$n config set requirepass ""}
         wait_for_condition 300 100 {[$P get {{a}both}] eq {new} && [status $A mm_evicted_late_refused] >= 4} else {
@@ -707,22 +724,28 @@ start_server [list overrides {save {} active-replica yes multi-master yes replic
             fail "A has [$A keys *], both [$A get {{a}both}], status [status $A mm_status], evicting [status $A mm_evicting_origins]"
         }
         assert_equal 1 [status $A mm_evicted_late_merges]
+        assert_equal 1 [status $A mm_peers_connected]
         after 3000
         assert_equal {v 5 1} [$A mget {{a}plain} {{b}num} stay]
         assert_not_equal old [$A get {{a}both}]
         assert_equal 1 [status $A mm_evicted_late_merges]
+        set w [list [$A get wa] [$P get wp]]
+        after 200
+        assert {[$A get wa] > [lindex $w 0] && [$P get wp] > [lindex $w 1]}
+        foreach pid $writers {exec kill $pid}
 
         # After a restart the node does not know if it waits for such a merge. It has the floors, and does one merge from each peer.
         $A save
-        restart_server -1 true false
-        set A [srv -1 client]
-        wait_for_condition 300 100 {[status $A mm_evicted_late_merges] == 1 && [status $A mm_repair_queue] == 0} else {
+        restart_server -2 true false
+        set A [srv -2 client]
+        wait_for_condition 300 100 {[status $A mm_evicted_late_merges] == 1} else {
             fail "[status $A mm_evicted_late_merges] merges, [status $A mm_repair_queue] in the queue, mesh closed [status $A mm_mesh_closed], [status $A mm_origin_0]"
         }
         after 2000
         assert_equal 1 [status $A mm_evicted_late_merges]
         assert_equal {v 5 1} [$A mget {{a}plain} {{b}num} stay]
     }
+}
 }
 }
 

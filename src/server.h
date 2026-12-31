@@ -2026,6 +2026,9 @@ typedef struct valkeyUpstreamRuntime {
     dict *mm_cover_runs;                         /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
     dict *mm_data_runs;                          /* Data runs on this link: origin -> the highest clock of a write of the origin that the upstream maybe lacks (bit 63: the run needs the full sync mm_relay_sync). */
     unsigned long long mm_relay_boot;            /* First replay id of the process of this upstream (+MMRELAYDATA): the data runs hold for that process only. 0: not known. */
+    sds mm_evict_need;                           /* The last REPLCONF mm-evict-has value on the current link, or NULL. */
+    int mm_evict_has;                            /* The reply to mm_evict_need: 1: this upstream has these writes, 0: not, -1: no reply yet. */
+    int mm_evict_loaded;                         /* The load of the floors of evicted keys after which this node asked for a merge from this upstream (mvccEvictedAskCron()). */
     int mm_relay_boot_seen;                      /* 1 if the upstream told mm_relay_boot on the current link. 0: the value is from the RDB or an earlier link, and can be of an earlier process. */
     int mm_relay_runs_left;                      /* 1 if a frame left the queue of this link with an ACK while mm_relay_boot was 0: the data runs then do not stay over a new link. */
     sds mm_relay_sync;                           /* "<replid>:<offset>" of the full sync of this upstream from this node that started the data runs, or NULL. */

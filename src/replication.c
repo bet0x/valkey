@@ -1417,6 +1417,8 @@ static void mmCoverForgetOrigin(sds origin);
  * them again on this link, to the process that answers here. Else they end: frames on an earlier link can have gone to
  * an earlier process. A known process is asked again: the upstream can have restarted. */
 static void upstreamRuntimeRelayLinkUp(valkeyUpstreamRuntime *runtime) {
+    sdsfree(runtime->mm_evict_need);
+    runtime->mm_evict_need = NULL;
     runtime->mm_relay_data_unsupported = 0;
     runtime->mm_relay_boot_seen = 0;
     sdsfree(runtime->mm_relay_sent);
@@ -2562,6 +2564,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime->mm_data_runs) dictRelease(runtime->mm_data_runs);
     sdsfree(runtime->mm_relay_sync);
     sdsfree(runtime->mm_relay_sent);
+    sdsfree(runtime->mm_evict_need);
     sdsfree(runtime->merged_token);
     sdsfree(runtime->readd_origin);
     sdsfree(runtime->restart_cover);
@@ -3464,6 +3467,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         runtime->mm_ref_stream_off = 0;
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMRELAYDATA ", 13)) {
                     mmDataRelayBoot(runtime, runtime->replybuf + 13, line_len - 13);
+                } else if (line_len > 12 && !strncmp(runtime->replybuf, "+MMEVICTHAS ", 12)) {
+                    runtime->mm_evict_has = runtime->replybuf[12] == '1';
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMDATAFRESH ", 13)) {
                     upstreamRuntimeDataFresh(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len == 17 && !strncmp(runtime->replybuf, "+MMRESTARTCOVER ", 16)) {
@@ -3500,6 +3505,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (strstr(line, "mm-writer")) {
                     mmWriterRefused(runtime, line);
                     should_disconnect = 1;
+                } else if (strstr(line, "mm-evict-has")) {
+                    if (inactive) runtime->mm_evict_has = 0;
                 } else if (strstr(line, "mm-relay-data")) {
                     if (!runtime->mm_relay_data_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-relay-data. Its data cover of the origins that this node relays moves only with merges.",
@@ -4597,6 +4604,8 @@ static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots);
 static void mvccPartialClear(void);
 static void mvccPartialLoadRdb(const rdbSaveInfo *rsi);
 static sds mvccEvictedInfo(sds info);
+static int mvccEvictedPeerHas(valkeyUpstreamRuntime *runtime, uint64_t floor);
+static int mvccEvictedNeedsMet(sds value, int *has);
 static void mvccEvictedTrim(int steps, long long deadline);
 #define MVCC_EVICTED_TRIM_STEPS 2
 static void replicationMMOpsGoneRaise(uint64_t ts);
@@ -16252,7 +16261,8 @@ static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
  * The oldest bucket also has all older ones. total: their sum. cutoff: the states below it go. above: the bytes of the states
  * that are not below it. pass: the cutoff of the scan that runs, 0: none. done: the cutoff of the last full scan. kept: the
  * bytes below it that this scan left: these keys have a value again, or clocks of deleted elements.
- * asks: the origins with a refused write that this node cannot evict (mvccEvictedAsk()). load_ask: the floors come from a file.
+ * asks: the origins with a refused write that this node cannot evict (mvccEvictedAsk()). load_ask: how many times floors came from
+ * a file or from another node.
  * floors: the clock of the newest removed state by slot, NULL: none. dirty: the slots whose floor the plain replicas do not
  * have. */
 /* The limits never pass the state of the last 2 seconds: the frames of a healthy link are in flight. */
@@ -16386,7 +16396,7 @@ static int mvccEvictedFloorsDecode(const char *p, size_t len) {
         if (ntohs(slot_be) >= CLUSTER_SLOTS || ntohu64(clock_be) > MVCC_CLOCK_MAX) return 0;
         mvccEvictedFloorRaise(ntohs(slot_be), ntohu64(clock_be), 0);
     }
-    mvcc_evicted.load_ask = 1;
+    mvcc_evicted.load_ask++;
     return 1;
 }
 
@@ -16449,7 +16459,7 @@ static valkeyUpstreamRuntime *mvccEvictedAskPeer(sds origin, uint64_t floor, uin
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->host == NULL || runtime->peer_origin_id == NULL || (own && runtime != own)) continue;
         mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
-        if (p && (safe >= floor || p->same_clock >= floor)) return runtime;
+        if (p && (safe >= floor || p->same_clock >= floor || mvccEvictedPeerHas(runtime, floor))) return runtime;
     }
     return NULL;
 }
@@ -16458,10 +16468,11 @@ static valkeyUpstreamRuntime *mvccEvictedAskPeer(sds origin, uint64_t floor, uin
 #define MVCC_EVICTED_ASK_WAIT_MAX 3840
 
 /* Each second: queue the merge of all keys of an origin with a refused write that must not stay missing (mvccEvictedAsk()). It
- * starts only when the origin has each write up to the newest floor: it had the same frames as this node after that clock
- * (same_clock), or all nodes of the mesh passed it (mmOriginProgressSafeClock()). Then no value of it is older than the value
- * that this node evicted. A value without a TTL that is older would stay for ever.
- * A node that starts with floors does not know if it refused such a write before: it asks each origin one time.
+ * starts only when the origin has each write up to the newest floor that this node had: the origin tells it
+ * (mvccEvictedPeerHas(), not in cluster mode), it had the same frames as this node after that clock (same_clock), or all
+ * nodes of the mesh passed it (mmOriginProgressSafeClock()). Then no value of it is older than the value that this node
+ * evicted. A value without a TTL that is older would stay for ever.
+ * A node that starts with floors does not know if it refused such a write before: it asks each upstream one time.
  * On a link that is always late there can be new refused writes after each merge: the time between two merges of an origin
  * then gets two times longer each time, up to MVCC_EVICTED_ASK_WAIT_MAX seconds. */
 static void mvccEvictedAskCron(void) {
@@ -16471,15 +16482,16 @@ static void mvccEvictedAskCron(void) {
     uint64_t safe = mmOriginProgressSafeClock(), max = mvccEvictedFloorMax();
     dictIterator *di;
     dictEntry *de;
-    if (mvcc_evicted.load_ask) {
-        if (max && safe < max) return;
-        di = dictGetIterator(server.mm_origin_progress);
-        while (max && (de = dictNext(di)) != NULL)
-            if (sdslen(dictGetKey(de)) == CONFIG_RUN_ID_SIZE && ((mmOriginProgress *)dictGetVal(de))->direct) mvccEvictedAsk(dictGetKey(de));
-        dictReleaseIterator(di);
-        mvcc_evicted.load_ask = 0;
-        if (mvcc_evicted.asks == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while (mvcc_evicted.load_ask && max && (ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->peer_origin_id == NULL || runtime->mm_evict_loaded == mvcc_evicted.load_ask) continue;
+        runtime->mm_evict_loaded = mvcc_evicted.load_ask;
+        mvccEvictedAsk(runtime->peer_origin_id);
     }
+    if (mvcc_evicted.asks == NULL) return;
     di = dictGetSafeIterator(mvcc_evicted.asks);
     while ((de = dictNext(di)) != NULL) {
         mvccEvictedAskEntry *a = dictGetVal(de);
@@ -16543,7 +16555,6 @@ static void mvccPartialClear(void) {
     mvcc_evicted.cutoff = mvcc_evicted.pass = mvcc_evicted.done = 0;
     mvccEvictedFloorsClear(UINT64_MAX, NULL);
     if (mvcc_evicted.asks) dictEmpty(mvcc_evicted.asks, NULL);
-    mvcc_evicted.load_ask = 0;
 }
 
 dict *replicationMMPartialTable(void) {
@@ -40244,6 +40255,18 @@ void replconfCommand(client *c) {
             }
             addReply(c, shared.ok);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-evict-has")) {
+            int has;
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c)) {
+                addReplyError(c, "REPLCONF mm-evict-has is valid only on a multi-master peer link in standalone mode");
+                return;
+            }
+            if (mvccEvictedNeedsMet(objectGetVal(c->argv[j + 1]), &has) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-evict-has value");
+                return;
+            }
+            addReplyStatusFormat(c, "MMEVICTHAS %d", has);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-relay-data")) {
             if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
@@ -45474,6 +45497,68 @@ static void mmAwayNodeSelf(mmAwayNode *node) {
     di = dictGetIterator(mm_forgotten);
     while ((de = dictNext(di)) != NULL) mmAwayNote(node, dictGetKey(de), mmDataCoverOf(dictGetKey(de)), ((mmForgotten *)dictGetVal(de))->max_clock);
     dictReleaseIterator(di);
+}
+
+/* Return 1 if the upstream of runtime told that it has each write up to floor that this node had. Else ask it on the link:
+ * REPLCONF mm-evict-has "<origin>:<cover>:<written>,...", with the reply +MMEVICTHAS <0|1>. cover: the data cover of this
+ * node for the origin. written: the clock of the last write of the origin in its data. No clock is above floor. So the two
+ * nodes need only the same old writes of a node that is down, and new writes do not change the value. A reply counts only
+ * for the value that this node needs now. An older version replies with an error: it is not asked again on the link. */
+static int mvccEvictedPeerHas(valkeyUpstreamRuntime *runtime, uint64_t floor) {
+    if (mmClusterProto() || !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->mm_unlink_sent) return 0;
+    if (runtime->mm_evict_need && runtime->mm_evict_has < 0) return 0;
+    mmAwayNode self = {0};
+    mmAwayNodeSelf(&self);
+    sds value = sdsempty();
+    for (int i = 0; i < self.n; i++) {
+        uint64_t written = self.o[i].written == UINT64_MAX ? self.o[i].max : self.o[i].written;
+        if (written > floor) written = floor;
+        uint64_t cover = self.o[i].cover < written ? self.o[i].cover : written;
+        if (written)
+            value = sdscatprintf(value, "%s%s:%llu:%llu", sdslen(value) ? "," : "", self.o[i].id, (unsigned long long)cover, (unsigned long long)written);
+    }
+    zfree(self.o);
+    if (runtime->mm_evict_need && runtime->mm_evict_has == 1 && !strcmp(value, runtime->mm_evict_need)) {
+        sdsfree(value);
+        return 1;
+    }
+    const char *argv[] = {"REPLCONF", "mm-evict-has", value};
+    size_t lens[] = {8, 12, sdslen(value)};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    sdsfree(runtime->mm_evict_need);
+    runtime->mm_evict_need = value;
+    runtime->mm_evict_has = -1;
+    return 0;
+}
+
+/* REPLCONF mm-evict-has of a peer (mvccEvictedPeerHas()): *has is 1 if this node has, for each origin, each write up to the
+ * cover of the peer and a write that is not older than the last one of the peer. The frames of an origin come in order, so
+ * the second rule finds a last write that only the peer got. Return C_ERR if the value is not valid. */
+static int mvccEvictedNeedsMet(sds value, int *has) {
+    int count = 0, ret = C_OK;
+    *has = 1;
+    mmAwayNode self = {0};
+    mmAwayNodeSelf(&self);
+    sds *entries = sdslen(value) ? sdssplitlen(value, sdslen(value), ",", 1, &count) : NULL;
+    for (int i = 0; i < count && ret == C_OK; i++) {
+        sds e = entries[i];
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 4 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) {
+            ret = C_ERR;
+            break;
+        }
+        char *end;
+        errno = 0;
+        uint64_t max = 0, written = 0, cover = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end == ':') written = strtoull(end + 1, &end, 10);
+        if (*end != '\0' || errno != 0 || written == 0) ret = C_ERR;
+        e[CONFIG_RUN_ID_SIZE] = '\0';
+        for (int k = 0; k < self.n; k++)
+            if (!strcasecmp(self.o[k].id, e)) max = self.o[k].max;
+        if (mmAwayCover(&self, e) < cover || max < written) *has = 0;
+    }
+    if (entries) sdsfreesplitres(entries, count);
+    zfree(self.o);
+    return ret;
 }
 
 /* The node that made the RDB rsi. A data cover for a process of an origin that is not the process that this node knows

@@ -1763,8 +1763,9 @@ The clocks of evicted keys also have a limit of their own, with no config: 5 per
   `digest=evicting`.
 - With a `volatile-*` policy a key without a TTL never goes, so it must not stay missing. The same is true for each key with
   `noeviction` or `maxmemory 0`. When such a late write was refused, the node gets all keys of the peer with one merge, also
-  with `mm-divergence-repair no`. The merge starts when the peer has all older writes, so it brings no old value. While a
-  third node is down, that is at the first moment when the two nodes have the same frames. The time to the next merge
+  with `mm-divergence-repair no`. The merge starts when the peer has all older writes that this node had, so it brings no
+  old value. A third node that is down and new writes do not delay it. In cluster mode, or with a peer of an older version,
+  it waits while a third node is down until the two nodes have the same frames at one moment. The time to the next merge
   of this kind is at least 60 seconds, and longer each time (at most 64 minutes). After a restart, a node that removed such
   clocks before does one merge from each peer.
 - Another merge (lost frames, a first contact) can bring such a key back with the value of the other node, which can be
