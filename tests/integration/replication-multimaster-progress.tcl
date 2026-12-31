@@ -593,6 +593,7 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $nodeA mm_restart_repair]
     }
 
+    # B delays its full syncs until the test read the state of A after the crash: the repair gives A the lost writes again.
     test {MM restart repair: frames without ACK that a crash lost get to all nodes} {
         $nodeA config rewrite
         $nodeA save
@@ -614,6 +615,7 @@ start_server {overrides {save {}}} {
         assert_morethan [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_pending_frames] 0
         set frame_before_crash [status $nodeA mm_frame_clock]
 
+        $nodeB config set repl-diskless-sync-delay 60
         exec kill -9 [srv -2 pid]
         restart_server -2 true false
         set nodeA [srv -2 client]
@@ -622,6 +624,7 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $nodeA mm_origin_closed]
         verify_log_message -2 "*queued frames can be lost. Repair: a merge from each upstream*" 0
 
+        $nodeB config set repl-diskless-sync-delay 0
         $nodeC config set requirepass ""
         wait_for_condition 200 100 {
             [$nodeA get mm:crash:5] eq {v5} && [$nodeC get mm:crash:5] eq {v5} && [status $nodeA mm_restart_repair] == 0
