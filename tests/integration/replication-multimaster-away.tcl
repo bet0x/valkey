@@ -210,6 +210,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 mm-set-conflict add-wins} {
     }
 }
 
+# The RDB of the restart has the link to A, so A delays its full syncs until the test removed this link.
 mma_mesh 2 {rreplay-pending-max-entries 10} {
     test {MM away: if the save fails the keys stay, no peer takes them back, and a merge after a restart removes them} {
         lassign $nodes A P
@@ -227,10 +228,12 @@ mma_mesh 2 {rreplay-pending-max-entries 10} {
         assert_equal 0 [status $P mm_away_keys_removed]
 
         $P save
+        $A config set repl-diskless-sync-delay 60
         $A replicaof no one
         restart_server 0 true false 1 nosave
         set P [srv 0 client]
         $P replicaof no one
+        $A config set repl-diskless-sync-delay 0
         assert_equal {0 20} [list [status $P mm_away_keys_pending] [mma_count $P old:*]]
         $P config set mvcc-tombstone-max-age 2
         $P replicaof add [srv -1 host] [srv -1 port]
@@ -1872,7 +1875,8 @@ mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergen
 }
 }
 
-# The node with the old RDB has a GC cutoff above the writes that it lost.
+# The node with the old RDB has a GC cutoff above the writes that it lost. The old RDB has the link to the peer, so the
+# peer delays its full syncs until the test removed this link.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
 start_server [list overrides $mma_overrides] {
@@ -1892,11 +1896,13 @@ start_server [list overrides $mma_overrides] {
         }
         wait_for_condition 100 100 {[$P dbsize] == 120 && [$A dbsize] == 120} else {fail "no convergence"}
         # The node runs alone with the old data until the GC of both nodes passed the lost writes.
+        $A config set repl-diskless-sync-delay 60
         $A replicaof no one
         restart_server 0 true false 1 nosave
         set P [srv 0 client]
         $P replicaof no one
         assert_equal 20 [$P dbsize]
+        $A config set repl-diskless-sync-delay 0
         $P set alone v
         foreach n [list $A $P] {$n set tick v; $n del tick}
         after 4000
