@@ -454,6 +454,29 @@ start_server [list overrides $mmw_overrides] {
     }
 }
 
+# A multi-master node keeps its data in a full sync. After multi-master no, a full sync replaces the data: the old
+# rewrite must not leave its files in the AOF.
+start_server [list overrides $mmw_overrides] {
+    start_server [list overrides $mmw_overrides] {
+        test {MM AOF rewrite: a full sync that replaces the data waits for the manifest of the new base} {
+            mmw_fill r 50
+            [srv -1 client] set peer 1
+            mmw_manifest r 3000 0 0
+            r config set multi-master no active-replica no
+            r replicaof [srv -1 host] [srv -1 port]
+            assert_equal 1 [s aof_rewrite_in_progress]
+            wait_for_condition 200 50 {[s master_link_status] eq {up}} else {fail "no full sync"}
+            r debug mm-aof-manifest 0 0 0
+            waitForBgrewriteaof r
+            wait_for_condition 100 50 {[s aof_rewrite_scheduled] == 0 && [mmw_bases r] == 1} else {fail "old files stay"}
+            assert_equal {1 1} [list [r dbsize] [r get peer]]
+            assert_equal ok [s aof_last_bgrewrite_status]
+            r debug loadaof
+            assert_equal {1 1} [list [r dbsize] [r get peer]]
+        }
+    }
+}
+
 # The merged keys are not in the AOF before the rewrite after the merge. The first rewrite fails (its child is killed), and
 # then no rewrite can start: a directory has the name of the next INCR file.
 start_server [list overrides [concat $mmw_overrides {forkless-policy require-fork}]] {
