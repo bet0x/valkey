@@ -187,6 +187,14 @@ void filterInvalidLogfmtChar(char *safemsg, size_t safemsglen, const char *msg) 
     safemsg[index] = '\0';
 }
 
+/* The start of a write to the server log that counts in the latency event mm-log-write, or 0: only multi-master with the
+ * latency monitor on, in the main thread, after the first turn of the event loop started. */
+static monotime mmLogWriteStart(void) {
+    if (!server.active_replica || !server.multi_master || !server.latency_monitor_threshold || server.el_start == 0 || !inMainThread())
+        return 0;
+    return getMonotonicUs();
+}
+
 /* Low level logging. To use only for very big messages; otherwise,
  * serverLog() is to prefer. */
 void serverLogRaw(int level, const char *msg) {
@@ -204,6 +212,7 @@ void serverLogRaw(int level, const char *msg) {
     level &= 0xff; /* clear flags */
     if (level < server.verbosity) return;
 
+    monotime mm_start = mmLogWriteStart();
     /* We open and close the log file in every call to support log rotation.
      * This allows external processes to move or truncate the log file without
      * disrupting logging. */
@@ -274,6 +283,7 @@ void serverLogRaw(int level, const char *msg) {
 
     if (!log_to_stdout) fclose(fp);
     if (server.syslog_enabled) syslog(syslogLevelMap[level], "%s", msg);
+    if (mm_start) server.mm_log_write += getMonotonicUs() - mm_start;
 }
 
 /* Like serverLogRaw() but with printf-alike support. This is the function that
@@ -1968,7 +1978,8 @@ void mmEventLoopPoll(void) {
  * the turn did not poll events: the whole turn, or for a turn that polled events in a blocked step (mmEventLoopPoll())
  * the longest time between two polls. That turn also goes to mm-eventloop-blocked with its whole time. Before, a full
  * sync with merge of 2.5 s was one sample of mm-eventloop, and the latency monitor, which keeps the highest sample of
- * each second, did not show a real stop of 500 ms in the same second. */
+ * each second, did not show a real stop of 500 ms in the same second. mm-log-write gets the time of the turn in writes
+ * to the server log: on a busy disk one line can wait for seconds. */
 static void mmEventLoopTurnEnd(monotime now, monotime el_duration) {
     monotime stop = el_duration;
     if (server.mm_el_turn == server.el_start) {
@@ -1977,6 +1988,8 @@ static void mmEventLoopTurnEnd(monotime now, monotime el_duration) {
         latencyAddSampleIfNeeded("mm-eventloop-blocked", (ustime_t)el_duration);
     }
     latencyAddSampleIfNeeded("mm-eventloop", (ustime_t)stop);
+    latencyAddSampleIfNeeded("mm-log-write", (ustime_t)server.mm_log_write);
+    server.mm_log_write = 0;
 }
 
 static void sendGetackToReplicas(void) {

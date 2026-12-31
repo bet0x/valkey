@@ -1188,6 +1188,9 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
   polls the events itself, such as a load, a full sync with merge or a busy script. For such a turn, it is the
   longest time between two polls.
 - `mm-eventloop-blocked`: the whole time of such a turn
+- `mm-log-write`: the time of one turn in writes to the server log. The node writes the log in the event loop, also
+  without multi-master. On a busy disk one line can stop the node for a second or more. Put `logfile` on another disk
+  than the disk with the heavy writes.
 - `mm-link-input`: the input of the peer and primary links in one turn
 - `mm-pending-slice`: the pending keys at the start of a turn
 - `mm-pending-client`: the pending frames that a client command applies first

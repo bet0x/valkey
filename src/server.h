@@ -2902,6 +2902,7 @@ struct valkeyServer {
     monotime mm_el_turn;                                         /* el_start of the turn in which processEventsWhileBlocked() polled events (mmEventLoopPoll()). */
     monotime mm_el_mark;                                         /* The last poll of events in that turn. */
     monotime mm_el_stop_max;                                     /* The longest time between two polls of events in that turn. */
+    monotime mm_log_write;                                       /* Time of this event loop turn in writes to the server log (mm-log-write). */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     int mm_ops_pending;                                          /* Frames of partial writes wait for the end of an input batch (mmOpsFlushPending()). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */

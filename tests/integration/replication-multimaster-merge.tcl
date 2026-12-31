@@ -701,11 +701,15 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # longest wait of an INFO or a DEBUG MM-DIGEST-CHECK (a step that blocks the event loop can occur during each of the
 # two), refused 1 if DEBUG MM-DIGEST-CHECK was refused because of the merge. A DEBUG MM-DIGEST-CHECK just after the
 # end of the merge checks all keys: with millions of keys it takes seconds, so such a test uses check 0.
+# A line of the server log can wait for seconds on a busy disk. That is not a step of the merge, so max_ms is without the
+# longest time of a turn in log writes (latency event mm-log-write). A stop of 400 ms or more prints the latency events.
 proc mm_merge_probe_loop {B done_script {check 1}} {
     set seen 0
     set max_ms 0
     set refused 0
     set done 0
+    $B config set latency-monitor-threshold 20
+    $B latency reset
     set deadline [expr {[clock milliseconds] + 120000}]
     while {[clock milliseconds] < $deadline} {
         set t [clock milliseconds]
@@ -727,6 +731,12 @@ proc mm_merge_probe_loop {B done_script {check 1}} {
             set done 1
             break
         }
+    }
+    set events [$B latency latest]
+    $B config set latency-monitor-threshold 0
+    if {$max_ms >= 400} { puts "A stop of $max_ms ms, latency events (name, time, last, max): $events" }
+    foreach e $events {
+        if {[lindex $e 0] eq {mm-log-write}} { set max_ms [expr {max(0, $max_ms - [lindex $e 3])}] }
     }
     list $done $seen $max_ms $refused
 }
@@ -3455,4 +3465,38 @@ start_server [list overrides [concat $mm_mesh3 {multi-master-origin-id 580000000
 }
 }
 }
+}
+
+# The log file of the node becomes a FIFO without a reader, so the next line of the log waits until the reader opens it, as
+# on a busy disk. The latency event mm-log-write shows this wait.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    test {MM merge: a write to the server log that waits is in the latency event mm-log-write} {
+        set dir [file normalize [tmpdir mm-log-write]]
+        set log [file join $dir node.log]
+        set port [find_available_port $::baseport $::portcount]
+        set pid [exec $::VALKEY_SERVER_BIN --port $port --dir $dir --save {} --active-replica yes --multi-master yes \
+                     --enable-debug-command yes --latency-monitor-threshold 100 --logfile $log &]
+        wait_for_condition 100 100 {
+            [file exists $log] && [string match {*Ready to accept connections*} [read_file $log]]
+        } else {
+            fail "the node did not start"
+        }
+        set node [valkey 127.0.0.1 $port 0 $::tls]
+        $node debug log before
+        assert_equal {} [$node latency history mm-log-write]
+        exec mkfifo $log.fifo
+        file rename -force $log.fifo $log
+        set rd [valkey 127.0.0.1 $port 1 $::tls]
+        $rd debug log waits
+        after 500
+        set reader [open $log {RDONLY NONBLOCK}]
+        $rd read
+        set waited 0
+        foreach e [$node latency history mm-log-write] {if {[lindex $e 1] > $waited} {set waited [lindex $e 1]}}
+        assert_morethan $waited 300
+        $rd close
+        $node close
+        exec kill -9 $pid
+        close $reader
+    }
 }

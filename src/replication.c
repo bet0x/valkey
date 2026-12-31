@@ -36309,6 +36309,8 @@ static int mmMergeSessionLine(const char *line, size_t len) {
     return C_OK;
 }
 
+/* Read the replies and the RDB of the peer. The complete file gets no fsync: the merge reads it and then removes it, and
+ * an fsync of a large file in the event loop can take seconds. */
 static void mmMergeSessionReadHandler(connection *conn) {
     UNUSED(conn);
     mmMergeSession *s = mm_merge;
@@ -36344,10 +36346,6 @@ static void mmMergeSessionReadHandler(connection *conn) {
     if (complete <= 0) return;
     connClose(s->conn);
     s->conn = NULL;
-    if (fsync(s->fd) == -1) {
-        mmMergeSessionFail(strerror(errno));
-        return;
-    }
     close(s->fd);
     s->fd = -1;
     s->state = MM_MERGE_LOADING;
@@ -47592,7 +47590,9 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
  * The load processes events, and a command that it serves (for example a module command with allow-loading) can move
  * the node to another primary or make it a primary: that cancels the sync (cancelReplicationHandshake()), and its
  * transfer state is gone or belongs to a newer sync. Then the merge of the loaded RDB completes, the node does the steps
- * of a failed merge (the merged data stays), and the cancelled sync is not finished, as upstream does for a load. */
+ * of a failed merge (the merged data stays), and the cancelled sync is not finished, as upstream does for a load.
+ * The bio thread closes the descriptor of the removed file: the last close frees the blocks of the file, and that can
+ * wait for a busy disk. */
 static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     replicationMMBeforeMerge();
     if (replicaSyncCancelledInLoad()) {
@@ -47616,7 +47616,7 @@ static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     }
     bg_unlink(server.repl_transfer_tmpfile);
     zfree(server.repl_transfer_tmpfile);
-    close(server.repl_transfer_fd);
+    bioCreateCloseJob(server.repl_transfer_fd, 0, 0);
     server.repl_transfer_fd = -1;
     server.repl_transfer_tmpfile = NULL;
     server.dirty++;
