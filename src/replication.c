@@ -326,13 +326,30 @@ static struct {
  * the missing key of this node as a delete (mmAwaySide). loaded: the ranges come from the data that the start loaded.
  * away: this node can still have keys that a peer deleted while this node was away (mmAwayCollect()), and its data covers
  * do not show it any more (mmAwayMark()). missed: the clock at which this node merged from a node whose RDB did not show
- * these deletes (mmAwayMissedNote()), 0 for none. Not in cluster mode. */
+ * these deletes (mmAwayMissedNote()), 0 for none. from: the origins that made these deletes. Not in cluster mode. */
 #define MM_GAPS_MAX 16
+#define MM_AWAY_FROM_MAX 16
+
+/* The origins whose deletes a node can lack while its data covers do not show it, each with a clock: no such delete is newer.
+ * waits: only until the keys that the last merges found are removed. all: the deletes can be of each origin. over: there are
+ * more than MM_AWAY_FROM_MAX origins, so the peers must take the mark for each origin. */
+typedef struct mmAwayFrom {
+    int n;
+    int all;
+    int over;
+    struct {
+        char id[CONFIG_RUN_ID_SIZE + 1];
+        int waits;
+        uint64_t clock;
+    } o[MM_AWAY_FROM_MAX];
+} mmAwayFrom;
+
 typedef struct mmGaps {
     int n;
     int loaded;
     int away;
     uint64_t missed;
+    mmAwayFrom from;
     struct {
         uint64_t lo, hi;
     } r[MM_GAPS_MAX + 1];
@@ -440,6 +457,93 @@ static sds mmGapsCat(sds s) {
     return mm_gaps.away ? sdscat(s, ",+A") : s;
 }
 
+static int mmLinkIdIsValid(const char *s, size_t len);
+static unsigned long long mmClockStrtoull(const char *s, char **end);
+
+/* The entry of origin in f, -1 if none. */
+static int mmAwayFromFind(const mmAwayFrom *f, const char *origin) {
+    for (int i = 0; i < f->n; i++)
+        if (!strncasecmp(f->o[i].id, origin, CONFIG_RUN_ID_SIZE)) return i;
+    return -1;
+}
+
+static void mmAwayFromAdd(mmAwayFrom *f, const char *origin, uint64_t clock, int waits) {
+    int i = mmAwayFromFind(f, origin);
+    if (i < 0) {
+        if (f->n == MM_AWAY_FROM_MAX) {
+            f->over = 1;
+            if (!waits) f->all = 1;
+            return;
+        }
+        i = f->n++;
+        memcpy(f->o[i].id, origin, CONFIG_RUN_ID_SIZE);
+        f->o[i].id[CONFIG_RUN_ID_SIZE] = '\0';
+        f->o[i].clock = 0;
+        f->o[i].waits = 1;
+    }
+    if (clock > f->o[i].clock) f->o[i].clock = clock;
+    if (!waits) f->o[i].waits = 0;
+}
+
+/* Add each entry of add to f. */
+static void mmAwayFromJoin(mmAwayFrom *f, const mmAwayFrom *add, int waits) {
+    for (int i = 0; i < add->n; i++) mmAwayFromAdd(f, add->o[i].id, add->o[i].clock, waits);
+    if (add->over || add->all) f->over = 1;
+    if (!waits && (add->over || add->all)) f->all = 1;
+}
+
+/* Return 1 if f has an entry that does not wait for the removal of keys only. */
+static int mmAwayFromMissed(const mmAwayFrom *f) {
+    for (int i = 0; i < f->n; i++)
+        if (!f->o[i].waits) return 1;
+    return 0;
+}
+
+static int mmAwayOwnLost(uint64_t *base, uint64_t *floor);
+
+/* Append the entries of mm_gaps.from (",<origin>:a<clock>") to the origins after ",+O" in the AUX value mm-data-cover, and
+ * mmAwayOwnLost() (",<this node>:b<base>:<floor>"). The letters keep the other readers of the value from taking an entry
+ * (mmDataFirstCat()). The mark +A without an entry a is for each origin: an older version, or more origins than the limit. */
+static sds mmAwayFromCat(sds s) {
+    uint64_t base, floor;
+    if (mmAwayOwnLost(&base, &floor))
+        s = sdscatprintf(s, ",%.*s:b%llu:%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)base, (unsigned long long)floor);
+    if (!mm_gaps.away || mm_gaps.from.over || mm_gaps.from.all || (mm_gaps.missed && !mmAwayFromMissed(&mm_gaps.from))) return s;
+    for (int i = 0; i < mm_gaps.from.n; i++)
+        s = sdscatprintf(s, ",%s:a%llu", mm_gaps.from.o[i].id, (unsigned long long)mm_gaps.from.o[i].clock);
+    return s;
+}
+
+/* Read the entries of mmAwayFromCat(). base and floor (NULL: not wanted) are 0 without an entry b. An entry that is not
+ * valid makes the list useless: the mark is then for each origin. */
+static void mmAwayFromParse(const char *value, mmAwayFrom *f, uint64_t *base, uint64_t *floor) {
+    memset(f, 0, sizeof(*f));
+    if (base) *base = *floor = 0;
+    const char *p = value ? strstr(value, ",+O,") : NULL;
+    if (p == NULL) return;
+    p += 3;
+    while (*p == ',' && p[1] != '+') {
+        const char *id = p + 1, *next = strchr(id, ',');
+        if (next == NULL) next = id + strlen(id);
+        p = next;
+        if (next - id < CONFIG_RUN_ID_SIZE + 3 || id[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(id, CONFIG_RUN_ID_SIZE)) continue;
+        char kind = id[CONFIG_RUN_ID_SIZE + 1], *end;
+        if (kind != 'a' && kind != 'b') continue;
+        uint64_t clock = mmClockStrtoull(id + CONFIG_RUN_ID_SIZE + 2, &end);
+        if (kind == 'a') {
+            if (end != next || clock == 0) f->over = 1;
+            mmAwayFromAdd(f, id, clock, 0);
+        } else if (base && *end == ':') {
+            *base = clock;
+            *floor = mmClockStrtoull(end + 1, NULL);
+        }
+    }
+    if (f->over || f->all) {
+        f->n = 0;
+        f->over = f->all = 0;
+    }
+}
+
 /* The ranges of an AUX value mm-data-cover (mmGapsCat()). Return 0 if the value has no mark. */
 static int mmGapsParse(const char *value, mmGaps *g) {
     memset(g, 0, sizeof(*g));
@@ -450,6 +554,7 @@ static int mmGapsParse(const char *value, mmGaps *g) {
         char *end;
         if (!strcmp(p, ",+A")) {
             g->away = 1;
+            mmAwayFromParse(value, &g->from, NULL, NULL);
             return 1;
         }
         uint64_t lo = strtoull(p + 1, &end, 10);
@@ -555,6 +660,7 @@ static int mmProofOwnFrom(client *c, const char *value);
  * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()).
  * passed: the node with the key did not get deletes of the other side whose tombstones the GC removed. whole: the side without
  * the key has each write that the other node has from other origins (up to mm_gaps.missed). peer_away: the mark +A of the peer.
+ * marks, ends_all, ends, lacks, takes, peer_from: what the merge does to the mark of this node (mmAwayMarkPlan()).
  * known: the ranges do not count for a write without a known clock up to it (mm_unclocked). unclocked: a missing key
  * without a key clock, whose writes in the logs the side had, is a delete. peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
 typedef struct mmAwaySide {
@@ -576,6 +682,12 @@ static struct {
     int started;
     int filtered;
     int peer_away;
+    int marks;
+    int ends_all;
+    mmAwayFrom ends;
+    mmAwayFrom lacks;
+    mmAwayFrom takes;
+    mmAwayFrom peer_from;
     unsigned long refused;
     uint64_t gc_own;
     uint64_t gc_peer;
@@ -10640,7 +10752,7 @@ static void mmDataEpochPrimary(const char *epoch) {
 
 /* The mm-data-cover AUX value: "<data epoch>|<data epoch of the primary or ->|<origin>:<data cover>,...", this node
  * included (mmDataCoverOwn()), then ",+T" and the process tags, then ",+O" and the origins without writes of an earlier
- * process (mmDataFirstCat()), then the lost clocks if any (",+L,...",
+ * process (mmDataFirstCat()), the origins of the mark +A (mmAwayFromCat()), then the lost clocks if any (",+L,...",
  * mmDataLostCat()), then the state of mm_gaps (mmGapsCat()). */
 sds replicationMMDataCoverAux(void) {
     sds out = sdscatprintf(sdsempty(), "%s|%s|%.*s:%llu", mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-",
@@ -10655,7 +10767,7 @@ sds replicationMMDataCoverAux(void) {
         out = sdscatprintf(out, ",%s:%llu", origin, (unsigned long long)p->dcover);
     }
     dictReleaseIterator(di);
-    if (!mmClusterProto()) out = mmGapsCat(mmDataLostCat(mmDataFirstCat(mmDataTagsCat(sdscat(out, ",+T")))));
+    if (!mmClusterProto()) out = mmGapsCat(mmDataLostCat(mmAwayFromCat(mmDataFirstCat(mmDataTagsCat(sdscat(out, ",+T"))))));
     return out;
 }
 
@@ -43969,6 +44081,36 @@ static uint64_t mmDataCoverOwnTo(const char *host, int port) {
     return mm_dcover.own_loaded > mm_dcover.own_merged ? mm_dcover.own_loaded : mm_dcover.own_merged;
 }
 
+static int mmRdbFilterOriginKnown(const char *origin);
+
+/* Return 1 if this process merged an RDB of each other node that it knows (mmRdbFilterOriginKnown()). */
+static int mmAwayMergedAll(void) {
+    dict *known[] = {server.mm_origin_progress, mm_forgotten};
+    int all = mm_dcover.merged_from && dictSize(mm_dcover.merged_from);
+    for (int d = 0; d < 2; d++) {
+        if (known[d] == NULL) continue;
+        dictIterator *di = dictGetIterator(known[d]);
+        dictEntry *de;
+        while (all && (de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            if (!strcasecmp(origin, server.mm_origin_id) || !mmRdbFilterOriginKnown(origin)) continue;
+            all = dictFind(mm_dcover.merged_from, origin) != NULL;
+        }
+        dictReleaseIterator(di);
+    }
+    return all;
+}
+
+/* The own writes of an earlier process that this node can lack: those above *base and below the start of this process
+ * (*floor), as in mmRestartCoverState(). Return 0 if it lacks none: it started from its last save, or it merged an RDB of
+ * each node that can have them. */
+static int mmAwayOwnLost(uint64_t *base, uint64_t *floor) {
+    *base = mm_dcover.own_loaded > mm_dcover.own_merged ? mm_dcover.own_loaded : mm_dcover.own_merged;
+    *floor = mm_dcover.own_floor;
+    if (*base >= *floor) return 0;
+    return mm_dcover.floor_unknown || (mm_dcover.lost_start && mm_dcover.own_gen > 1 && !mmAwayMergedAll());
+}
+
 /* "<origin>:<data cover>,..." for this node (own) and each origin with a data cover (spec 007 D15: each
  * write of the origin up to that clock is in the data), with the forgotten origins. */
 static sds mmDataCoverProgress(uint64_t own) {
@@ -44827,6 +44969,61 @@ static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwa
     side->limit = lacks->gc - 1 < side->all ? lacks->gc - 1 : side->all;
 }
 
+/* Return 1 if the node peer has each write up to clock that this node has from other origins. */
+static int mmAwayHasWrites(const mmAwayNode *peer, const mmAwayNode *self, uint64_t clock) {
+    for (int i = 0; i < self->n; i++) {
+        uint64_t need = self->o[i].cover < clock ? self->o[i].cover : clock;
+        if (self->o[i].written < need) need = self->o[i].written;
+        if (strcasecmp(self->o[i].id, self->own) && mmAwayCover(peer, self->o[i].id) < need) return 0;
+    }
+    return 1;
+}
+
+/* Before the merge raises a data cover: what a completed merge of the RDB of peer does to the mark of this node
+ * (mmAwayMissedNote()). An origin shows its own deletes, so the mark of a peer matters only for the origins that it names, and
+ * this node takes one only if its own cover from before the merge is below the clock of the deletes.
+ * - lacks: the origins with deletes up to the GC cutoff of the peer that this node did not get. The RDB shows them, but a
+ *   filtered RDB does not.
+ * - takes: the origins of the mark of the peer whose deletes this node did not get either.
+ * - ends: the entries of mm_gaps.from that end. The peer does not name the origin, has its writes up to the clock, and has
+ *   each other write that this node has up to it: a missing key is then a delete that this merge finds. The clock does
+ *   not count for an origin that this node does not know any more (mmRdbFilterOriginKnown()).
+ * A node that can lack own writes of an earlier process (mmAwayOwnLost()) counts itself as any other origin, and its own
+ * cover ends no mark of a peer (lost_base, lost_floor of the peer). */
+static void mmAwayMarkPlan(const mmAwayNode *self, const mmAwayNode *peer, const mmGaps *peer_gaps, uint64_t lost_base, uint64_t lost_floor) {
+    uint64_t base, floor;
+    int lost = mmAwayOwnLost(&base, &floor), peer_all = peer_gaps->away && peer_gaps->from.n == 0;
+    mm_away.marks = 1;
+    mm_away.peer_from = peer_gaps->from;
+    for (int i = 0; i < peer->n + peer_gaps->from.n; i++) {
+        int named = i >= peer->n;
+        const char *id = named ? peer_gaps->from.o[i - peer->n].id : peer->o[i].id;
+        uint64_t need = named ? peer_gaps->from.o[i - peer->n].clock : peer->o[i].max < peer->gc ? peer->o[i].max
+                                                                                                 : peer->gc;
+        uint64_t cover = mmAwayCover(self, id);
+        if (!strcasecmp(id, self->own)) {
+            if (!lost) continue;
+            if (need > floor) need = floor;
+            cover = base;
+        }
+        if (cover < need) mmAwayFromAdd(named ? &mm_away.takes : &mm_away.lacks, id, need, 0);
+    }
+    if (peer_all) {
+        mm_away.takes.all = mm_away.lacks.n > 0;
+        return;
+    }
+    mm_away.ends_all = mmAwayHasWrites(peer, self, mm_gaps.missed) && (lost_base >= lost_floor || lost_base >= mm_gaps.missed);
+    for (int i = 0; i < mm_gaps.from.n; i++) {
+        const char *id = mm_gaps.from.o[i].id;
+        uint64_t clock = mm_gaps.from.o[i].clock, need = clock, cover = mmAwayCover(peer, id);
+        for (int j = 0; j < self->n; j++)
+            if (!strcasecmp(self->o[j].id, id) && self->o[j].written < need) need = self->o[j].written;
+        if (!strcasecmp(id, peer->own) && lost_base < lost_floor && clock > lost_base) cover = lost_base;
+        if (mmAwayFromFind(&peer_gaps->from, id) < 0 && (cover >= need || !mmRdbFilterOriginKnown(id)) && mmAwayHasWrites(peer, self, clock))
+            mmAwayFromAdd(&mm_away.ends, id, clock, 0);
+    }
+}
+
 /* What the node lacks had, for mmAwayTest(), mmAwayElemLost() and mmAwayElemComplete(). */
 static void mmAwaySideCovers(mmAwaySide *side, const mmAwayNode *lacks, const mmGaps *gaps) {
     side->gaps = *gaps;
@@ -44967,7 +45164,13 @@ static void mmAwayStart(const rdbSaveInfo *rsi) {
         mmAwaySideCovers(&mm_away.out, &peer, &peer_gaps);
         if (removes) {
             mmAwaySideSet(&mm_away.in, &self, &peer, peer_gaps.away);
-            if (replicationMMKeyClockCount(server.mvcc_key_clock)) mmAwaySideSet(&mm_away.out, &peer, &self, mm_gaps.away);
+            if (replicationMMKeyClockCount(server.mvcc_key_clock)) {
+                uint64_t lost_base, lost_floor;
+                mmAwayFrom from;
+                mmAwaySideSet(&mm_away.out, &peer, &self, mm_gaps.away);
+                mmAwayFromParse(rsi->mm_data_cover_aux, &from, &lost_base, &lost_floor);
+                mmAwayMarkPlan(&self, &peer, &peer_gaps, lost_base, lost_floor);
+            }
         }
         mm_away.elems = rsi->mm_away_elems;
         mm_away.ages = rsi->mm_away_elems && rsi->mm_away_ages;
@@ -45905,26 +46108,60 @@ int replicationMMAwayWaits(void) {
 }
 
 static void mmAwayMark(void) {
+    mmAwayFrom *f = &mm_gaps.from;
+    if (!replicationMMAwayWaits()) {
+        int n = 0;
+        for (int i = 0; i < f->n; i++)
+            if (!f->o[i].waits) f->o[n++] = f->o[i];
+        f->n = n;
+        f->over = f->all;
+    }
     mm_gaps.away = replicationMMAwayWaits() || mm_gaps.missed != 0;
 }
 
 /* The merge raises the data covers of this node, but its RDB does not show each delete below them: the peer still has keys that
  * wait for their removal there, or it left out keys (a filtered RDB). If this node did not get these deletes, it keeps the mark
- * +A until it merged all keys of a node without the mark that has all these writes. So a later merge with any node still
- * finds the deletes, and a node that removed the keys does not take them back from this node. */
+ * +A, with the origins that made them (mm_gaps.from), until it merged all keys of a node that shows the deletes of these
+ * origins and has all these writes (mmAwayMarkPlan()). So a later merge with any node still finds the deletes, and a node that
+ * removed the keys does not take them back from this node. Two nodes with the mark do not keep it for each other: each
+ * ends the origins that the other one does not name. A mark for each origin (an older version) takes the names of the peer.
+ * In cluster mode the mark is always for each origin. */
 static void mmAwayMissedNote(void) {
-    if (!mm_away.out.passed) return;
+    mmAwayFrom *f = &mm_gaps.from;
     int missed = mm_gaps.missed != 0;
-    if (mm_away.filtered || mm_away.peer_away)
-        mm_gaps.missed = mmProofNow();
-    else if (mm_away.out.whole)
-        mm_gaps.missed = 0;
+    if (mmClusterProto()) {
+        if (!mm_away.out.passed) return;
+        if (mm_away.filtered || mm_away.peer_away)
+            mm_gaps.missed = mmProofNow();
+        else if (mm_away.out.whole)
+            mm_gaps.missed = 0;
+    } else {
+        if (!mm_away.marks) return;
+        if (missed && !mmAwayFromMissed(f)) f->all = 1;
+        if (mm_away.filtered) {
+            mmAwayFromJoin(f, &mm_away.lacks, 0);
+        } else {
+            for (int i = 0; i < f->n; i++) {
+                int e = mmAwayFromFind(&mm_away.ends, f->o[i].id);
+                if (e >= 0 && mm_away.ends.o[e].clock >= f->o[i].clock) f->o[i].waits = 1;
+            }
+            if (f->all && mm_away.ends_all) {
+                f->all = f->over = 0;
+                mmAwayFromJoin(f, &mm_away.peer_from, 0);
+            }
+            mmAwayFromJoin(f, &mm_away.lacks, 1);
+        }
+        mmAwayFromJoin(f, &mm_away.takes, 0);
+        if (!f->all && !mmAwayFromMissed(f))
+            mm_gaps.missed = 0;
+        else if (!missed || mm_away.filtered || mm_away.takes.n || mm_away.takes.all)
+            mm_gaps.missed = mmProofNow();
+    }
     if (!missed && mm_gaps.missed)
         serverLog(LL_NOTICE, "MM merge: this node can still have keys that another node deleted while this node was away, because %s. The next merges of this node get all keys of the peer, until one of them shows these deletes.",
                   mm_away.peer_away ? "the peer did not remove its keys yet" : "the RDB of the peer left out keys");
     else if (missed && mm_gaps.missed == 0)
         serverLog(LL_NOTICE, "MM merge: this merge shows the keys that another node deleted while this node was away.");
-    mmAwayMark();
 }
 
 /* The merge is done: find the local keys that the peer RDB does not have and that the peer deleted (mmAwayTest()), and the
@@ -45933,7 +46170,10 @@ static void mmAwayMissedNote(void) {
  * tombstone (replicationMMRdbFilterBegin()). The keys go later, after a save (mmAwayCron()). */
 static void mmAwayCollect(const rdbSaveInfo *rsi) {
     mmAwayMissedNote();
-    if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) return;
+    if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) {
+        mmAwayMark();
+        return;
+    }
     unsigned long found = 0, parts = 0;
     unsigned long long clocks = 0;
     dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
@@ -46849,6 +47089,8 @@ void replicationMMRemoveDeletedKeysChanged(void) {
     mmAwayJobClear();
     mm_gaps.missed = 0;
     mm_gaps.away = 0;
+    memset(&mm_gaps.from, 0, sizeof(mm_gaps.from));
+    mm_away.marks = 0;
     mm_away.in.limit = mm_away.out.limit = 0;
 }
 

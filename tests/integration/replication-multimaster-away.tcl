@@ -2469,6 +2469,162 @@ foreach {hold repair} {yes no no no no yes} {
         }
     }
 }
+# The deletes of node i of nodes go to node j while no other link is up, and the removal of the keys on j waits for 60 seconds: its
+# save fails. level: the server level of j.
+proc mma_mark_wait {nodes net i j level} {
+    set a [lindex $nodes $i]
+    set b [lindex $nodes $j]
+    set old [mma_count $a old:*]
+    after 10
+    $a del {*}[$a keys old:*]
+    after 10
+    mma_mark_pad $nodes
+    foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+    wait_for_condition 100 100 {[status $a mvcc_tombstones] == 0} else {fail "[status $a mvcc_tombstones] tombstones"}
+    after 1000
+    $b config set rdb-key-save-delay 200000
+    mma_mark_link $net $i $j heal
+    wait_for_condition 300 100 {[count_log_message $level "saves an RDB with $old keys"] == 1} else {fail "no save"}
+    for {set t 0} {$t < 100 && [status $b mm_away_save_errors] == 0} {incr t} {
+        catch {exec kill -9 [get_child_pid $level]}
+        after 100
+    }
+    assert_equal [list 1 $old] [list [status $b mm_away_save_errors] [status $b mm_away_keys_pending]]
+    $b config set rdb-key-save-delay 0
+}
+
+# The queues of the links that are down lose their frames.
+proc mma_mark_pad {nodes} {
+    set pad [string repeat x 500]
+    for {set t 0} {$t < 60} {incr t} {
+        foreach n $nodes {$n set pad:[status $n mm_origin_id] $pad}
+    }
+}
+
+# Cut or heal the links between the nodes i and j.
+proc mma_mark_link {net i j how} {
+    if {$how eq {cut}} {
+        mm_net_cut $net $i $j reject
+        return
+    }
+    mm_net_control [lindex $net $i] "heal [dict get [lindex $net $j] src]"
+    mm_net_control [lindex $net $j] "heal [dict get [lindex $net $i] src]"
+}
+
+# Return 1 if an RDB of node n names the origin in its mark (mmAwayFromCat()).
+proc mma_mark_names {n origin} {
+    $n config set rdbcompression no
+    wait_for_condition 100 100 {![catch {$n save} err]} else {fail $err}
+    set f [open [file join [lindex [$n config get dir] 1] [lindex [$n config get dbfilename] 1]] rb]
+    set data [read $f]
+    close $f
+    return [regexp "$origin:a\[0-9\]+" $data]
+}
+
+# A deletes the keys and then gets a second RDB of B, whose keys still wait and whose GC cutoff passed the cover of A for C. The
+# keys that B has too many are deletes of A, so A does not take the mark. If A had it, A and C kept it for each other.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: the node that deleted the keys does not take the mark of a peer that did not remove them yet" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        mm_net_cut $net {0} {1 2} reject
+        wait_for_condition 100 100 {[status $A connected_upstreams] == 0 || [status $A master_link_status] eq {down}} else {fail "the link is up"}
+        after 10
+        $A del {*}[$A keys old:*]
+        mma_mark_pad $nodes
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        after 3000
+        $B config set rdb-key-save-delay 20000 mvcc-tombstone-max-age 1
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[mma_count $A pad:*] == 3 && [status $B mm_away_keys_removed] == 20} else {fail "B did not remove the keys"}
+        $B config set rdb-key-save-delay 0
+        mm_net_heal $net
+        wait_for_condition 300 100 {
+            [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [status $C mm_away_keys_pending] == 0
+        } else {
+            fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        assert_equal {0 0 0} [lmap n $nodes {mma_count $n old:*}]
+        assert_equal 0 [count_log_message -2 "this node can still have keys that another node deleted"]
+        assert_equal {0 0 0} [lmap n $nodes {status $n mm_away_missed}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
+# C merges two times from B while the keys of B wait, and it starts again from its AOF: no RDB of B shows the deletes of A, so C
+# keeps the mark with the name of A. A merge from A shows them.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no appendonly yes} {
+    test "MM away: a node that can lack a delete keeps the mark until a merge shows the delete, also after a restart" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        set id [status $A mm_origin_id]
+        foreach {i j} {0 1 0 2 1 2} {mma_mark_link $net $i $j cut}
+        mma_mark_wait $nodes $net 0 1 -1
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 200 100 {[status $C mm_away_missed] == 1} else {fail "C did not take the mark"}
+        assert_equal 1 [mma_mark_names $C $id]
+        mma_mark_link $net 1 2 cut
+        mma_mark_pad $nodes
+        set merges [count_log_message 0 "changes. New replication ID"]
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 200 100 {[count_log_message 0 "changes. New replication ID"] > $merges} else {fail "C did not merge again"}
+        assert_equal {1 20 20} [list [status $C mm_away_missed] [mma_count $C old:*] [status $B mm_away_keys_pending]]
+        mma_mark_link $net 1 2 cut
+        after 1500
+        $C config rewrite
+        restart_server 0 true false
+        set C [srv 0 client]
+        set nodes [list $A $B $C]
+        assert_equal {1 20 1} [list [status $C mm_away_missed] [mma_count $C old:*] [mma_mark_names $C $id]]
+        mma_mark_link $net 0 2 heal
+        wait_for_condition 300 100 {[status $C mm_away_missed] == 0 && [mma_count $C old:*] == 0} else {fail "C did not remove the keys: [$C info multimaster]"}
+        mm_net_heal $net
+        wait_for_condition 900 100 {
+            [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [status $B mm_away_keys_pending] == 0
+        } else {
+            fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        assert_equal {0 0 0} [lmap n $nodes {mma_count $n old:*}]
+        assert_equal {0 0 0} [lmap n $nodes {status $n mm_away_missed}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
+# A starts again from an RDB from before its deletes. B got them, but its keys still wait: the RDB of B does not show A its own
+# lost deletes, so A takes the mark for itself.
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a node that lost its own deletes takes the mark for itself" {
+        lassign $nodes A B
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        $A save
+        set id [status $A mm_origin_id]
+        mma_mark_link $net 0 1 cut
+        mma_mark_wait $nodes $net 0 1 0
+        wait_for_condition 200 100 {[mma_count $A pad:*] == 2} else {fail "A did not merge from B"}
+        $A config rewrite
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        set A [srv -1 client]
+        set nodes [list $A $B]
+        wait_for_condition 200 100 {[status $A mm_restart_repair] == 0 && [mma_count $A pad:*] == 2} else {fail "no repair after the restart"}
+        assert_equal {1 20 20} [list [status $A mm_away_missed] [mma_count $A old:*] [status $B mm_away_keys_pending]]
+        assert_equal 1 [mma_mark_names $A $id]
+        wait_for_condition 900 100 {[status $B mm_away_keys_pending] == 0} else {fail "the keys of B still wait"}
+        mma_mark_link $net 0 1 cut
+        mma_mark_pad $nodes
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[mma_count $A old:*] == 0 && [mma_equal $nodes]} else {
+            fail "the deletes are lost: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        assert_equal {0 0} [lmap n $nodes {status $n mm_away_missed}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
 # After a failed save the node tries again in 60 seconds. The GC cutoff passes the new writes before that, and their log entries
 # stay until the removal.
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
@@ -2755,7 +2911,7 @@ mma_mesh 2 [list rreplay-pending-max-entries $pending repl-backlog-size 10mb mul
         }
         mm_net_heal $net
         if {$slow} {
-            wait_for_log_messages 0 {"*because the peer did not remove its keys yet*"} 0 300 50
+            wait_for_log_messages 0 {"*elements of keys of the peer are not added: this node had them and deleted them*"} 0 300 50
         }
         if {$limit} {
             wait_for_condition 300 100 {[$P exists late:string] && ![$A exists late:string]} else {fail "the late write did not come"}

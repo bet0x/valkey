@@ -1479,7 +1479,9 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   `mm_data_cover_compared`: 1 if this node had equal data with all members after its last such range (a few seconds after
   the links are up). It is for keys that only partial writes made.
   `mm_away_missed`: 1 if this node merged from a node that still had such keys to remove (three or more nodes, not in cluster
-  mode). This node can then have the same keys. Its next merges are full, and the first one that shows the deletes ends this.
+  mode). This node can then have the same keys. Its next merges are full, and the first one that shows the deletes ends this:
+  a merge from the node that deleted the keys, or from a node that removed them. A restart does not end it. The node that
+  deleted the keys does not get this state, except after a crash in which it lost its own deletes.
   With `mm-divergence-repair no`, that merge comes only when a link to one of the nodes comes back.
 - In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
   In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
