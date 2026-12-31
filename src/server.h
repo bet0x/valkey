@@ -1439,6 +1439,8 @@ typedef struct ClientReplicationData {
     off_t repldboff;                         /* Replication DB file offset. */
     off_t repldbsize;                        /* Replication DB file size. */
     sds replpreamble;                        /* Replication DB preamble. */
+    struct mmSyncFile *mm_sync_file;         /* The growing file of the full sync of this replica (mm_sync_file.c), or NULL. */
+    size_t mm_sync_file_refused;             /* The length of the last write from it that the link did not take, or 0. */
     long long read_reploff;                  /* Read replication offset if this is a primary. */
     long long reploff;                       /* Applied replication offset if this is a primary. */
     long long repl_applied;                  /* Applied replication data count in querybuf, if this is a replica. */
@@ -2974,6 +2976,12 @@ struct valkeyServer {
     unsigned long long mm_snapshot_restarts;                     /* Forkless saves that multi-master stopped and started again later. */
     unsigned long long mm_aof_forkless_rewrites;                 /* AOF rewrites that started without a fork. */
     int mm_snapshot_use_fork;                                    /* The next save uses fork: the check of the last forkless save failed. */
+    unsigned long long mm_sync_files;                            /* Full syncs without a fork, by a temporary file (mm_sync_file.c). */
+    unsigned long long mm_sync_file_no_space;                    /* Full syncs that used fork because the disk had too little free space for the file. */
+    unsigned long long mm_sync_file_failed;                      /* Full syncs without a fork that stopped with an error. */
+    unsigned long long mm_sync_file_disk_full;                   /* Of mm_sync_file_failed: the disk became full. */
+    unsigned long long mm_merge_dropped_syncs;                   /* Replicas whose full sync a merge with changes of this node stopped. */
+    int mm_sync_use_fork;                                        /* The next full sync uses fork: the last one without a fork failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
     unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
     unsigned long long mm_merge_filtered_keys;                   /* Keys in the filtered peer RDBs. */
@@ -4610,6 +4618,7 @@ void abortFailover(const char *err);
 const char *getFailoverStateString(void);
 sds getReplicaPortString(void);
 int sendCurrentOffsetToReplica(client *replica, int dbid);
+void replicationSyncFileSent(client *replica);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
@@ -4668,7 +4677,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal);
 void killAppendOnlyChild(void);
 int aofRewriteInProgress(void);
 void aofForklessRewriteDone(int ok, int stopped);
-int aofForklessRewriteStops(int check_failed);
+void aofForklessUseFork(void);
 void restartAOFAfterSYNC(void);
 void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);

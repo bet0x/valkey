@@ -25,6 +25,7 @@
 
 #include "server.h"
 #include "mm_snapshot.h"
+#include "mm_sync_file.h"
 #include "mm_list.h"
 #include "mm_ops.h"
 #include "forkless.h"
@@ -74,6 +75,7 @@ static struct {
     uint64_t digest;
     uint64_t saved_digest;
     int failed;
+    mmSnapOwner owner;
 } snap;
 
 /* DEBUG MM-SNAPSHOT. sums: the check of each state at T0 (verify), by table. */
@@ -99,9 +101,10 @@ static dictType mmSnapKeySetType = {
 
 /* ---- The header ---- */
 
-/* Return 1 if a forkless save to disk needs the state of the keys of this module. */
+/* Return 1 if a forkless save to disk needs the state of the keys of this module: on a multi-master node, and on a replica
+ * that applies the frames of its primary with the multi-master rules. */
 int mmSnapNeeded(void) {
-    return server.active_replica && server.multi_master;
+    return replicationMMRules();
 }
 
 void mmSnapHeaderBegin(void) {
@@ -128,16 +131,19 @@ struct mmSnapWriter {
     rio side[MM_SNAP_TABLES + 1];
     FILE *file[MM_SNAP_TABLES + 1];
     int keys_db;
+    int kc_compat;
 };
 
 /* The writer of a save with the header in memory (it takes header). path: the name of the temporary file of the save.
- * complete 0: the header has an error, and the caller only frees the writer. */
-mmSnapWriter *mmSnapHeaderEnd(sds header, const char *path, int complete) {
+ * complete 0: the header has an error, and the caller only frees the writer. kc_compat: write the key clocks in the older
+ * format (rdbSaveMVCCKeyClocksCompat()). */
+mmSnapWriter *mmSnapHeaderEnd(sds header, const char *path, int complete, int kc_compat) {
     capturing = 0;
     mmSnapWriter *w = zcalloc(sizeof(*w));
     w->header = header;
     w->path = sdsnew(path);
     w->keys_db = -1;
+    w->kc_compat = kc_compat;
     if (!complete) return w;
     long long last = 0;
     for (int t = 0; t < MM_SNAP_TABLES; t++) {
@@ -212,6 +218,7 @@ rio *mmSnapWriterKeyRio(mmSnapWriter *w, rio *rdb, int **cur_db) {
 static int mmSnapWriteFields(mmSnapWriter *w, rio *out, int t, sds data) {
     static const char *prefix[MM_SNAP_TABLES] = {"mm-ops-", "mvcc-kc-", "mm-list-", "mm-gcmarks-", "mm-partial-", "mvcc-elems-"};
     char name[64];
+    if (t == MM_SNAP_CLOCKS && w->kc_compat) return rdbSaveMVCCKeyClocksCompat(out, data, &w->id[t]);
     if (t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL) {
         int len = snprintf(name, sizeof(name), "%s%lu", prefix[t], w->id[t]++);
         ssize_t rc = t == MM_SNAP_CLOCKS ? rdbSaveAuxField(out, name, len, data, sdslen(data))
@@ -276,10 +283,10 @@ static uint64_t mmSnapSum(const char *s, size_t len) {
 
 /* Multi-master stops the forkless save. It starts again later: a save of the node as a scheduled BGSAVE, the save before
  * the removal of the keys that a peer deleted by its own cron (mmAwayCron()), an AOF rewrite as a scheduled rewrite
- * (aofForklessRewriteDone()). */
+ * (aofForklessRewriteDone()). For a full sync the replicas ask again. */
 void mmSnapSaveAgain(void) {
     server.mm_snapshot_restarts++;
-    if (aofForklessRewriteStops(0)) return;
+    if (snap.owner != MM_SNAP_SAVE) return;
     if (!replicationMMAwaySaveAgain()) server.rdb_bgsave_scheduled = 1;
 }
 
@@ -287,12 +294,14 @@ static void mmSnapFail(const char *what, int t, const_sds mk) {
     if (snap.failed) return;
     snap.failed = 1;
     server.mm_snapshot_check_failures++;
-    if (!aofForklessRewriteStops(1)) server.mm_snapshot_use_fork = 1;
+    if (snap.owner == MM_SNAP_SAVE) server.mm_snapshot_use_fork = 1;
+    if (snap.owner == MM_SNAP_AOF) aofForklessUseFork();
     mmSnapSaveAgain();
     sds key = mk == NULL || server.hide_user_data_from_log ? sdsempty() : sdscatrepr(sdsnew(" key "), mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
     serverLog(LL_WARNING,
-              "forkless-save: the check of the multi-master state failed: %s (table %s%.200s). The file is deleted, and a save with fork is scheduled.",
-              what, t >= 0 ? mm_snap_names[t] : "none", key);
+              "forkless-save: the check of the multi-master state failed: %s (table %s%.200s). The file is deleted, and %s.",
+              what, t >= 0 ? mm_snap_names[t] : "none", key, snap.owner == MM_SNAP_SYNC ? "the next full sync uses fork" : snap.owner == MM_SNAP_AOF ? "an AOF rewrite with fork is scheduled"
+                                                                                                                                                     : "a save with fork is scheduled");
     sdsfree(key);
 }
 
@@ -691,9 +700,13 @@ static void mmSnapVerifyStart(int t) {
     mm_snap_encoding--;
 }
 
-/* Start the save of the state of the keys, in the same step of the main thread as the header and the iterator. */
-void mmSnapStart(bgIterator *it) {
+/* Start the save of the state of the keys, in the same step of the main thread as the header and the iterator. owner: the
+ * user of the save. A write over the file size limit of the process sends SIGXFSZ, which stops the process. With a fork this
+ * was only the child. Without the signal it is a write error of the save (EFBIG). */
+void mmSnapStart(bgIterator *it, mmSnapOwner owner) {
+    signal(SIGXFSZ, SIG_IGN);
     memset(&snap, 0, sizeof(snap));
+    snap.owner = owner;
     snap.it = it;
     snap.tables[MM_SNAP_OPS] = mmOpsSnapTable(MM_SNAP_OPS);
     snap.tables[MM_SNAP_MARKS] = mmOpsSnapTable(MM_SNAP_MARKS);
@@ -750,6 +763,10 @@ void mmSnapDebugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(sub, "drop-hook") && c->argc == 4) {
         snap_debug.drop = t >= 0 ? 1 << t : (strcasecmp(objectGetVal(c->argv[3]), "all") ? 0 : -1);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(sub, "sync-free") && c->argc == 4) {
+        if (getLongLongFromObjectOrReply(c, c->argv[3], &n, NULL) != C_OK) return;
+        mmSyncFileDebugFree(n);
         addReply(c, shared.ok);
     } else if (!strcasecmp(sub, "passed") && c->argc == 5 && t >= 0) {
         uint64_t dbid_be = htonu64((uint64_t)c->db->id);

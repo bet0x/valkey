@@ -59,6 +59,7 @@
 #include "util.h"
 #include "forkless.h"
 #include "mm_snapshot.h"
+#include "mm_sync_file.h"
 
 #include "eval.h"
 #include "bgiteration.h"
@@ -7356,6 +7357,7 @@ static sds genMultiMasterInfoString(sds info) {
                         replicationMMClockAheadHeldLinks());
     info = sdscatprintf(info, "mm_forkless_frame_waits:%llu\r\nmm_forkless_claim_waits:%llu\r\n", server.mm_forkless_frame_waits,
                         server.mm_forkless_claim_waits);
+    info = mmSyncFileCatInfo(info);
     info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info, "mm_merge_elems_moved:%llu\r\n", server.mm_merge_elems_moved);
     info = sdscatprintf(info, "mm_merge_elems_decoded:%llu\r\n", server.mm_merge_elems_decoded);

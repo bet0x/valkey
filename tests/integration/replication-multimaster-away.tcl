@@ -119,7 +119,9 @@ foreach {size how aof forkless} {2 age no yes 3 memory yes no} {
             assert_equal 80 [mma_count $P old*]
             set last_save [status $P rdb_last_save_time]
             if {$forkless} {
-                # The first save fails its check (a change without its hook), so the next one uses fork.
+                # The first save fails its check (a change without its hook), so the next one uses fork. The full syncs of P use
+                # fork (no disk space), so that the save that waits is the save before the removal.
+                $P debug mm-snapshot sync-free 1000
                 $P debug mm-snapshot pause clocks 1
                 $P debug mm-snapshot drop-hook all
             }

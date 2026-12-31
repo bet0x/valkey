@@ -1708,6 +1708,29 @@ static int mvccSaveKeyClockCompat(rio *rdb, unsigned long id, sds key, uint64_t 
     return rc == -1 ? -1 : 0;
 }
 
+/* Save a batch of key clocks (rdbMVCCKeyClockAppend()) in the older format, for a replica that does not read batches. id: the
+ * number of the next field. The thread of a forkless save calls this function. */
+int rdbSaveMVCCKeyClocksCompat(rio *rdb, const_sds batch, unsigned long *id) {
+    for (const char *p = batch, *end = batch + sdslen(batch); p < end;) {
+        uint64_t ts_be;
+        uint32_t keylen_be, tb_be;
+        memcpy(&ts_be, p, sizeof(ts_be));
+        memcpy(&keylen_be, p + sizeof(ts_be), sizeof(keylen_be));
+        memcpy(&tb_be, p + sizeof(ts_be) + sizeof(keylen_be), sizeof(tb_be));
+        p += sizeof(ts_be) + sizeof(keylen_be) + sizeof(tb_be);
+        uint32_t keylen = ntohl(keylen_be), tb = ntohl(tb_be);
+        sds key = sdsnewlen(p, keylen);
+        p += keylen;
+        sds tie = tb ? sdsnewlen(p, tb - 1) : NULL;
+        if (tb) p += tb - 1;
+        int rc = mvccSaveKeyClockCompat(rdb, (*id)++, key, ntohu64(ts_be), tie);
+        sdsfree(key);
+        sdsfree(tie);
+        if (rc == -1) return C_ERR;
+    }
+    return C_OK;
+}
+
 /* A clock of the AUX field name of an RDB that is not a valid MVCC clock (mvccClockValid()): the RDB is not valid and
  * the load stops (mvcc_bad_clocks). */
 static void rdbBadMVCCClock(const char *name, const char *value) {
@@ -2597,7 +2620,7 @@ int isSaveInProgress(void) {
  * module can handle a forkless save. Otherwise fall back to a fork-based save
  * and log why, so the fallback is not silent.
  * With multi-master a forkless save has the MM state of the keys from its start (mm_snapshot.c). After a forkless save
- * whose check failed, the next save uses fork. A full sync always uses fork (startBgsaveForReplication()). */
+ * whose check failed, the next save uses fork. For a full sync see startBgsaveForReplication(). */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 

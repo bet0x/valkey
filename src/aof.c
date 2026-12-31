@@ -4256,12 +4256,9 @@ void aofForklessRewriteDone(int ok, int stopped) {
     }
 }
 
-/* Multi-master stops the running forkless save. Return 0 if it is not the save of an AOF base. check_failed: the next
- * rewrite uses fork. */
-int aofForklessRewriteStops(int check_failed) {
-    if (!isForklessAofSaveActive()) return 0;
-    if (check_failed) aof_forkless.use_fork = 1;
-    return 1;
+/* The check of a base without a fork failed: the next rewrite uses fork. */
+void aofForklessUseFork(void) {
+    aof_forkless.use_fork = 1;
 }
 
 /* This is how rewriting of the append only file in background works:

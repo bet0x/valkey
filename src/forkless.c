@@ -5,6 +5,7 @@
 #include "rdb.h"
 #include "bio.h"
 #include "mm_snapshot.h"
+#include "mm_sync_file.h"
 
 static const void *PROCESS_COMPLETE_ITEM = (void *)-1;
 static const int SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS = 200;
@@ -21,6 +22,8 @@ typedef struct {
     bool cancel_requested; /* Set by a cancel that arrives after iteration finished. */
     mmSnapWriter *mm;      /* The multi-master state of the keys (mm_snapshot.c), or NULL. */
     int aof;               /* The file is the base of an AOF rewrite: it is not a save of the node (aofForklessRewriteDone()). */
+    mmSyncFile *sync;      /* A save to disk that is the temporary file of a full sync (mm_sync_file.c), or NULL. */
+    int rdbver;            /* The RDB version for sync. */
     int write_target;
     union {
         struct {
@@ -66,7 +69,8 @@ static pthread_mutex_t forkless_rename_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int forklessSaveShouldAbort(rio *r) {
     static_assert(offsetof(forklessSaveInfo, save_rio) == 0, "rio must be castable to forklessSaveInfo");
     forklessSaveInfo *saveInfo = (forklessSaveInfo *)r;
-    return saveInfo->iterator && bgIteratorIsTerminating(saveInfo->iterator);
+    if (saveInfo->iterator && bgIteratorIsTerminating(saveInfo->iterator)) return 1;
+    return saveInfo->sync && mmSyncFileStopped(saveInfo->sync, r->processed_bytes);
 }
 
 
@@ -314,6 +318,7 @@ static void *forklessSaveProcessor(void *arg) {
     /* The target RDB version: a disk save always emits the current version; a
      * socket save emits the version negotiated for its cohort. */
     int save_rdbver = (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) ? saveInfo->u.repl.rdbver : RDB_VERSION;
+    if (saveInfo->sync) save_rdbver = saveInfo->rdbver;
 
     const unsigned statsIntervalMs = 1000;
     monotime lastStatsTime;
@@ -402,6 +407,7 @@ static void *forklessSaveProcessor(void *arg) {
 
         if (elapsedMs(lastStatsTime) >= statsIntervalMs) {
             elapsedStart(&lastStatsTime);
+            if (saveInfo->sync && err == C_OK) err = mmSyncFilePublish(saveInfo->sync, saveInfo->save_rio.processed_bytes);
             atomic_store_explicit(&server.stat_current_save_keys_processed, items, memory_order_relaxed);
         }
     }
@@ -535,8 +541,8 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     /* A cancel must not count as a failed save, so skip the metrics that set
      * lastbgsave_status (like the fork child's SIGUSR1 whitelist). The save of a
      * multi-master node before it removes keys is not the save of the node. */
-    int away = saveInfo->write_target == RDB_WRITE_TARGET_DISK && replicationMMAwaySaveDone(success);
-    if (!cancelled && !away && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
+    int away = saveInfo->write_target == RDB_WRITE_TARGET_DISK && !saveInfo->sync && replicationMMAwaySaveDone(success);
+    if (!cancelled && !away && !saveInfo->sync && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->err_code, time(NULL));
     }
     /* startSaving() fired the persistence start event in this process, so a
@@ -554,7 +560,7 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     }
 
     /* Notify replicas waiting for BGSAVE to complete */
-    updateReplicasWaitingBgsave(success ? C_OK : C_ERR, saveInfo->write_target);
+    if (!saveInfo->sync) updateReplicasWaitingBgsave(success ? C_OK : C_ERR, saveInfo->write_target);
 
     currentForklessSave = NULL;
     iteratorOwnsIncomingReplication = false;
@@ -700,6 +706,18 @@ static void freeAbandonedForklessReplica(client *c) {
     freeClient(c);
 }
 
+/* The end of the save for the temporary file of a full sync: the footer, then the replicas get the rest of the file. */
+static void forklessSyncFileComplete(forklessSaveInfo *saveInfo) {
+    if (mmSnapFailed()) saveInfo->err_code = C_ERR;
+    if (!saveInfo->terminated && saveInfo->err_code == C_OK)
+        saveInfo->err_code = rdbWriteFooter(&saveInfo->save_rio, REPLICA_REQ_NONE) == C_ERR ? C_ERR : C_OK;
+    saveInfo->bytes_written = saveInfo->save_rio.processed_bytes;
+    int ok = !saveInfo->terminated && saveInfo->err_code == C_OK;
+    int cancelled = saveInfo->terminated && saveInfo->err_code == C_OK;
+    if (!mmSyncFileSaveEnd(saveInfo->sync, saveInfo->save_rio.processed_bytes, ok, cancelled) && ok) saveInfo->err_code = C_ERR;
+    cleanupSaveInfoAndEmitEndMetrics(saveInfo);
+}
+
 static void forklessSaveComplete(bool terminated, void *privdata) {
     serverAssert(onServerMainThread());
     serverLog(LL_NOTICE, "forkless-save: completion proc - %s", (terminated) ? "terminated" : "ok");
@@ -715,7 +733,9 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
         saveInfo->mm = NULL;
     }
 
-    if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) {
+    if (saveInfo->sync) {
+        forklessSyncFileComplete(saveInfo);
+    } else if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) {
         /* Abandoned forkless replicas are usually freed by the timer proc, but
          * drain the queue here too: anything queued after the last timer tick and
          * before this sync completion must be freed now. */
@@ -772,7 +792,7 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
 
     if (!saveInfo->aof) {
         serverLog(LL_NOTICE, "Using forkless save for next backup");
-        rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->write_target);
+        rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->sync ? RDB_WRITE_TARGET_SOCKET : saveInfo->write_target);
     }
     int rdbflags = saveInfo->aof ? RDBFLAGS_AOF_PREAMBLE : RDBFLAGS_NONE;
     startSaving(RDBFLAGS_FORKLESS_SAVE | rdbflags);
@@ -807,7 +827,7 @@ static void startBackgroundThread(forklessSaveInfo *saveInfo) {
 
 static void forklessMarkSaveFailed(forklessSaveInfo *saveInfo) {
     saveInfo->err_code = C_ERR;
-    if (saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
+    if (saveInfo->write_target == RDB_WRITE_TARGET_DISK && !saveInfo->sync) {
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, C_ERR, time(NULL));
     }
     rdbClearSaveState(time(NULL));
@@ -827,11 +847,11 @@ static void initSaveFileRio(forklessSaveInfo *saveInfo, FILE *file) {
 
 /* Multi-master: the header of the save goes to memory. The background thread writes it with the state of the keys, which
  * the main thread reads in time slices (mm_snapshot.c). */
-static int forklessRenderMMHeader(forklessSaveInfo *saveInfo) {
+static int forklessRenderMMHeader(forklessSaveInfo *saveInfo, const char *path, int req, int rdbver, int kc_compat) {
     rioInitWithBuffer(&saveInfo->save_rio, sdsempty());
     mmSnapHeaderBegin();
-    int rc = forklessSaveCommonStart(saveInfo, REPLICA_REQ_NONE, RDB_VERSION);
-    saveInfo->mm = mmSnapHeaderEnd(saveInfo->save_rio.io.buffer.ptr, saveInfo->u.file.temp_file, rc == C_OK);
+    int rc = forklessSaveCommonStart(saveInfo, req, rdbver);
+    saveInfo->mm = mmSnapHeaderEnd(saveInfo->save_rio.io.buffer.ptr, path, rc == C_OK, kc_compat);
     return rc;
 }
 
@@ -876,7 +896,7 @@ int forklessSaveToDisk(const char *filename) {
 
     int rc;
     if (mmSnapNeeded()) {
-        rc = forklessRenderMMHeader(saveInfo);
+        rc = forklessRenderMMHeader(saveInfo, saveInfo->u.file.temp_file, REPLICA_REQ_NONE, RDB_VERSION, 0);
         initSaveFileRio(saveInfo, file);
         if (server.rdb_checksum) saveInfo->save_rio.update_cksum = rioGenericUpdateChecksum;
     } else {
@@ -893,7 +913,7 @@ int forklessSaveToDisk(const char *filename) {
         goto werr;
     }
     currentForklessSave = saveInfo;
-    if (saveInfo->mm) mmSnapStart(saveInfo->iterator);
+    if (saveInfo->mm) mmSnapStart(saveInfo->iterator, MM_SNAP_SAVE);
 
     atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
     atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
@@ -923,6 +943,41 @@ werr:
     return C_ERR;
 }
 
+/* Start the save of a point in time to the temporary file f of a full sync, on a node with the multi-master rules, for the
+ * replicas of the round (req, rdbver) in REPLICA_STATE_WAIT_BGSAVE_END. It is not a save of the node: it does not change
+ * the state of the last save. kc_compat: the older format of the key clocks. After an error f is free. */
+int forklessSaveToSyncFile(mmSyncFile *f, int req, int rdbver, int kc_compat, int stream_db) {
+    serverAssert(onServerMainThread());
+    serverAssert(currentForklessSave == NULL);
+    serverAssert(!isSaveInProgress());
+
+    forklessSaveInfo *saveInfo = zcalloc(sizeof(forklessSaveInfo));
+    saveInfo->write_target = RDB_WRITE_TARGET_DISK;
+    saveInfo->sync = f;
+    saveInfo->rdbver = rdbver;
+    int rc = forklessRenderMMHeader(saveInfo, mmSyncFilePath(f), req, rdbver, kc_compat);
+    rioInitWithFile(&saveInfo->save_rio, mmSyncFileStream(f));
+    if (server.rdb_checksum) saveInfo->save_rio.update_cksum = rioGenericUpdateChecksum;
+    if (rc == C_OK)
+        saveInfo->iterator = bgIteratorCreateFullScanIter(FORKLESS_SAVE_FILE_ITER_NAME, BGITERATOR_CONSISTENCY_START, NULL,
+                                                          forklessSaveComplete, saveInfo);
+    if (saveInfo->iterator == NULL) {
+        serverLog(LL_WARNING, "forkless-save: error starting the save for a full sync");
+        forklessMarkSaveFailed(saveInfo);
+        mmSnapWriterFree(saveInfo->mm);
+        mmSyncFileSaveEnd(f, 0, 0, 0);
+        zfree(saveInfo);
+        return C_ERR;
+    }
+    currentForklessSave = saveInfo;
+    mmSnapStart(saveInfo->iterator, MM_SNAP_SYNC);
+    atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
+    atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
+    startBackgroundThread(saveInfo);
+    mmSyncFileAttach(f, req, rdbver, stream_db);
+    return C_OK;
+}
+
 /* Write the RDB base of an AOF rewrite to the file tmpfile, with the data of now and the multi-master state. At the end
  * it calls aofForklessRewriteDone(). The caller renames the file. After C_ERR there is no file. */
 int forklessSaveAofBase(const char *tmpfile) {
@@ -940,7 +995,7 @@ int forklessSaveAofBase(const char *tmpfile) {
     saveInfo->aof = 1;
     saveInfo->write_target = RDB_WRITE_TARGET_DISK;
     saveInfo->u.file.temp_file = sdscatfmt(sdsempty(), "%s/%s", cwd, tmpfile);
-    int rc = forklessRenderMMHeader(saveInfo);
+    int rc = forklessRenderMMHeader(saveInfo, saveInfo->u.file.temp_file, REPLICA_REQ_NONE, RDB_VERSION, 0);
     rioInitWithFile(&saveInfo->save_rio, file);
     if (server.aof_rewrite_incremental_fsync) {
         rioSetAutoSync(&saveInfo->save_rio, REDIS_AUTOSYNC_BYTES);
@@ -962,7 +1017,7 @@ int forklessSaveAofBase(const char *tmpfile) {
         return C_ERR;
     }
     currentForklessSave = saveInfo;
-    mmSnapStart(saveInfo->iterator);
+    mmSnapStart(saveInfo->iterator, MM_SNAP_AOF);
     atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
     atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
     startBackgroundThread(saveInfo);
@@ -992,7 +1047,7 @@ void forklessSaveCancel(void) {
 /* Cancels the running forkless save if it streams to replicas. */
 void forklessSaveCancelReplicaSync(void) {
     serverAssert(onServerMainThread());
-    if (currentForklessSave == NULL || currentForklessSave->write_target != RDB_WRITE_TARGET_SOCKET) return;
+    if (currentForklessSave == NULL || (currentForklessSave->write_target != RDB_WRITE_TARGET_SOCKET && !currentForklessSave->sync)) return;
     serverLog(LL_NOTICE, "forkless-save: cancelling the replica sync");
     forklessSaveCancel();
 }

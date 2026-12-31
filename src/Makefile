@@ -606,6 +606,7 @@ ENGINE_SERVER_OBJ = \
     replication.o \
     mm_list.o \
     mm_snapshot.o \
+    mm_sync_file.o \
     mm_ops.o \
     mm_owner.o \
     mm_content.o \

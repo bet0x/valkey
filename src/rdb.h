@@ -38,6 +38,7 @@
 #include "server.h"
 
 ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t vallen);
+int rdbSaveMVCCKeyClocksCompat(rio *rdb, const_sds batch, unsigned long *id);
 sds rdbMVCCKeyClockAppend(sds body, const_sds key, uint64_t ts, const char *tie_break);
 ssize_t rdbSaveAuxFieldVerbatim(rio *rdb, void *key, size_t keylen, void *val, size_t vallen);
 

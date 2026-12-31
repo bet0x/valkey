@@ -47,6 +47,7 @@
 #include "bgiteration.h"
 #include "forkless.h"
 #include "mm_snapshot.h"
+#include "mm_sync_file.h"
 #include "ordered_index.h"
 
 #include <memory.h>
@@ -9468,7 +9469,8 @@ static void mmDataRunsMergeFailed(void) {
  * upstream that the runs of the link hold for (no runs if it is not known yet): the upstream merges this RDB, and an
  * other process of it ignores the claims. These runs need the full sync: the upstream takes their claims only after it
  * merged this RDB (its replication ID and offset, mm_relay_sync). The runs of the link stay if the process of the replica
- * is the same (a merge does not remove data). Not for a save without a fork (it is not a snapshot of one point). */
+ * is the same (a merge does not remove data). The same at the start of a save of one point in time for a full sync without
+ * a fork (mm_sync_file.c), but not for a forkless save by socket: it is not a snapshot of one point. */
 void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return;
     listIter li;
@@ -36455,19 +36457,25 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     rsi.mvcc_kc_compat = kc_compat;
 
     int chosen_save_type = resolveBgsaveType();
+    struct mmSyncFile *sync_file = NULL;
+    int filtered = (req & REPLICA_REQ_MM_FILTER) && replicationMMRdbFilterBegin(req, rdbver, sync_compression_algo);
 
     /* Forkless output can only emit an uncompressed RDB, and on a socket also
      * requires the replica to support inline replication.
-     * For any cohort it cannot serve, fall back to fork. */
+     * For any cohort it cannot serve, fall back to fork.
+     * With the multi-master rules, a cohort with the EOF capability gets the RDB of one point in time by a temporary file
+     * that the node sends while it grows (mm_sync_file.c), in place of the socket. A disk with too little space for it has
+     * none for the RDB of a fork: then the target is the socket. */
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         const char *reason = NULL;
         if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
-        } else if (server.active_replica && server.multi_master) {
-            reason = "a multi-master node needs fork for a full sync";
-        } else if (req & REPLICA_REQ_MM_FILTER) {
+        } else if (filtered) {
             reason = "cohort requested a filtered multi-master RDB";
+        } else if (sync_compression_algo == ALGO_NONE && (mincapa & REPLICA_CAPA_EOF) && replicationMMRules()) {
+            sync_file = mmSyncFileOpen(&reason);
+            socket_target = 1;
         } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
             server.stat_forkless_fallbacks_missing_inband_repl++;
             reason = "replica does not support inline replication";
@@ -36484,7 +36492,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     }
 
     serverLog(LL_NOTICE, "Starting BGSAVE for SYNC with target: %s using: %s, compression: %s, method: %s",
-              (socket_target) ? "replicas sockets" : "disk",
+              sync_file ? "temporary file" : (socket_target) ? "replicas sockets"
+                                                             : "disk",
               (req & REPLICA_REQ_RDB_CHANNEL) ? "dual-channel" : "normal sync",
               compressionAlgoName(sync_compression_algo),
               (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) ? "forkless" : "fork");
@@ -36495,7 +36504,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * the replica after it loads the RDB. On failure the error label unwinds the
      * setup. */
     long long offset =
-        (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target) ? -1 : getPsyncInitialOffset();
+        (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target && !sync_file) ? -1 : getPsyncInitialOffset();
     setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset);
 
     /* The RDB snapshot bypasses the durable send limit that caps the
@@ -36510,7 +36519,13 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     }
 
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
-        if (socket_target) {
+        if (sync_file) {
+            replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
+            if (forklessSaveToSyncFile(sync_file, req, rdbver, kc_compat, rsiptr->repl_stream_db) == C_ERR) {
+                fail_msg = "Can't start the forkless save for a full sync";
+                goto error;
+            }
+        } else if (socket_target) {
             if (forklessSaveToSockets(req, rdbver) == C_ERR) {
                 fail_msg = "Can't start the forkless process for a diskless full sync";
                 goto error;
@@ -36523,7 +36538,6 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         }
     } else if (socket_target) {
         replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
-        int filtered = (req & REPLICA_REQ_MM_FILTER) && replicationMMRdbFilterBegin(req, rdbver, sync_compression_algo);
         if (req & REPLICA_REQ_MM_MERGE) filtered |= replicationMMRdbFilterImports();
         int ret = rdbSaveToReplicasSockets(req, rdbver, sync_compression_algo, rsiptr);
         if (filtered) replicationMMRdbFilterEnd();
@@ -36531,6 +36545,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
             fail_msg = "Can't start the child process for a diskless full sync";
             goto error;
         }
+        server.mm_sync_use_fork = 0;
     } else {
         /* The forked child reads this global to pick the sync codec. A disk-based
          * sync is only chosen when the wire codec equals the on-disk one, so
@@ -36542,6 +36557,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
             fail_msg = "Can't start the child process for a disk-based full sync";
             goto error;
         }
+        server.mm_sync_use_fork = 0;
     }
     if (server.debug_pause_after_fork) debugPauseProcess();
 
@@ -37171,6 +37187,7 @@ void freeClientReplicationData(client *c) {
             serverLog(LL_NOTICE, "Background saving, persistence disabled, last replica dropped, killing fork child.");
             killRDBChild();
         }
+        if (c->repl_data->mm_sync_file) mmSyncFileReplicaGone(c);
         if (c->repl_data->repl_state == REPLICA_STATE_SEND_BULK) {
             if (c->repl_data->repldbfd != -1) close(c->repl_data->repldbfd);
             if (c->repl_data->replpreamble) sdsfree(c->repl_data->replpreamble);
@@ -40867,6 +40884,17 @@ void sendBulkToReplica(connection *conn) {
     }
 }
 
+/* The replica has all bytes of the temporary file of its full sync and the end mark (mm_sync_file.c). As after a sync by
+ * socket, the command stream starts with the first ACK. */
+void replicationSyncFileSent(client *replica) {
+    serverLog(LL_NOTICE, "The RDB transfer with replica %s succeeded (temporary file).", replicationGetReplicaName(replica));
+    if (!replicaPutOnline(replica)) {
+        freeClientAsync(replica);
+        return;
+    }
+    replica->repl_data->repl_start_cmd_stream_on_ack = 1;
+}
+
 /* Remove one write handler from the list of connections waiting to be writable
  * during rdb pipe transfer. */
 void rdbPipeWriteHandlerConnRemoved(struct connection *conn) {
@@ -42257,7 +42285,7 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
     return 1;
 }
 
-/* Before the fork of an RDB for a cohort with REPLICA_REQ_MM_FILTER (startBgsaveForReplication()): set the filter if
+/* Before the fork of an RDB for a cohort with REPLICA_REQ_MM_FILTER that waits for it (startBgsaveForReplication()): set the filter if
  * the cover of each replica of the cohort is valid, and the lowest cover of the replicas for each origin of the data of
  * this node is at least the GC limit (mmRdbFilterCoverOk()). The filter uses the lowest cover of the replicas for each
  * origin (mmRdbFilterTakeCover()): replicas that ask for a sync while a child runs, or in the repl-diskless-sync-delay,
@@ -42275,7 +42303,7 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
-        if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(replica, req, rdbver, compr))
+        if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START || !isReplicaInCohort(replica, req, rdbver, compr))
             continue;
         if (target == NULL) target = replica;
         n++;
@@ -44537,6 +44565,8 @@ static void replicationMMAfterMerge(void) {
             continue;
         }
         replica->flag.protected_rdb_channel = 0;
+        if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END || replica->repl_data->repl_state == REPLICA_STATE_SEND_BULK)
+            server.mm_merge_dropped_syncs++;
         freeClient(replica);
         disconnected++;
     }
@@ -50317,6 +50347,8 @@ void replicationCron(void) {
             }
         }
     }
+
+    mmSyncFileCron();
 
     /* If this is a primary without attached replicas and there is a replication
      * backlog active, in order to reclaim memory we can free it after some

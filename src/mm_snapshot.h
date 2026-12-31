@@ -48,10 +48,17 @@ void mmSnapCancel(const char *reason);
 void mmSnapSaveAgain(void);
 int mmSnapSplit(rio *rdb, int table);
 
+/* The user of a save: BGSAVE and the like, the base of an AOF rewrite, or a full sync. */
+typedef enum {
+    MM_SNAP_SAVE,
+    MM_SNAP_AOF,
+    MM_SNAP_SYNC
+} mmSnapOwner;
+
 int mmSnapNeeded(void);
 void mmSnapHeaderBegin(void);
-mmSnapWriter *mmSnapHeaderEnd(sds header, const char *path, int complete);
-void mmSnapStart(bgIterator *it);
+mmSnapWriter *mmSnapHeaderEnd(sds header, const char *path, int complete, int kc_compat);
+void mmSnapStart(bgIterator *it, mmSnapOwner owner);
 void mmSnapEnd(void);
 int mmSnapFailed(void);
 

@@ -940,6 +940,10 @@ Other fields (not a complete list):
 - `mm_aof_forkless_rewrites`: AOF rewrites that started without a fork. Only with `forkless-policy prefer-forkless`.
 - `mm_forkless_claim_waits`: internal writes (a late write, a fold, a field expire) that waited in the main thread for
   such a key. The latency event is `mm-forkless-claim`.
+- `mm_sync_files`, `mm_sync_files_open`, `mm_sync_files_bytes`, `mm_sync_file_no_space`, `mm_sync_file_failed`,
+  `mm_sync_file_disk_full`: the full syncs of this node without a fork, by a temporary file (see "A node can save without
+  a fork")
+- `mm_merge_dropped_syncs`: replicas whose full sync stopped because a merge changed the data of this node. They sync again.
 - `mm_link_slices`: times that a peer link or a primary link stopped its input. The stop occurs at the end of its time
   slice or of its batch budget. The time slice is 20 ms for each turn of the event loop, for all links. The rest applies in the next
   turn. A link has no share of the slice when the links before it in the same turn used it. One command, such as the
@@ -1161,6 +1165,7 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
   `mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`
 - `mm-switch-cron`, `mm-epoch-cron`, `mm-replication-cron`, `mm-content-cron`, `mm-flow-cron`: the other periodic
   steps
+- `mm-sync-file-read`: a read of the temporary file of a full sync without a fork
 - `mm-forkless-claim`: the wait of an internal write for a key that a forkless save writes
 - `mm-merge-gap`: the time between two turns of the event loop in a full sync with merge
 
@@ -2398,7 +2403,30 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       or after a failed check, the next rewrite forks. A save and a rewrite do not run at the same time, as with a fork.
       `INFO multimaster`: `mm_aof_forkless_rewrites`. `rdb_bgsave_in_progress` stays 0, `aof_rewrite_in_progress` is 1.
     - `MODULE LOAD` fails while such a save or rewrite runs.
-    - A full sync of a multi-master node, also with merge, always forks. So plan the memory for a fork.
+    - These full syncs fork: a full sync with merge that leaves out the keys whose writes
+      the peer has (most full syncs between two nodes with data, `mm_merge_filter_rdbs`), and a full sync with stream
+      compression. So plan the memory for a fork.
+    - The other full syncs do not fork: to a plain replica, to a node of a cluster, to a node that starts without data, and
+      with merge when the RDB has all keys. The node writes the RDB to a temporary file in its `dir` and sends the file while
+      it grows, also with `repl-diskless-sync yes`. More than one replica can use one file. A slow replica does not stop the
+      save, and a new save can start when the file is complete.
+    - The file needs the disk space of one RDB until the last replica has it. The node checks the free space first. If the free space
+      is less than the size of the last RDB (or the memory of the data, if there is no RDB) plus 64 MB, the full sync forks.
+      If less than 64 MB are free while the node writes the file, the full sync stops, the disk gets the space back at once,
+      and the next full sync forks. The peer keeps the keys that it merged, as when a fork child stops, and syncs again. The file has no name in the
+      directory, so `ls` does not show it. `INFO multimaster`: `mm_sync_files` (full syncs without a fork),
+      `mm_sync_files_open` and `mm_sync_files_bytes` (now), `mm_sync_file_no_space`, `mm_sync_file_failed` and, of these,
+      `mm_sync_file_disk_full`. A file size limit of the process (`ulimit -f`) is a write error of the save, and the node goes on.
+      `mm_merge_dropped_syncs` counts the replicas whose full sync a merge of this node
+      stopped, because the merge changed the data: they sync again.
+    - A full sync without a fork takes longer: in a test with 1.6 GB of data, 6.5 to 10 s, and with a fork 4 s. The longest PING of
+      the node was 13 to 32 ms, and with a fork 55 to 80 ms.
+    - The writes of the clients during a full sync go to the output buffer of the peer. At 3/4 of the limit the node holds
+      the writes of the clients until the buffer is at half of it (item 21, `mm_flow_guards`, `mm_flow_hold_ms`). So a longer full sync needs a larger limit. In a
+      test with 1.6 GB of data, 30000 writes each second and the default of 64 MB, the node held the writes for 6 s of a sync of 10 s with a fork,
+      and for 10 s of a sync of 14 s without a fork. Set the soft limit of `client-output-buffer-limit replica` to more than
+      4/3 of (bytes of the replication stream each second) x (seconds of the save, the transfer and the load of the peer).
+      `INFO replication`: the growth of `master_repl_offset` in one second is the first value. Set `repl-backlog-size` not above the soft limit.
     - A client that writes to a large value or to a key with a large multi-master state waits until the save has it.
       Frames of peers wait the same way (`mm_forkless_frame_waits`).
     - A merge does not stop the save. The save goes on during the merge, and its RDB has the data of the start of the save,
