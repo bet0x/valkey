@@ -3067,6 +3067,54 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# Clients make partial writes in the steps after the load of a merge: while the walk takes the logs of the writes of the
+# load (join), and before the steps of a DEL (del) and of a FLUSHDB (flush) of the peer. Each write must stay, one time.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM merge: a partial write of a client in the steps after the load is not lost and does not count two times} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        for {set i 0} {$i < 100} {incr i} {$B set mpw:flush:$i 10}
+        after 10
+        $A flushdb
+        after 10
+        for {set i 0} {$i < 100} {incr i} {$B mset mpw:join:$i 10 mpw:del:$i 10}
+        after 10
+        for {set i 0} {$i < 100} {incr i} {$A set mpw:del:$i 1; $A del mpw:del:$i}
+        for {set i 0} {$i < 3000} {incr i} {$A set mpw:a:$i 1}
+        $B debug mm-merge-per-key 1
+        $B config set key-load-delay 1000
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 500 10 {[status $B loading] == 1 && [status $B rdb_last_load_keys_loaded] > 5} else {fail "no load"}
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < 6000} {incr i} {$rd incr mpw:load:[expr {$i % 300}]}
+        for {set i 0} {$i < 6000} {incr i} {$rd read}
+        $B config set multi-master-merge-step-delay 400000
+        $B config set key-load-delay 0
+        wait_for_condition 5000 1 {[status $B rdb_last_load_keys_loaded] >= 3000} else {fail "the load did not end"}
+        for {set i 0} {$i < 100} {incr i} {$B incr mpw:join:$i}
+        for {set i 0} {$i < 100} {incr i} {$rd incr mpw:del:$i; $rd incr mpw:flush:$i}
+        for {set i 0} {$i < 200} {incr i} {$rd read}
+        assert_equal 1 [status $B loading]
+        $B config set multi-master-merge-step-delay 0
+        wait_for_condition 300 100 {[status $B master_link_status] eq {up}} else {fail "no merge"}
+        $B replicaof remove [srv -1 host] [srv -1 port]
+        for {set i 0} {$i < 100} {incr i} {$A incrby mpw:join:$i 5}
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[status $B master_link_status] eq {up}} else {fail "no second merge"}
+        foreach {k want} {join 16 del 1 flush 1} {
+            set bad {}
+            for {set i 0} {$i < 100} {incr i} {
+                set v [$B get mpw:$k:$i]
+                if {$v ne $want} {lappend bad $k:$i=$v}
+            }
+            assert_equal {} $bad
+        }
+        $rd close
+    }
+}
+}
+
 # A full sync with merge that takes 1.5 s (DEBUG MM-MERGE-LOAD-DELAY) processes events in its event loop turn. The
 # latency event mm-eventloop gets the longest time without a poll of events in that turn, not the whole turn, so a real
 # stop in the same second shows; the whole turn goes to mm-eventloop-blocked.

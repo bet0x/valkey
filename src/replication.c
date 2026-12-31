@@ -13651,7 +13651,8 @@ static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts);
  * peer RDB has no value of. A peer key clock that is newer than the local clock (with the tie-break), without a loaded
  * key, is a DEL or a TTL write on the peer (mvccMergeTombstone()); an older one can be a delete of the peer that this
  * node did not get (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). A key that the peer removed without a
- * delete is no tombstone (mvccMergePeerRemovedHere()). */
+ * delete is no tombstone (mvccMergePeerRemovedHere()). A log of partial writes that a client made after the logs joined
+ * the merge (mmOpsMergeJoinAll()) joins it now: a delete of the peer then does not lose these writes. */
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp) {
     if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) return;
     uint64_t dbid_be;
@@ -13659,6 +13660,10 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
     uint64_t dbid = ntohu64(dbid_be);
     if (dbid >= (uint64_t)server.dbnum) return;
     if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) return;
+    if (mmOpsHasState(mvcc_key, sdslen(mvcc_key))) {
+        mmMergeHoldAddOps(mvcc_key, sdslen(mvcc_key));
+        mmOpsMergeJoinKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+    }
     replicationMMMergeSaveKey(mvcc_key);
     mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
 
@@ -19112,6 +19117,13 @@ static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge);
 static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge);
 static void mvccTakePeerKeyElems(const rdbSaveInfo *rsi);
 
+/* A merge is about to apply a flush of the peer. The logs of partial writes that clients made since mmOpsMergeJoinAll() join
+ * the merge: the flush then removes the base values, and the writes that are newer than the flush apply again. The walk
+ * processes events and can miss a new log, so it runs until there is none. */
+static void mmMergeJoinNewLogs(void) {
+    while (mmOpsKeyCount()) mmOpsMergeJoinAll(mmMergeHoldAddOps);
+}
+
 /* Load the flush clocks and the element clocks of an RDB. Call it after the key clocks are loaded or merged.
  * With merge, a newer flush clock of the peer also removes the local keys that are older than it, and the element
  * entries come from the peer entries that the merge decoded (mvccTakePeerKeyElems()), not from a second decode.
@@ -19140,6 +19152,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                     newer = 1;
                 }
                 if (newer && merge) {
+                    mmMergeJoinNewLogs();
                     mvccMergeNoteChange();
                     mvccApplyFlush((int)d, ts, 1, bits, server.lazyfree_lazy_server_del);
                 } else if (newer) {
@@ -19158,7 +19171,10 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             if (*endp != ':') break;
             unsigned long long ts = mmClockStrtoull(endp + 1, &endp);
             if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
-                if (merge) mvccMergeNoteChange();
+                if (merge) {
+                    mmMergeJoinNewLogs();
+                    mvccMergeNoteChange();
+                }
                 if (merge && server.cluster_enabled) {
                     unsigned char own[CLUSTER_SLOTS / 8];
                     mmClusterOwnSlots(own);

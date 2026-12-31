@@ -6297,7 +6297,9 @@ int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
     return de != NULL;
 }
 
-/* mmOpsMergeJoinKey() for each log. fn gets the composed key of each log before its entries are undone. */
+/* mmOpsMergeJoinKey() for each log. fn gets the composed key of each log before its entries are undone. The steps process
+ * events, and a client can make a log of a key that the walk does not reach any more. So only the logs that joined go: the
+ * new log stays, as the log of a write after this walk. The merge step of its key takes it (mvccMergePeerKeyClock()). */
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len)) {
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     dictIterator *di = dictGetSafeIterator(mmo.keys);
@@ -6306,9 +6308,9 @@ void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len)) {
         sds mk = dictGetKey(de);
         if (fn) fn(mk, sdslen(mk));
         mmoMergeTake(dictGetVal(de), mk);
+        dictDelete(mmo.keys, mk);
     }
     dictReleaseIterator(di);
-    dictEmpty(mmo.keys, NULL);
 }
 
 static robj *mmoLoadDump(sds dump, robj *key, int dbid) {
