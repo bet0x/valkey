@@ -2629,6 +2629,64 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# S and its replica R lack a key that P has, but both have all frames of it. S gets it with a merge, and then does 16 more
+# merges while R cannot connect. R then asks with the replication ID from before all of them: it must get all keys, because
+# its data covers do not show that it lacks the key. The next sync of R is filtered again.
+proc mm_stale_merge {S P host pport key} {
+    $S replicaof no one
+    $P set $key v
+    $S replicaof $host $pport
+    wait_for_condition 200 50 {[$S get $key] eq {v} && [status $S master_link_status] eq {up} && [status $S mm_merge_in_progress] == 0} else {
+        fail "S did not merge $key from P"
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled mm-divergence-repair no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled mm-divergence-repair no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled mm-divergence-repair no}} {
+    set P [srv -2 client]
+    set S [srv -1 client]
+    set R [srv 0 client]
+    set h [srv 0 host]
+    set pp [srv -2 port]
+
+    test {MM merge: a replica that missed 17 merges of its primary gets the data that no frame shows} {
+        $S replicaof $h $pp
+        $R replicaof $h [srv -1 port]
+        foreach n [list $S $R] {
+            wait_for_condition 100 100 {[status $n master_link_status] eq {up}} else {fail "a node did not connect"}
+        }
+        $P set hidden v
+        $P set seen v
+        wait_for_condition 100 50 {[$R get seen] eq {v}} else {fail "R did not get the frames of P"}
+        set written [clock microseconds]
+        set id [status $P mm_origin_id]
+        wait_for_condition 200 100 {[regexp "id=$id,\[^\r\n\]*data_cover=(\[0-9\]+)" [$R info multimaster] -> cover] && $cover > $written} else {
+            fail "R has no data cover for the writes of P"
+        }
+        foreach n [list $S $R] {$n eval {server.set_repl(server.REPL_NONE); return server.call('del', 'hidden')} 0}
+        $S acl setuser default -psync -sync
+        $S client kill type replica
+        $S debug mm-merge-cover-off 1
+        mm_stale_merge $S $P $h $pp m:0
+        assert_equal v [$S get hidden]
+        assert_equal 0 [$R exists hidden]
+        for {set i 1} {$i < 17} {incr i} {mm_stale_merge $S $P $h $pp m:$i}
+        assert_morethan_equal [status $S mm_merge_replid_changes] 17
+        $S acl setuser default +psync +sync
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up} && [$R get m:16] eq {v}} else {fail "R did not sync"}
+        assert_equal v [$R get hidden]
+        wait_for_digest_match [list $P $S $R]
+
+        set filtered [status $S mm_merge_filter_rdbs]
+        mm_stale_merge $S $P $h $pp m:17
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up} && [$R get m:17] eq {v}} else {fail "R did not sync again"}
+        assert_equal [expr {$filtered + 1}] [status $S mm_merge_filter_rdbs]
+    }
+}
+}
+}
+
 # A full sync with merge of many keys into a node without data, with slow merge steps (multi-master-merge-step-delay):
 # the load of the key clocks (AUX) and the steps after the load take seconds. A client writes new keys and keys of the
 # peer RDB during the whole merge: no write waits for a phase of the merge, and LWW keeps each client write. The keys

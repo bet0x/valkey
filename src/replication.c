@@ -38,6 +38,7 @@
 #include "cluster.h"
 #include "cluster_slot_stats.h"
 #include "bio.h"
+#include "sha1.h"
 #include "functions.h"
 #include "connection.h"
 #include "module.h"
@@ -4424,7 +4425,8 @@ static void mvccResetSlotFlushClocks(void);
 static int mvccTieBreakEqual(const char *a, const char *b);
 static void replicationMMBeforeMerge(void);
 static void mmMergeUnshownNote(void);
-static void mmOldReplidAdd(void);
+static void mmOldReplidsStale(void);
+static void mmReplidNew(void);
 static int mmReplicaLacksMerge(client *c);
 static void replicationMMAfterMerge(void);
 static void replicationMMReplicaFollows(client *replica);
@@ -43022,7 +43024,10 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
  * replicas, so the command should be called when something happens that
  * alters the current story of the dataset. */
 void changeReplicationId(void) {
-    getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
+    if (server.active_replica && server.multi_master)
+        mmReplidNew();
+    else
+        getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
     replicationMMKeptReplicasClear();
 }
@@ -46506,14 +46511,20 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
     return 0;
 }
 
-/* The last replication IDs of this node before a merge changed them. stale: after the time of the ID, a merge changed data
- * that the frames do not show (mm_merge_unshown). */
-#define MM_OLD_REPLIDS 16
-static struct {
-    char id[CONFIG_RUN_ID_SIZE + 1];
-    int stale;
-} mm_old_replids[MM_OLD_REPLIDS];
-static int mm_old_replids_next = 0;
+/* The replication IDs of this node on a multi-master node. An ID is 12 bytes of a keyed hash of its number, then the
+ * number (8 bytes) under a mask that the hash gives. For other nodes it looks as random as each ID. This process knows
+ * each ID that it made, and its number, without a table (mmReplidNumber()).
+ * mm_replid_number: the number of the last ID. mm_replid_stale: after the time of the IDs up to this number, a merge
+ * changed data that the frames do not show (mm_merge_unshown). A peer that syncs after it has an ID with a higher number.
+ * mm_old_replids: the IDs that this process had but did not make, each with the number of the last own ID at the time when
+ * this node changed it. One comes with a start, a load or a change of the role, not with a merge, so all of them stay. */
+#define MM_REPLID_BYTES (CONFIG_RUN_ID_SIZE / 2)
+#define MM_REPLID_HASH_BYTES (MM_REPLID_BYTES - 8)
+static dict *mm_old_replids = NULL;
+static unsigned char mm_replid_key[MM_REPLID_BYTES];
+static uint64_t mm_replid_number = 0;
+static uint64_t mm_replid_stale = 0;
+static int mm_replid_stale_set = 0;
 static int mm_merge_unshown = 0;
 
 /* A merge starts. Its changes can be more than lost frames if this node has a divergence with an origin, or a key that can
@@ -46522,21 +46533,80 @@ static void mmMergeUnshownNote(void) {
     mm_merge_unshown = replicationMMDivergedOrigins() || (mvcc_partial && dictSize(mvcc_partial));
 }
 
-/* A merge changed the data, and this node gets a new replication ID in place of server.replid. */
-static void mmOldReplidAdd(void) {
-    memcpy(mm_old_replids[mm_old_replids_next].id, server.replid, sizeof(mm_old_replids[0].id));
-    mm_old_replids[mm_old_replids_next].stale = 0;
-    mm_old_replids_next = (mm_old_replids_next + 1) % MM_OLD_REPLIDS;
-    for (int i = 0; i < MM_OLD_REPLIDS && mm_merge_unshown; i++) mm_old_replids[i].stale = 1;
+/* The SHA1 of the key of the IDs and of len bytes of data. */
+static void mmReplidHash(const void *data, size_t len, unsigned char hash[20]) {
+    SHA1_CTX ctx;
+    SHA1Init(&ctx);
+    SHA1Update(&ctx, mm_replid_key, sizeof(mm_replid_key));
+    SHA1Update(&ctx, data, len);
+    SHA1Final(hash, &ctx);
+}
+
+/* Write the ID with the number to id. */
+static void mmReplidMake(uint64_t number, char id[CONFIG_RUN_ID_SIZE + 1]) {
+    unsigned char hash[20], mask[20], raw[MM_REPLID_BYTES];
+    mmReplidHash(&number, sizeof(number), hash);
+    memcpy(raw, hash, MM_REPLID_HASH_BYTES);
+    mmReplidHash(raw, MM_REPLID_HASH_BYTES, mask);
+    for (int i = 0; i < 8; i++) raw[MM_REPLID_HASH_BYTES + i] = (unsigned char)(number >> (8 * i)) ^ mask[i];
+    for (int i = 0; i < MM_REPLID_BYTES; i++) snprintf(id + 2 * i, 3, "%02x", raw[i]);
+}
+
+/* Return the number of an ID that this process made, or 0. */
+static uint64_t mmReplidNumber(const char *id) {
+    unsigned char raw[MM_REPLID_BYTES], mask[20];
+    char made[CONFIG_RUN_ID_SIZE + 1];
+    if (mm_replid_number == 0 || strlen(id) != CONFIG_RUN_ID_SIZE) return 0;
+    for (int i = 0; i < MM_REPLID_BYTES; i++) {
+        char hex[3] = {id[2 * i], id[2 * i + 1], '\0'};
+        raw[i] = (unsigned char)strtoul(hex, NULL, 16);
+    }
+    mmReplidHash(raw, MM_REPLID_HASH_BYTES, mask);
+    uint64_t number = 0;
+    for (int i = 0; i < 8; i++) number |= (uint64_t)(raw[MM_REPLID_HASH_BYTES + i] ^ mask[i]) << (8 * i);
+    if (number == 0 || number > mm_replid_number) return 0;
+    mmReplidMake(number, made);
+    return strcasecmp(id, made) ? 0 : number;
+}
+
+/* Give this node a new replication ID (changeReplicationId()). An ID that this process did not make goes to the table. */
+static void mmReplidNew(void) {
+    if (mm_replid_number == 0) getRandomBytes(mm_replid_key, sizeof(mm_replid_key));
+    if (mmReplidNumber(server.replid) == 0) {
+        if (mm_old_replids == NULL) mm_old_replids = dictCreate(&mvccNameSetDictType);
+        sds id = sdsnew(server.replid);
+        dictEntry *de = dictAddRaw(mm_old_replids, id, NULL);
+        if (de)
+            dictSetUnsignedIntegerVal(de, mm_replid_number);
+        else
+            sdsfree(id);
+    }
+    mmReplidMake(++mm_replid_number, server.replid);
+}
+
+/* A merge changed the data, and this node has a new replication ID now. If the frames do not show the changes, each ID
+ * from before is stale. */
+static void mmOldReplidsStale(void) {
+    if (!mm_merge_unshown) return;
+    mm_replid_stale = mm_replid_number - 1;
+    mm_replid_stale_set = 1;
 }
 
 /* Return 1 if the replica c asks to continue the stream of this node from before a merge that changed data which the frames
- * do not show: the replica can have each frame and still have the old data. It needs a full sync with all keys. */
+ * do not show: the replica can have each frame and still have the old data. It needs a full sync with all keys. The number
+ * of merges since then does not matter. After that sync the replica asks with a newer ID, so it gets filtered RDBs again.
+ * An ID of another node (a new peer, a peer that had another primary) does not tell that the replica lacks a merge. */
 static int mmReplicaLacksMerge(client *c) {
     if (c->argc < 2) return 0;
-    for (int i = 0; i < MM_OLD_REPLIDS; i++)
-        if (mm_old_replids[i].stale && !strcasecmp(objectGetVal(c->argv[1]), mm_old_replids[i].id)) return 1;
-    return 0;
+    const char *id = objectGetVal(c->argv[1]);
+    uint64_t number = mmReplidNumber(id);
+    if (number) return number <= mm_replid_stale;
+    if (mm_old_replids == NULL || !mm_replid_stale_set) return 0;
+    sds old = sdsnew(id);
+    sdstolower(old);
+    dictEntry *de = dictFind(mm_old_replids, old);
+    sdsfree(old);
+    return de != NULL && dictGetUnsignedIntegerVal(de) <= mm_replid_stale;
 }
 
 /* PSYNC of replica c that this node cannot continue (another replication ID, or an offset that the backlog does not
@@ -46871,8 +46941,8 @@ static void replicationMMAfterMerge(void) {
     mmUpstreamRemovedMerged(mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host,
                             mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port, mm_merge_sender);
     mmMergePushPeers();
-    mmOldReplidAdd();
     changeReplicationId();
+    mmOldReplidsStale();
     clearReplicationId2();
     aofMarkReplOffsetDiverged();
     if (!mmClusterProto()) server.mm_own_replid = 1;
