@@ -1910,6 +1910,12 @@ void killSlotMigrationChild(void) {
     kill(server.child_pid, SIGUSR1);
 }
 
+/* Return true if the snapshot of an export cannot fork now. serverFork() refuses to fork during a forkless save or a
+ * forkless AOF rewrite too. A multi-master node waits for its end. Without multi-master the job fails, as upstream. */
+static bool slotExportSnapshotMustWait(void) {
+    return hasActiveChildProcess() || (server.active_replica && server.multi_master && hasActiveSaveOrChild());
+}
+
 /* Begin the snapshot for the provided job in a child process. */
 int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
     if (hasActiveChildProcess()) return C_ERR;
@@ -2380,7 +2386,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
              * resulting in premature flush of the output buffer and data
              * consistency issues. To prevent this, we defer snapshot until
              * there are no pending writes. */
-            if (hasActiveChildProcess() || job->client->flag.pending_write ||
+            if (slotExportSnapshotMustWait() || job->client->flag.pending_write ||
                 job->client->io_write_state != CLIENT_IDLE ||
                 job->client->io_read_state != CLIENT_IDLE) {
                 run_with_period(5000) {
@@ -2388,8 +2394,8 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                               "Slot migration %s waiting before snapshotting "
                               "due to %s.",
                               job->description,
-                              hasActiveChildProcess()
-                                  ? "active child process"
+                              slotExportSnapshotMustWait()
+                                  ? (hasActiveChildProcess() ? "active child process" : "forkless save")
                                   : (job->client->flag.pending_write
                                          ? "pending writes in output buffer"
                                          : "pending IO operations"));

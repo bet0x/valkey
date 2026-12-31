@@ -148,7 +148,7 @@ start_server [list overrides $mmw_overrides] {
             mmw_start r 50
             mmw_write r 60 $phase
             if {$phase ne {scan}} {
-                if {$phase eq {keys}} {r config set rdb-key-save-delay 1000}
+                if {$phase eq {keys}} {r config set rdb-key-save-delay 5000}
                 set lines [count_log_message 0 "created background thread to perform snapshot file close"]
                 set state [mmw_state r]
                 r debug mm-snapshot resume
@@ -386,4 +386,27 @@ start_server {overrides {save {} appendonly yes forkless-infrastructure-enabled 
     }
 }
 
+
+start_cluster 2 0 [list tags {external:skip cluster} overrides $mmw_overrides] {
+    foreach {op slot} {bgrewriteaof 100 bgsave 101} {
+        test "MM AOF rewrite: a slot export waits for the end of a $op without fork" {
+            for {set t 0} {[R 0 cluster keyslot "{$t}"] != $slot} {incr t} {}
+            set key "k{$t}"
+            R 0 set $key v
+            R 0 debug mm-snapshot pause clocks 0
+            R 0 $op
+            R 0 cluster migrateslots slotsrange $slot $slot node [R 1 cluster myid]
+            wait_for_condition 100 50 {[dict get [lindex [R 0 cluster getslotmigrations] 0] state] in {waiting-to-snapshot failed}} else {
+                fail "the export does not start: [R 0 cluster getslotmigrations]"
+            }
+            after 300
+            assert_equal waiting-to-snapshot [dict get [lindex [R 0 cluster getslotmigrations] 0] state]
+            R 0 debug mm-snapshot resume
+            wait_for_condition 200 50 {[dict get [lindex [R 0 cluster getslotmigrations] 0] state] eq {success}} else {
+                fail "the export did not end: [R 0 cluster getslotmigrations]"
+            }
+            wait_for_condition 100 50 {![catch {R 1 get $key} v] && $v eq {v}} else {fail "the key did not move"}
+        }
+    }
+}
 }
