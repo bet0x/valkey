@@ -14631,7 +14631,8 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
         mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
     }
     uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
-    int stays = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL && mvccMergePeerClockNoDelete(rsi, mvcc_key);
+    robj *local = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj));
+    int stays = local != NULL && !mvccIsCollection(local) && local->type != OBJ_LIST && mvccMergePeerClockNoDelete(rsi, mvcc_key);
     if (!stays && !(newer && mvccMergePartialMissing((int)dbid, keyobj, mvcc_key, *clockp, since)) && (since == 0 || *clockp > since)) mvccMergePartialDeleted(mvcc_key, *clockp);
     decrRefCount(keyobj);
 }
@@ -24975,22 +24976,26 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
     zfree(tb);
 }
 
-/* The peer RDB has a value of the key with the made-over mark on its key clock (replicationMMOpsMakesKey()): a partial write
- * made the value, so it has no value clock, and the key clock comes from the TTL clock. The merge of the value gave the
- * local key the same clock, without the mark. The key then gets the mark too, so both nodes have one form of the clock and
- * the GC of each node removes it. Without it, the step of the peer key clock (mvccMergePeerKeyClock()) takes the higher
- * tie-break for a newer delete, and removes the value that the same RDB gave. Not if the local value has its own clock. */
+/* The peer RDB has a value of the key with the made-over mark on its key clock (replicationMMOpsMakesKey()), and an element
+ * entry. The key clock then comes from the clocks of that entry, which have no mark, so the merge of the value gave the local
+ * key the same clock without the mark. The key then gets the mark too: both nodes have one form of the clock, and the GC of
+ * each node removes it. Without it, the step of the peer key clock (mvccMergePeerKeyClock()) takes the higher tie-break for a
+ * newer delete, and removes a value without a value clock that the same RDB gave. Only if the local value has the value clock
+ * of the peer: a local value with another clock is not the value that the partial write made. */
 static void mvccMergeTakeMadeOver(int dbid, robj *keyobj, const rdbSaveInfo *rsi) {
     sds mk = mvccComposeKey(dbid, keyobj);
     mvccTieBuf peer_buf, local_buf;
     uint64_t ts = rdbInfoMVCCKeyClock(rsi, mk);
     const char *ptb = rdbInfoMVCCKeyTieBreak(rsi, mk, &peer_buf);
+    mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     sdsfree(mk);
-    if (ts == 0 || !mvccTieBreakMadeOver(ptb) || mvccGetOwnKeyClock(dbid, keyobj) != ts) return;
+    if (ts == 0 || pe == NULL || !mvccTieBreakMadeOver(ptb) || mvccGetOwnKeyClock(dbid, keyobj) != ts) return;
     const char *ltb = mvccGetKeyTieBreak(dbid, keyobj, &local_buf);
     size_t len = ltb ? strlen(ltb) : 0;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
-    if (e && e->value.ts == 0 && len == strlen(ptb) - 1 && (len == 0 || !memcmp(ltb, ptb, len))) mvccMarkKeyClockMadeOver(dbid, keyobj);
+    if (e && e->value.ts == pe->value.ts && mvccTieBreakEqual(e->value.tie_break, pe->value.tie_break) && len == strlen(ptb) - 1 &&
+        (len == 0 || !memcmp(ltb, ptb, len)))
+        mvccMarkKeyClockMadeOver(dbid, keyobj);
 }
 
 /* The local value stays after a merge. If the peer TTL clock is newer, the key gets it and its TTL in its element entry.
@@ -25603,6 +25608,7 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
             server.mm_merge_elems_moved++;
             *clockp = 0;
         } else {
+            mvccMergeTakeMadeOver(db->id, heapkey, rsi);
             mm_merge_done_rsi = rsi;
             mm_merge_done_db = db->id;
             mm_merge_done_key = sdscpylen(mm_merge_done_key ? mm_merge_done_key : sdsempty(), key, sdslen(key));
@@ -25633,7 +25639,7 @@ static int mvccMergePeerClockNoDelete(const rdbSaveInfo *rsi, sds mvcc_key) {
 /* A peer key clock is newer than the local key clock, and the peer has no such key (and it is not a collection merge).
  * The peer value clock (its DEL) removes the local key only if it is newer than the local value clock. With an equal
  * value clock (a divergence) the key stays, as on the peer, which takes the key with the same rule. It also stays if the
- * peer clock is no delete (mvccMergePeerClockNoDelete()).
+ * peer clock is no delete (mvccMergePeerClockNoDelete()), with its TTL if that has no clock.
  * The newer TTL clock gives the TTL. Return 1 if the local key was removed. */
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     UNUSED(ts);
@@ -25651,7 +25657,13 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     long long final_expire = ttl_peer ? pexp : lexp;
     mvccClock fold = {0, NULL};
-    if (value_peer && local != NULL && mvccMergePeerClockNoDelete(rsi, mvcc_key)) value_peer = 0;
+    if (value_peer && local != NULL && mvccMergePeerClockNoDelete(rsi, mvcc_key)) {
+        value_peer = 0;
+        if (lm.ts == 0) {
+            ttl_peer = 0;
+            final_expire = lexp;
+        }
+    }
     if (value_peer && local != NULL) value_peer = mvccMergeFoldSide(dbid, keyobj, &pv, &lv, value_peer, &fold);
     if (!value_peer) {
         if (local != NULL && getExpire(db, keyobj) != final_expire) {

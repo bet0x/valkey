@@ -1234,6 +1234,56 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
 }
 }
 
+# A merge does not take a peer clock without a value clock for a delete. So each delete of a string that only partial writes
+# made (it has no value clock), also an expire and a delete after a TTL write, must have a value clock on both nodes, and the
+# merge of a node that did not get the delete must remove its value.
+if {[mm_net_supported]} {
+mma_mesh 2 {rreplay-pending-max-entries 10000 mm-divergence-repair yes} {
+    lassign $nodes A P
+    test "MM away: a delete of a string that only partial writes made has a value clock" {
+        set ops {
+            expire    {$A pexpire $k 100}
+            pexpireat {$A pexpireat $k 1000}
+            getex     {$A getex $k pxat 1000}
+            set       {$A set $k 1 pxat 1000}
+            ttldel    {$A pexpire $k 100000; $A del $k}
+            ttlunlink {$A pexpire $k 100000; $A unlink $k}
+            ttlgetdel {$A pexpire $k 100000; $A getdel $k}
+            rename    {$A pexpire $k 100000; $A rename $k moved:$k}
+            move      {$A pexpire $k 100000; $A move $k 5}
+            setexp    {$A setex $k 100 1; $A incr $k; $A pexpire $k 100}
+            persist   {$A pexpire $k 100000; $A persist $k; $A del $k}
+        }
+        foreach {op cmd} $ops {$A incr made:$op; $A incr away:$op}
+        foreach {op cmd} $ops {$P incr made:$op; $P incr away:$op}
+        wait_for_condition 100 100 {[$P get away:persist] eq 2 && [$A get away:persist] eq 2} else {fail "no convergence"}
+        mma_wait_covered $nodes
+        foreach {op cmd} $ops {set k made:$op; eval $cmd}
+        set all {}
+        foreach {op cmd} $ops {lappend all made:$op}
+        wait_for_condition 100 100 {[$A exists {*}$all] == 0 && [$P exists {*}$all] == 0} else {fail "the keys stay: [$P exists {*}$all]"}
+        foreach n $nodes {foreach k $all {
+            set info [$n multimaster keyinfo $k]
+            assert_equal 1 [dict get $info tombstone]
+            assert_equal [dict get $info clock] [dict get $info value_clock]
+        }}
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        foreach {op cmd} $ops {set k away:$op; eval $cmd}
+        set all {}
+        foreach {op cmd} $ops {lappend all away:$op}
+        wait_for_condition 100 100 {[$A exists {*}$all] == 0} else {fail "the keys stay"}
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 80} {incr i} {$A set pad $pad; $P set padp $pad}
+        assert_equal [llength $all] [$P exists {*}$all]
+        mm_net_heal $net
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$P get pad] eq $pad} else {fail "no convergence"}
+        assert_equal 0 [$P exists {*}$all]
+        assert_equal 0 [$A exists {*}$all]
+    }
+}
+}
+
 # The same with a fixed order: both nodes have all frames, and no log has a partial write any more. P has the elements from
 # before the delete, and the record of its GC has a partial write that is newer than the delete. A had all writes, so A gives
 # the elements. A merges first: a node that starts to repair makes the other node merge. The GC of A goes on until its log
