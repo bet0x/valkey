@@ -25233,6 +25233,7 @@ typedef struct mvccOldElem {
     robj *value;
     long long expiry;
     int present;
+    int slot; /* The clock is only in the record of the key (mvccAges). */
 } mvccOldElem;
 
 typedef struct mvccOldWriteKey {
@@ -25242,10 +25243,15 @@ typedef struct mvccOldWriteKey {
     char *value_tie_break;
     int type;
     int ttl_write;
+    int late;           /* The write is older than the reset clock of the key (a forced GC raised it). */
+    uint64_t op;        /* The newest partial write that the log does not show (mvccKeyOpsGone()). */
+    mvccKeyElems *aged; /* The reset clock and the record of the key (mvccAges), NULL if the write does not need it. */
     mvccClock key_clock;
     mvccClock meta;
     mvccOldElem *elems;
     size_t nelems;
+    mvccOldElem *fttls; /* Hash: the field TTL registers that are newer than the write (mvccFieldTtl). */
+    size_t nfttls;
     robj **xadd; /* Stream: MVCCXADD of the newer entries (mvccStreamAddArgv()), NULL if none. */
     int xadd_argc;
     mvccStreamLast *lasts; /* Stream: the writes of the last-ID register that are newer than the write. */
@@ -25272,6 +25278,12 @@ static void mvccOldWriteKeyFree(mvccOldWriteKey *k) {
         if (k->elems[i].value) decrRefCount(k->elems[i].value);
     }
     zfree(k->elems);
+    for (size_t i = 0; i < k->nfttls; i++) {
+        sdsfree(k->fttls[i].name);
+        zfree(k->fttls[i].clock.tie_break);
+    }
+    zfree(k->fttls);
+    if (k->aged) mvccKeyElemsDestructor(k->aged);
     zfree(k->key_clock.tie_break);
     zfree(k->meta.tie_break);
     decrRefCount(k->key);
@@ -25370,10 +25382,47 @@ static void mvccStreamOldWriteSave(mvccOldWriteKey *k, mvccKeyElems *e, robj *o,
     if (k->ngroups) k->groups_src = streamDup(o);
 }
 
+/* Keep the element name of the key o (NULL: no key), with its value and the clock (ts, tie_break), in k. slot: the clock is
+ * from the record of the key. */
+static void mvccOldElemSave(mvccOldWriteKey *k, robj *o, sds name, uint64_t ts, const char *tie_break, int slot) {
+    int type = k->type;
+    mvccOldElem *el = &k->elems[k->nelems++];
+    el->name = sdsdup(name);
+    el->slot = slot;
+    mvccClockSet(&el->clock, ts, tie_break);
+    el->expiry = EXPIRY_NONE;
+    if (o == NULL) return;
+    if (type == OBJ_PATH_HASH) {
+        el->value = mvccPathHashReadElem(o, name);
+        el->present = el->value != NULL;
+    } else if (type == OBJ_HASH) {
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0, expiry = EXPIRY_NONE;
+        if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_ERR) return;
+        el->value = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+        el->expiry = expiry;
+        el->present = 1;
+    } else if (type == OBJ_SET) {
+        el->present = setTypeIsMember(o, name);
+    } else if (type == OBJ_STREAM) {
+        el->value = mvccStreamEntryValue(o, name);
+        el->present = el->value != NULL;
+    } else {
+        double score;
+        if (zsetScore(o, name, &score) == C_ERR) return;
+        el->value = createStringObjectFromLongDouble(score, 0);
+        el->present = 1;
+    }
+}
+
 /* A hash, set, sorted set or (with the multi-master rules) stream key with element writes that are concurrent with an
  * old write of the full key (clock ts): the write is newer than the reset clock of the key, and it gives the key the
- * same type. Keep the element writes that are newer than the write (value, field TTL, or a remove), the key clock and
- * the TTL, and for a stream also the last-ID register and the newer consumer groups (mvccStreamOldWriteSave()).
+ * same type. Keep the element writes that are newer than the write (value, field TTL, or a remove), the newer writes of
+ * only a field TTL (the field then gets its value from the write), the key clock and the TTL, and for a stream also the last-ID register and the newer consumer groups (mvccStreamOldWriteSave()).
+ * After a forced GC the write can be older than the reset clock, but newer than the last write of the full key (late). The
+ * record of the key then has the clocks of the elements, as for an old delete (mvccApplyOldKeyDelete()): keep it, and each
+ * element with a newer clock in it. Without a record, a late write is refused.
  * Return 0 if the key is not such a key. */
 static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int dbid, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -25383,51 +25432,80 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
     int type = o ? o->type : e->type;
     int stream = type == OBJ_STREAM && replicationMMRules();
     if ((type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET && type != OBJ_PATH_HASH && !stream) || write_type != type) return 0;
-    if (!mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
+    k->late = !mvccClockIsNewer(ts, tie_break, &e->reset);
+    if (k->late && (!mvccAgesValid(e) || !mvccClockIsNewer(ts, tie_break, &e->ages->old))) return 0;
     k->type = type;
+    int ops = type == OBJ_HASH || type == OBJ_ZSET;
+    dict *names = NULL;
+    if (mvccAgesValid(e) && (k->late || e->ages->top > ts || (ops && e->ages->ops > ts))) {
+        k->op = o && ops ? mvccKeyOpsGone(dbid, k->key) : 0;
+        if (o && type == OBJ_HASH) mvccFieldTtlsBack(e, o, ts, tie_break);
+        k->aged = mvccSyntheticKeyElems(e->reset.ts, e->reset.tie_break);
+        mvccAgesCopy(k->aged, e);
+        names = dictCreate(&mvccNameSetDictType);
+        mvccAddObjectNames(names, o);
+    }
     k->value_ts = e->value.ts;
     k->value_tie_break = e->value.tie_break ? zstrdup(e->value.tie_break) : NULL;
     mvccClockSet(&k->key_clock, mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key, &(mvccTieBuf){{0}}));
     mvccClockSet(&k->meta, e->meta.ts, e->meta.tie_break);
-    k->elems = zcalloc(sizeof(mvccOldElem) * (dictSize(e->elems) ? dictSize(e->elems) : 1));
+    k->elems = zcalloc(sizeof(mvccOldElem) * (dictSize(e->elems) + (names ? dictSize(names) : 0) + 1));
     mvccClock w = {ts, (char *)tie_break};
     dictIterator *di = dictGetIterator(e->elems);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
-        sds name = dictGetKey(de);
         mvccClock *c = dictGetVal(de);
-        if (!mvccClockIsNewer(c->ts, c->tie_break, &w)) continue;
-        mvccOldElem *el = &k->elems[k->nelems++];
-        el->name = sdsdup(name);
-        mvccClockSet(&el->clock, c->ts, c->tie_break);
-        el->expiry = EXPIRY_NONE;
-        if (o == NULL) continue;
-        if (type == OBJ_PATH_HASH) {
-            el->value = mvccPathHashReadElem(o, name);
-            el->present = el->value != NULL;
-        } else if (type == OBJ_HASH) {
-            unsigned char *vstr = NULL;
-            unsigned int vlen = 0;
-            long long vll = 0, expiry = EXPIRY_NONE;
-            if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_ERR) continue;
-            el->value = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
-            el->expiry = expiry;
-            el->present = 1;
-        } else if (type == OBJ_SET) {
-            el->present = setTypeIsMember(o, name);
-        } else if (type == OBJ_STREAM) {
-            el->value = mvccStreamEntryValue(o, name);
-            el->present = el->value != NULL;
-        } else {
-            double score;
-            if (zsetScore(o, name, &score) == C_ERR) continue;
-            el->value = createStringObjectFromLongDouble(score, 0);
-            el->present = 1;
-        }
+        if (mvccClockIsNewer(c->ts, c->tie_break, &w)) mvccOldElemSave(k, o, dictGetKey(de), c->ts, c->tie_break, 0);
     }
     dictReleaseIterator(di);
+    if (names) {
+        di = dictGetIterator(names);
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            dictEntry *own = dictFind(e->elems, name);
+            if (own && mvccClockIsNewer(((mvccClock *)dictGetVal(own))->ts, ((mvccClock *)dictGetVal(own))->tie_break, &w)) continue;
+            if (!mvccAgesAfter(e, name, ts, tie_break, ops)) continue;
+            char buf[CONFIG_RUN_ID_SIZE + 3];
+            mvccClock c = {0, NULL};
+            if (mvccAgesSlotOf(e, name) == 0 || !mvccAgesGet(e, name, &c, buf)) c = (mvccClock){e->ages->ops > e->ages->top ? e->ages->ops : e->ages->top, NULL};
+            mvccOldElemSave(k, o, name, c.ts, c.tie_break, 1);
+        }
+        dictReleaseIterator(di);
+        dictRelease(names);
+    }
     if (type == OBJ_STREAM) mvccStreamOldWriteSave(k, e, o, &w);
+    if (o == NULL || type != OBJ_HASH || e->fttl == NULL) return 1;
+    k->fttls = zcalloc(sizeof(mvccOldElem) * (dictSize(e->fttl) + 1));
+    di = dictGetIterator(e->fttl);
+    while ((de = dictNext(di)) != NULL) {
+        mvccFieldTtl *r = dictGetVal(de);
+        if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &w)) continue;
+        mvccOldElem *el = &k->fttls[k->nfttls++];
+        el->name = sdsdup(dictGetKey(de));
+        el->expiry = r->expire;
+        mvccClockSet(&el->clock, r->clock.ts, r->clock.tie_break);
+    }
+    dictReleaseIterator(di);
     return 1;
+}
+
+/* After an old write (clock ts) of the full key o that has a record: the elements that the write brought, but that have a
+ * newer remove in the record, go again. Add them to k as removed elements. */
+static void mvccOldWriteGoneElems(mvccOldWriteKey *k, robj *o, uint64_t ts, const char *tie_break) {
+    if (k->aged == NULL || o == NULL || o->type != k->type) return;
+    dict *names = dictCreate(&mvccNameSetDictType);
+    mvccAddObjectNames(names, o);
+    for (size_t i = 0; i < k->nelems; i++) dictDelete(names, k->elems[i].name);
+    k->elems = zrealloc(k->elems, sizeof(mvccOldElem) * (k->nelems + dictSize(names) + 1));
+    dictIterator *di = dictGetIterator(names);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        if (!mvccAgesAfter(k->aged, dictGetKey(de), ts, tie_break, 0)) continue;
+        memset(&k->elems[k->nelems], 0, sizeof(mvccOldElem));
+        mvccOldElemSave(k, NULL, dictGetKey(de), ts, tie_break, 1);
+    }
+    dictReleaseIterator(di);
+    dictRelease(names);
 }
 
 /* An old write of the full key that is not fresh: it is applied if each written key is fresh, or is a list key with list
@@ -25610,7 +25688,8 @@ static void mvccOldWriteDropBefore(mvccOldWriteKey *k, uint64_t gone) {
 }
 
 /* After an old write (clock ts) of a hash, set or sorted set key and its stamp: the key clock, the newer element writes
- * with their clocks and the value clock come back. The reset clock is the clock of the write.
+ * with their clocks and the value clock come back. The reset clock is the clock of the write. A key with a record keeps it,
+ * and its reset clock if that is newer: the write becomes the clock old of the record, as an old delete does.
  * A newer TTL write keeps its TTL (mvccApplyKeyTTLRegister()). If the write sets the TTL and is newer than the last TTL write, the TTL clock is the clock of the write.
  * If the TTL of the key ended (the lookup expires the key: a delete at the clock of the expire), the element writes that
  * are not newer than the expire do not come back (mvccOldWriteDropBefore()), and the expire gives the reset clock, the
@@ -25627,6 +25706,7 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 1);
     int type = o ? o->type : k->type;
     if (type != k->type) return;
+    mvccOldWriteGoneElems(k, o, gone ? gone : ts, gone ? "" : tie_break);
     const char *add_name = type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"));
     const char *rem_name = type == OBJ_STREAM ? "XDEL" : (type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM"));
     robj **add = mvccArgv(2 + k->nelems * 5, add_name, k->key);
@@ -25637,7 +25717,9 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     for (size_t i = 0; i < k->nelems; i++) {
         mvccOldElem *el = &k->elems[i];
         dictEntry *de = dictFind(e->elems, el->name);
-        if (de)
+        if (el->slot)
+            mvccElemClockDel(e, el->name);
+        else if (de)
             mvccElemClockSet(e, el->name, dictGetVal(de), el->clock.ts, el->clock.tie_break);
         else
             mvccElemClockAdd(e, sdsdup(el->name), el->clock.ts, el->clock.tie_break);
@@ -25688,6 +25770,14 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     listRelease(field_ttls);
     if (add) freeOwnedArgvVector(add, add_argc);
     if (rem) freeOwnedArgvVector(rem, rem_argc);
+    for (size_t i = 0; i < k->nfttls; i++) {
+        mvccOldElem *el = &k->fttls[i];
+        o = mvccLookupReplayKey(db, k->key);
+        if (gone && !mvccClockIsNewer(el->clock.ts, el->clock.tie_break, &(mvccClock){gone, ""})) continue;
+        if (o == NULL || !mvccHasElement(o, el->name)) continue;
+        mvccFieldTtlSet(mvccGetKeyElems(dbid, k->key, 1), el->name, el->clock.ts, el->clock.tie_break, el->expiry);
+        mvccExecFieldTtl(dbid, k->key, el->name, el->expiry);
+    }
     if (type == OBJ_STREAM) mvccStreamOldWriteRestore(k, dbid, gone ? gone : ts, gone ? "" : tie_break);
 
     o = mvccLookupReplayKey(db, k->key);
@@ -25697,6 +25787,15 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
         if (mvccClockIsNewer(gone, "", &e->value)) mvccClockSet(&e->value, gone, "");
     } else {
         mvccClockSet(&e->reset, ts, tie_break);
+    }
+    if (k->aged) {
+        mvccClock base = {gone ? gone : ts, gone ? "" : (char *)tie_break};
+        if (mvccClockIsNewer(k->aged->reset.ts, k->aged->reset.tie_break, &base)) mvccClockSet(&e->reset, k->aged->reset.ts, k->aged->reset.tie_break);
+        mvccClockSet(&k->aged->reset, e->reset.ts, e->reset.tie_break);
+        mvccAgesStamp(k->aged);
+        mvccAgesCopy(e, k->aged);
+        mvccClockSet(&e->ages->old, base.ts, base.tie_break);
+        if (k->op > base.ts) mvccNoteInDoubt(dbid, k->key, base.ts);
     }
     if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &e->value)) mvccClockSet(&e->value, k->value_ts, k->value_tie_break);
     if (gone) {

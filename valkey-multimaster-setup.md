@@ -1491,8 +1491,10 @@ In doubt, the key stays on all nodes:
   older than an `HEXPIRE` of the field gives the field its value, and the field keeps the TTL. With `mm-set-conflict
   add-wins`, a late `SREM` removes a member only if it saw the last add of it. The record has times in milliseconds: for
   two writes in the same millisecond, the nodes can end with different data until the repair.
-  A key that a node deleted has no record. If the GC removed its tombstone, a late write that is older than the delete
-  makes the key again on that node.
+  A late write of the full key (`RESTORE ... REPLACE`, `COPY`, `RENAME`, `SUNIONSTORE`, `ZUNIONSTORE` and the others)
+  applies in the same way: the elements that are older than it go, and the newer ones stay with their newer field TTLs.
+  A key that a node deleted has no record, but its tombstone. Only if the tombstone went above the memory limit, a late
+  write that is older than the delete makes the key again on that node.
   The records use at most half of `mvcc-tombstone-max-memory`, or 64 MB if it is 0. Above that, keys get no record, and their old elements stay
   (`mvcc_element_records_refused`). The same is true while the node is above `mvcc-tombstone-max-memory` and the writes
   are faster than the GC for more than 3 seconds. Both nodes need a version with these records.

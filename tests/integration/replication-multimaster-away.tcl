@@ -2350,3 +2350,118 @@ mma_mesh 2 [list rreplay-pending-max-entries $pending repl-backlog-size 10mb mul
 }
 }
 }
+
+# A write of the full key of A during a cut, with older and newer element writes of P: {name start older full newer newer2 value}.
+# value: the value on all nodes.
+set ::mma_full_kinds {
+    hrestore {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {restore $k 0 $dh replace}  {hset $k n 1 w 9} {hdel $k r}  {f 100 n 1 w 9}
+    hcopy    {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {copy src:h $k replace}     {hset $k n 1 w 9} {hdel $k r}  {f 100 n 1 w 9}
+    hrename  {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {rename src:rh $k}          {hset $k n 1 w 9} {hdel $k r}  {f 100 n 1 w 9}
+    hincr    {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {restore $k 0 $dh replace}  {hincrby $k f 5}  {hset $k n 1 r 7} {f 105 n 1 r 7 w 100}
+    httl     {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {restore $k 9999999999999 $dh replace absttl} {hset $k n 1} {hset $k w 9} {f 100 n 1 r 100 w 9}
+    hexpire  {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {restore $k 0 $dh replace}  {hexpire $k 9000 fields 1 f} {hset $k n 1} {f 100 n 1 r 100 w 100}
+    hpersist {hset $k f 0 r 0 o 0} {hexpire $k 5000 fields 1 f} {restore $k 0 $dt replace} {hpersist $k fields 1 f} {hset $k n 1} {f 100 n 1 w 100}
+    hdel     {hset $k f 0 r 0 o 0} {hset $k o 1 p 1} {restore $k 0 $dh replace}  {del $k}          {hset $k n 1} {n 1}
+    srestore {sadd $k f r o}       {sadd $k p}       {restore $k 0 $ds replace}  {sadd $k n w}     {srem $k r}  {f n s w}
+    sunion   {sadd $k f r o}       {sadd $k p}       {sunionstore $k src:s}      {sadd $k n w}     {srem $k r}  {f n s w}
+    zrestore {zadd $k 0 f 0 r 0 o} {zadd $k 1 o 1 p} {restore $k 0 $dz replace}  {zadd $k 1 n 9 w} {zrem $k r}  {n 1 w 9 f 100}
+    zunion   {zadd $k 0 f 0 r 0 o} {zadd $k 1 o 1 p} {zunionstore $k 1 src:z}    {zadd $k 1 n 9 w} {zrem $k r}  {n 1 w 9 f 100}
+    zincr    {zadd $k 0 f 0 r 0 o} {zadd $k 1 o 1 p} {zunionstore $k 1 src:z}    {zincrby $k 5 f}  {zadd $k 1 n} {n 1 r 100 w 100 f 105}
+    stream   {xadd $k 1-1 f 0}     {xadd $k 2-1 p 1} {restore $k 0 $dx replace}  {xadd $k 9-1 n 1} {xadd $k 9-2 n 1} {5-1 9-1 9-2}
+    xdel     {xadd $k 1-1 f 0}     {xadd $k 5-1 p 1} {restore $k 0 $dx replace}  {xadd $k 9-1 n 1} {xdel $k 5-1} {9-1}
+    pathhash {phmset $k /a FIELDS 1 f 0} {phmset $k /a FIELDS 1 p 1} {restore $k 0 $dp replace} {phmset $k /a FIELDS 1 n 1} {phmset $k /a FIELDS 1 w 9} {}
+}
+
+# The value of the key k on node n, with the TTL of the key and of the fields.
+proc mma_full_value {n k} {
+    set ttls {}
+    switch [$n type $k] {
+        hash {
+            foreach f [lsort [$n hkeys $k]] {
+                lappend v $f [$n hget $k $f]
+                lappend ttls [$n hpexpiretime $k fields 1 $f]
+            }
+        }
+        set {set v [lsort [$n smembers $k]]}
+        zset {set v [$n zrange $k 0 -1 withscores]}
+        stream {set v [lmap e [$n xrange $k - +] {lindex $e 0}]}
+        default {set v {}}
+    }
+    return [list $v $ttls [$n pexpiretime $k] [$n debug digest-value $k]]
+}
+
+# The GC by age of P passes the writes of P before the write of A comes, so the reset clock of each key is newer than that
+# write. The result must be the same as without a GC (gc 0). P restarts before the write comes, and after it, with an RDB
+# (no) or an AOF (yes).
+if {[mm_net_supported]} {
+foreach {gc restart} {0 {} 1 {} 1 no 1 yes} {
+mma_mesh 2 [list rreplay-pending-max-entries 100000 repl-backlog-size 10mb multi-master-flow-control no mm-divergence-repair no appendonly [expr {$restart eq {yes} ? {yes} : {no}}]] {
+    test "MM away: a late write of the full key applies and keeps the newer elements, forced GC $gc, AOF of the restart {$restart}" {
+        lassign $nodes A P
+        $A hset src:h f 100 r 100 w 100
+        $A hset src:rh f 100 r 100 w 100
+        $A hset src:t f 100 w 100
+        $A hexpire src:t 9999 fields 2 f w
+        $A sadd src:s f r w s
+        $A zadd src:z 100 f 100 r 100 w
+        $A xadd src:x 5-1 w 100
+        $A phmset src:p /a FIELDS 2 f 100 w 100
+        foreach {v k} {dh h dt t ds s dz z dx x dp p} {set $v [$A dump src:$k]}
+        foreach {name start older full newer newer2 value} $::mma_full_kinds {
+            set k full:$name
+            $A {*}[subst -nocommands $start]
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        foreach {name start older full newer newer2 value} $::mma_full_kinds {
+            set k full:$name
+            $P {*}[subst -nocommands $older]
+        }
+        after 20
+        foreach {name start older full newer newer2 value} $::mma_full_kinds {
+            set k full:$name
+            $A {*}[lmap w $full {subst -nocommands $w}]
+        }
+        after 20
+        foreach {name start older full newer newer2 value} $::mma_full_kinds {
+            set k full:$name
+            $P {*}[subst -nocommands $newer]
+            $P {*}[subst -nocommands $newer2]
+        }
+        $A set last 1
+        if {$gc} {
+            $P config set mvcc-tombstone-max-age 2
+            after 5000
+        }
+        if {$restart ne {}} {
+            $P config set save "3600 1"
+            $P config rewrite
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+        }
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$P exists last] && [mma_equal $nodes]} else {
+            set bad {}
+            foreach {name start older full newer newer2 value} $::mma_full_kinds {
+                if {[mma_full_value $A full:$name] ne [mma_full_value $P full:$name]} {lappend bad $name [mma_full_value $A full:$name] [mma_full_value $P full:$name]}
+            }
+            fail "the nodes differ: $bad"
+        }
+        set state {}
+        foreach {name start older full newer newer2 value} $::mma_full_kinds {
+            lappend state [mma_full_value $P full:$name]
+            assert_equal [mma_full_value $A full:$name] [lindex $state end]
+            assert_equal $value [lindex $state end 0]
+        }
+        if {$restart ne {}} {
+            restart_server 0 true false
+            set P [srv 0 client]
+            assert_equal $state [lmap {name start older full newer newer2 value} $::mma_full_kinds {mma_full_value $P full:$name}]
+        }
+    }
+}
+}
+}
