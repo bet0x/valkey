@@ -2989,10 +2989,12 @@ Checks (`INFO multimaster` on a primary):
   connected when it is up and accepted (`+MMWRITER`). A missing link counts as one link that is not connected. So a
   health check of a load balancer can use `mm_status` on each node of the cluster. With `active-replica no`, a replica
   shows `mm_status:disabled`.
-- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...,replicas=...`:
+- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...,merge_waits=0,replicas=...`:
   - `links` is the number of primaries of the peer cluster that own a slot of this node.
   - `waiting_frames` is the number of frames of this node that wait for a map of the peer cluster.
   - `waiting_min` is the lowest replay id of these frames.
+  - `merge_waits` is 1 while a primary of this peer cluster still must merge from this node. This is the case after a crash
+    of this node or after lost frames. If the peer cluster is down, it stays 1 until the peer cluster is back.
   - `replicas` is the number of replicas with a known address in the last `CLUSTER SLOTS` (at most 16).
 
   A map read uses these sources in this order: the seed, the primaries of the last map, then these replicas. When a
@@ -3037,6 +3039,10 @@ Checks (`INFO multimaster` on a primary):
   without the mark of a clean shutdown. It is also not 0 after a promotion of this node. The peer nodes then merge from
   this node.
   So they get the frames that the old process or the old primary did not send.
+  A peer cluster that is down does not stop the merges of the others. The log shows "the peer cluster ... cannot be
+  reached. It merges from this node when it is back". Until then the field stays `2`, and this node keeps its tombstones
+  (`mm_cluster_claim_frozen:1`). The merges into this node also go on: a peer node whose link is down goes after the peer
+  nodes whose link is up.
 
 Rules and limits:
 

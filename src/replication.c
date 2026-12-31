@@ -11653,7 +11653,7 @@ struct mmRepairRequest {
     sds host;
     int port;
     sds origin; /* NULL for a merge that this node needs after a restart (restart), until a peer ask or a hole gives it. */
-    time_t since;
+    time_t since; /* When the request got to the head of the queue, 0: it waits for its turn (mmRepairTurnEnded()). */
     time_t last_switch;
     int full;         /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
     int again;        /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
@@ -11767,7 +11767,6 @@ static mmRepairRequest *mmRepairQueueAdd(const char *host, int port, sds origin,
     r->host = sdsnew(host);
     r->port = port;
     r->origin = origin ? sdsdup(origin) : NULL;
-    r->since = server.unixtime;
     r->full = full;
     r->session = session;
     r->reason = reason;
@@ -12210,6 +12209,22 @@ static int mmRepairDroppedHas(const char *origin) {
     return 0;
 }
 
+#define MM_REPAIR_TURN 60 /* Seconds at the head of the repair queue, then the next request gets its turn. */
+
+/* The head of the repair queue goes to the end. The next request gets its complete turn, also if it is old: a peer that
+ * cannot be reached does not take the turns of the others. */
+static void mmRepairQueueRotate(void) {
+    if (listLength(mm_repair_queue) < 2) return;
+    ((mmRepairRequest *)listNodeValue(listFirst(mm_repair_queue)))->since = 0;
+    listRotateHeadToTail(mm_repair_queue);
+}
+
+/* Return 1 if r, the head of the queue, had its turn and another request waits. */
+static int mmRepairTurnEnded(mmRepairRequest *r) {
+    if (r->since == 0) r->since = server.unixtime;
+    return server.unixtime - r->since > MM_REPAIR_TURN && listLength(mm_repair_queue) > 1;
+}
+
 /* Multi-master is not active: drop the queued repair syncs. The gap of the progress of each origin of a dropped request
  * ends (mmOriginGapEnd()), as for a request that is removed: no request completes it later, so the progress of the
  * origin, the GC by progress and by cover and the epoch close would stop until a restart. An open hole keeps its gap:
@@ -12333,7 +12348,7 @@ static void mmRepairCron(void) {
         return;
     }
     if (r->reason == MM_ASK_HOLE && !r->full && r->last_switch == 0 && !is_primary && mmHoleWaitsForAsk(r)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return;
     }
     int need_sync = r->full || hole || r->reject;
@@ -12346,19 +12361,18 @@ static void mmRepairCron(void) {
         listDelNode(mm_repair_queue, ln);
         return;
     }
-    if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
-        r->since = server.unixtime;
-        listRotateHeadToTail(mm_repair_queue);
+    if (mmRepairTurnEnded(r)) {
+        mmRepairQueueRotate();
         return;
     }
     if (is_primary && (!need_sync || r->last_switch != 0)) return;
     if (mmClockAheadPeerWaits(r->host, r->port)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     if (mmRepairWaitsForPeer(r)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return;
     }
     if (server.debug_mm_repair_pause) return;
@@ -30723,6 +30737,7 @@ typedef struct mmPeerCluster {
     time_t last_attempt;
     int refresh;
     int repair;
+    int repair_told; /* The log tells that the repair waits for this peer cluster (mmClusterRepairStep()). */
     list *moved;
     size_t moved_mem; /* Memory of the frames in moved. */
     int relay_hold;
@@ -31271,16 +31286,21 @@ static void mmClusterStartupRepair(void) {
 }
 
 /* The repair after a restart or a promotion:
- * - 1: when each peer cluster has a map, ask each link to merge from this node (repair_pending)
- * - 2: wait until each link confirmed a merge, and the repair queue of this node is empty. A node that is removed as dead
- *   merges when it is back. */
+ * - 1: ask each link to merge from this node (repair_pending). A peer cluster without a map (it cannot be reached) gets
+ *   the ask when its map comes (pc->repair, mmClusterSyncTargets()). The other peer clusters do not wait for it.
+ * - 2: wait until each peer cluster got the ask, each link confirmed a merge, and the repair queue of this node is empty. A
+ *   node that is removed as dead merges when it is back. */
 static void mmClusterRepairStep(void) {
     if (server.mm_restart_repair == 1) {
         listIter li;
         listNode *ln;
         listRewind(server.mm_peer_clusters, &li);
-        while ((ln = listNext(&li)) != NULL)
-            if (((mmPeerCluster *)listNodeValue(ln))->owner == NULL) return;
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerCluster *pc = listNodeValue(ln);
+            if (pc->owner) continue;
+            pc->repair = 1;
+            pc->repair_told = 0;
+        }
         listRewind(server.upstream_runtime, &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
@@ -31294,9 +31314,21 @@ static void mmClusterRepairStep(void) {
         return;
     }
     if (server.mm_restart_repair != 2) return;
-    if (mm_repair_queue && listLength(mm_repair_queue) > 0) return;
     listIter li;
     listNode *ln;
+    int waits = mm_repair_queue && listLength(mm_repair_queue) > 0;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (!pc->repair) continue;
+        waits = 1;
+        if (pc->owner || pc->repair_told || server.unixtime - mm_restart_repair_since < MM_CLUSTER_MAP_TIMEOUT) continue;
+        pc->repair_told = 1;
+        serverLog(LL_WARNING, "Multi-master repair: the peer cluster %s:%d cannot be reached. It merges from this node when it is back. "
+                              "The other peer clusters do not wait for it.",
+                  pc->seed_host, pc->seed_port);
+    }
+    if (waits) return;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL)
         if (((valkeyUpstreamRuntime *)listNodeValue(ln))->repair_pending && !upstreamRuntimeIsDead(listNodeValue(ln))) return;
@@ -37762,10 +37794,25 @@ static void mmMergeSessionLoad(void) {
     sdsfree(host);
 }
 
-/* Cluster mode: do the repair queue with merge sessions, one at a time. A request for a node that is not a link of
- * this node now is removed: the node does not own a slot of this node. The session of a divergence repair that this
- * node asked for waits for the session of the other direction (mmRepairWaitsForPeer()): a merge with changes on the
- * peer closes the connection that serves the session of this node. Then the check of the divergence runs again
+/* Return 1 if the link to the peer node of r is down and the link of another request is up: that one goes first. */
+static int mmClusterRepairOtherIsUp(mmRepairRequest *r) {
+    if (upstreamRuntimeLinkIsUp(mmClusterRuntimeAt(r->host, r->port))) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *o = listNodeValue(ln);
+        valkeyUpstreamRuntime *runtime = mmClusterRuntimeAt(o->host, o->port);
+        if (runtime && upstreamRuntimeLinkIsUp(runtime)) return 1;
+    }
+    return 0;
+}
+
+/* Cluster mode: do the repair queue with merge sessions, one at a time. A peer node that cannot be reached does not
+ * stop the merges from the others (mmClusterRepairOtherIsUp()). A request for a node that is not a link of this node
+ * now is removed: the node does not own a slot of this node. The session of a divergence repair that this node asked
+ * for waits for the session of the other direction (mmRepairWaitsForPeer()): a merge with changes on the peer closes
+ * the connection that serves the session of this node. Then the check of the divergence runs again
  * (mmRepairDivergenceEnded()). A request that comes while a session from the same peer runs (again) starts one more
  * session after it, also with that wait and that check. */
 static void mmClusterRepairCron(void) {
@@ -37786,18 +37833,17 @@ static void mmClusterRepairCron(void) {
         listDelNode(mm_repair_queue, ln);
         return;
     }
-    if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
-        r->since = server.unixtime;
-        listRotateHeadToTail(mm_repair_queue);
+    if (mmRepairTurnEnded(r) || mmClusterRepairOtherIsUp(r)) {
+        mmRepairQueueRotate();
         return;
     }
     if (mmStandaloneMergeWaits(mmClusterRuntimeAt(r->host, r->port)) || mmClockAheadPeerWaits(r->host, r->port)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     if (mmRepairWaitsForPeer(r)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return;
     }
     if (server.debug_mm_repair_pause) return;
@@ -38094,7 +38140,7 @@ static int mmFirstContactMergeCron(void) {
             return 1;
         }
         if (!r->primary_session && mmHoleWaitsForAsk(r)) {
-            if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+            mmRepairQueueRotate();
             return 1;
         }
     }
@@ -38105,18 +38151,17 @@ static int mmFirstContactMergeCron(void) {
         listDelNode(mm_repair_queue, ln);
         return 1;
     }
-    if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
-        r->since = server.unixtime;
-        listRotateHeadToTail(mm_repair_queue);
+    if (mmRepairTurnEnded(r)) {
+        mmRepairQueueRotate();
         return 1;
     }
     if (mmClockAheadPeerWaits(r->host, r->port)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return 1;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return 1;
     if (mmRepairWaitsForPeer(r)) {
-        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        mmRepairQueueRotate();
         return 1;
     }
     if (server.debug_mm_repair_pause) return 1;
@@ -38350,11 +38395,17 @@ sds replicationMMClusterInfo(sds info) {
         listIter ri;
         listNode *rn;
         listRewind(server.upstream_runtime, &ri);
-        while ((rn = listNext(&ri)) != NULL) links += ((valkeyUpstreamRuntime *)listNodeValue(rn))->mm_cluster == pc;
-        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,waiting_min=%llu,map_age=%lld",
+        int merge_waits = pc->repair;
+        while ((rn = listNext(&ri)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(rn);
+            if (runtime->mm_cluster != pc) continue;
+            links++;
+            if (runtime->repair_pending) merge_waits = 1;
+        }
+        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,waiting_min=%llu,map_age=%lld,merge_waits=%d",
                             id++, pc->seed_host, pc->seed_port, pc->owner == NULL ? "unknown" : (pc->error ? "stale" : "ok"),
                             pc->nodes_count, slots, links, listLength(pc->moved), mmClusterWaitingMin(pc),
-                            pc->owner ? (long long)(server.unixtime - pc->map_time) : -1LL);
+                            pc->owner ? (long long)(server.unixtime - pc->map_time) : -1LL, merge_waits);
         if (pc->standalone_map && pc->nodes_count == 1)
             info = sdscatprintf(info, ",node=%s:%d,replicas=%d", pc->nodes[0].host, pc->nodes[0].port, pc->alts_count);
         else if (pc->owner)

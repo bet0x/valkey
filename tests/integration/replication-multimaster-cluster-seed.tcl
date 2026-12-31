@@ -101,3 +101,69 @@ mm_start_clusters {{2 1} {3 1} {1 0}} {tags {external:skip cluster needs:debug}}
         wait_for_condition 100 100 {![file exists $path]} else {fail "the file stays without peer clusters"}
     }
 }
+
+# Three clusters of one node: R0, R1 and R2. R0 cannot be reached. The merges between R1 and R2 must go on, and R0 gets its
+# merge when it is back.
+mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster seed: after a crash, the reachable peer cluster merges from the node while another peer cluster is down" {
+        wait_for_condition 200 100 {
+            [s -1 mm_repair_queue] == 0 && [s -1 mm_cluster_synced_origins] == 2 && [s -2 mm_cluster_synced_origins] == 2
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        R 1 CONFIG SET appendonly yes
+        R 1 CONFIG SET appendfsync always
+        waitForBgrewriteaof [srv -1 client]
+        foreach i {0 1} {R $i CONFIG REWRITE}
+        catch {R 0 SHUTDOWN SAVE NOW FORCE}
+        R 2 CONFIG SET requirepass x
+        R 2 CLIENT KILL TYPE normal SKIPME yes
+        wait_for_condition 100 100 {[s -1 active_upstream_runtime_links] == 0} else {fail "a link of R1 is up"}
+        R 1 SET only:r1 v
+        exec kill -9 [srv -1 pid]
+        R 2 CONFIG SET requirepass ""
+        restart_server -1 true false
+        wait_for_condition 200 100 {[R 2 GET only:r1] eq {v}} else {
+            fail "R2 did not merge from R1: [R 1 INFO multimaster]"
+        }
+        wait_for_log_messages -1 [list "*the peer cluster 127.0.0.1:[srv 0 port] cannot be reached. It merges from this node when it is back*"] 0 200 100
+        verify_no_log_message -1 "*the peer cluster 127.0.0.1:[srv -2 port] cannot be reached*" 0
+        set line [lsearch -inline [split [R 1 INFO multimaster] "\r\n"] "mm_cluster_peer*:seed=127.0.0.1:[srv 0 port],*"]
+        assert_match "*state=unknown*merge_waits=1*" $line
+        assert_equal {2 1} [list [s -1 mm_restart_repair] [s -1 mm_cluster_claim_frozen]]
+        restart_server 0 true false
+        wait_for_condition 100 100 {[string match "*cluster_state:ok*" [R 0 CLUSTER INFO]]} else {fail "the cluster of R0 is down"}
+        wait_for_condition 300 100 {[R 0 GET only:r1] eq {v} && [s -1 mm_restart_repair] == 0 && [s -1 mm_cluster_claim_frozen] == 0} else {
+            fail "R0 did not merge from R1 when it was back: [R 1 INFO multimaster]"
+        }
+        assert_equal 2 [regexp -all {merge_waits=0} [R 1 INFO multimaster]]
+    }
+
+    test "MM cluster seed: a merge from a peer cluster that goes down does not stop the merge from another peer cluster" {
+        R 0 DEBUG POPULATE 1000 p 100
+        foreach i {0 2} {
+            R $i CONFIG SET rreplay-pending-max-entries 5
+            R $i CONFIG SET primaryauth wrong
+            R $i CONFIG SET rdb-key-save-delay 100000
+        }
+        R 1 CONFIG SET requirepass x
+        R 1 CLIENT KILL TYPE normal SKIPME yes
+        wait_for_condition 100 100 {[s 0 active_upstream_runtime_links] == 1 && [s -2 active_upstream_runtime_links] == 1} else {
+            fail "the links to R1 are up"
+        }
+        after 1500
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 SET lost:r0:$i v
+            R 2 SET lost:r2:$i v
+        }
+        foreach i {0 2} count {1 2} {
+            R $i CONFIG SET primaryauth x
+            wait_for_condition 200 100 {[s -1 mm_repair_queue] == $count} else {fail "R$i does not ask R1 to merge"}
+        }
+        R 2 CONFIG SET rdb-key-save-delay 0
+        exec kill -9 [srv 0 pid]
+        wait_for_condition 300 100 {[R 1 GET lost:r2:0] eq {v} && [s -1 mm_repair_queue] == 1} else {
+            fail "R1 did not merge from R2: [R 1 INFO multimaster]"
+        }
+    }
+}
