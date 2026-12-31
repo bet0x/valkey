@@ -61,6 +61,8 @@ mmSnapWriter *mmSnapHeaderEnd(sds header, const char *path, int complete, int kc
 void mmSnapStart(bgIterator *it, mmSnapOwner owner);
 void mmSnapEnd(void);
 int mmSnapFailed(void);
+int mmSnapDecides(void);
+int mmSnapFilterSaveAux(rio *rdb);
 
 int mmSnapWriterStart(mmSnapWriter *w, rio *rdb);
 int mmSnapWriterItem(mmSnapWriter *w, rio *rdb, int *cur_db, void *item);
@@ -82,7 +84,17 @@ size_t mmListSnapWeight(void *state);
 mmSnapEncoder *mmListSnapEncoder(void *state);
 dict *mmOpsSnapTable(int table);
 size_t mmOpsSnapWeight(void *log);
+uint64_t mmOpsSnapClock(void *log, size_t i, const char **tb);
 mmSnapEncoder *mmOpsSnapEncoder(void *log);
+
+/* The filter of an RDB for a full sync with merge that leaves out the keys whose writes the replica has. */
+struct mmRdbFilter;
+struct mmRdbFilter *replicationMMRdbFilterTake(void);
+void replicationMMRdbFilterFree(struct mmRdbFilter *f);
+int replicationMMRdbFilterDecideKey(const struct mmRdbFilter *f, sds mvcc_key, int steps);
+mmSnapEncoder *replicationMMRdbFilterDecider(const struct mmRdbFilter *f, void *elems, void *log);
+void replicationMMRdbFilterCount(struct mmRdbFilter *f, int keep);
+int replicationMMRdbFilterSaveAuxOf(const struct mmRdbFilter *f, rio *rdb);
 
 /* Call this before each change, insert or delete of the state of the composed key mk in a table, also if the change is in
  * place through a pointer. It saves the state of the start of the save. */

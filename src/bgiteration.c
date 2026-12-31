@@ -1078,6 +1078,8 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
                 continue;
             }
 
+            if (it->prescan.wants && !it->prescan.wants(it->privdata, dbid, objectGetKey(de))) continue;
+
             // For items which are left, convert them from dbEntry to iteratorItem
             if (BGITERATION_DEBUG) {
                 sds entryString = createEntryString(dbid, de);
@@ -1116,6 +1118,7 @@ static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_db
     int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)
                    ? it->keyset_iter->originalDb(it->keyset_iter, cur_dbid)
                    : cur_dbid;
+    if (it->prescan.wants && !it->prescan.wants(it->privdata, dbid, objectGetKey(earlyEntry))) return false;
 
     dbEntry *cloneEntry = tryCloneDbEntry(earlyEntry);
     bool isClonedEntry = (cloneEntry != NULL);
@@ -2464,7 +2467,8 @@ static void blockClientOnKeySet(client *c, hashtable *waitOnKeys) {
 
 
 /* Multi-master: add the keys that a command writes and that have a large state that the save does not have yet
- * (mmSnapClientWaits()) to waitOnKeys. Return true if there is one. */
+ * (mmSnapClientWaits()) to waitOnKeys. Return true if there is one. For a filtered RDB (mmSnapDecides()) this comes before
+ * the value of the key: the save must know first if the RDB has the key. */
 static bool waitForLargeStates(int dbid, robj **argv, getKeysResult *result, hashtable *waitOnKeys) {
     bool waits = false;
     for (int i = 0; i < result->numkeys; i++) {
@@ -2492,6 +2496,11 @@ bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n
         getKeysResult result;
         initGetKeysResult(&result);
         int numkeys = getKeysFromCommand(writes[i].cmd, writes[i].argv, writes[i].argc, &result);
+        if (mmSnapDecides() && waitForLargeStates(writes[i].dbid, writes[i].argv, &result, waitOnKeys)) {
+            mustBlock = true;
+            getKeysFreeResult(&result);
+            continue;
+        }
         if (numkeys > 0 && expediteKeysForWriteOnAllIterators(writes[i].dbid, writes[i].cmd, writes[i].argc, writes[i].argv,
                                                               result.keys, numkeys, waitOnKeys)) {
             mustBlock = true;
@@ -2594,7 +2603,11 @@ bool bgIteration_blockClientIfRequired(client *c) {
         initGetKeysResult(&result);
         int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
         keyReference *keyrefs = result.keys;
-        if (numkeys > 0) {
+        bool can_wait = !c->flag.script && !c->flag.multi && !c->flag.deny_blocking && !c->flag.primary && c->conn &&
+                        server.rreplay_exec_depth == 0;
+        if (numkeys > 0 && can_wait && mmSnapDecides() && waitForLargeStates(c->db->id, c->argv, &result, waitOnKeys)) {
+            mustBlock = true;
+        } else if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
             if (mustBlock && (c->flag.script || c->flag.multi || server.rreplay_exec_depth > 0)) {
@@ -2629,8 +2642,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
                         c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
                 }
             }
-            if (!c->flag.script && !c->flag.multi && !c->flag.deny_blocking && !c->flag.primary && c->conn &&
-                server.rreplay_exec_depth == 0 && waitForLargeStates(c->db->id, c->argv, &result, waitOnKeys)) {
+            if (can_wait && waitForLargeStates(c->db->id, c->argv, &result, waitOnKeys)) {
                 mustBlock = true;
             }
         } else {

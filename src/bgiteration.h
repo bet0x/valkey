@@ -252,11 +252,13 @@ typedef struct {
 /* Work of the owner of an iterator on the main thread before the first key.
  * step: called in the time slices of the iterator until it returns true. The keys follow then.
  * stop: called when the main thread terminates the iterator.
- * torn: a key changed before the iterator had its value from the start (consistent iteration). */
+ * torn: a key changed before the iterator had its value from the start (consistent iteration).
+ * wants: NULL, or called one time for each key before its value goes to the iteration client: false leaves the key out. */
 typedef struct {
     bool (*step)(void *privdata, uint64_t deadline);
     void (*stop)(void *privdata);
     void (*torn)(void *privdata, int dbid, const_sds key);
+    bool (*wants)(void *privdata, int dbid, const_sds key);
 } bgIteratorPrescan;
 
 void bgIteratorSetPrescan(bgIterator *iter, bgIteratorPrescan prescan);

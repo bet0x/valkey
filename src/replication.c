@@ -36515,16 +36515,14 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * requires the replica to support inline replication.
      * For any cohort it cannot serve, fall back to fork.
      * With the multi-master rules, a cohort with the EOF capability gets the RDB of one point in time by a temporary file
-     * that the node sends while it grows (mm_sync_file.c), in place of the socket. A disk with too little space for it has
-     * none for the RDB of a fork: then the target is the socket. */
+     * that the node sends while it grows (mm_sync_file.c), in place of the socket, also with a filter or with stream
+     * compression. A disk with too little space for it has none for the RDB of a fork: then the target is the socket. */
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         const char *reason = NULL;
         if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
-        } else if (filtered) {
-            reason = "cohort requested a filtered multi-master RDB";
-        } else if (sync_compression_algo == ALGO_NONE && (mincapa & REPLICA_CAPA_EOF) && replicationMMRules()) {
+        } else if ((mincapa & REPLICA_CAPA_EOF) && replicationMMRules()) {
             sync_file = mmSyncFileOpen(&reason);
             socket_target = 1;
         } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
@@ -36572,7 +36570,9 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         if (sync_file) {
             replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
-            if (forklessSaveToSyncFile(sync_file, req, rdbver, kc_compat, rsiptr->repl_stream_db) == C_ERR) {
+            int ret = forklessSaveToSyncFile(sync_file, req, rdbver, sync_compression_algo, kc_compat, rsiptr->repl_stream_db);
+            if (filtered) replicationMMRdbFilterEnd();
+            if (ret == C_ERR) {
                 fail_msg = "Can't start the forkless save for a full sync";
                 goto error;
             }
@@ -42132,13 +42132,14 @@ int replicationMMRdbAuxNeeded(void) {
 }
 
 /* The data cover of the replica of a filtered RDB, by origin. Set in the parent only for the fork of the RDB, so only the
- * child process uses it. */
+ * child process uses it. A forkless save takes it over (replicationMMRdbFilterTake()) and puts it here only for the time
+ * of one decision, so the other saves and DUMP of the main thread do not see it. */
 typedef struct mmRdbFilterCover {
     char origin[CONFIG_RUN_ID_SIZE];
     uint64_t cover;
 } mmRdbFilterCover;
 
-static struct {
+static struct mmRdbFilter {
     mmRdbFilterCover *covers;
     int n;
     unsigned long long kept;
@@ -42184,7 +42185,8 @@ static int mmRdbFilterDictNewer(dict *d, int fttl) {
     return newer;
 }
 
-static int mmRdbFilterElemsNewer(mvccKeyElems *e) {
+/* The part of mmRdbFilterElemsNewer() for the clocks that are not of an element, a group or a field. */
+static int mmRdbFilterElemsHeadNewer(mvccKeyElems *e) {
     if (mmRdbFilterClockNewer(&e->key) || mmRdbFilterClockNewer(&e->reset) || mmRdbFilterClockNewer(&e->meta) ||
         mmRdbFilterClockNewer(&e->value))
         return 1;
@@ -42192,6 +42194,11 @@ static int mmRdbFilterElemsNewer(mvccKeyElems *e) {
         if (mmRdbFilterClockNewer(&e->lasts[i].clock)) return 1;
     for (uint32_t i = 0; i < e->nprev; i++)
         if (mmRdbFilterClockNewer(&e->prev[i].clock)) return 1;
+    return 0;
+}
+
+static int mmRdbFilterElemsNewer(mvccKeyElems *e) {
+    if (mmRdbFilterElemsHeadNewer(e)) return 1;
     return mmRdbFilterDictNewer(e->elems, 0) || mmRdbFilterDictNewer(e->groups, 0) || mmRdbFilterDictNewer(e->fttl, 1);
 }
 
@@ -42226,20 +42233,77 @@ int replicationMMRdbFilterKeepSlot(int slot) {
     return !mm_rdb_filter.imports || !clusterIsSlotImporting(slot);
 }
 
+/* Return 1 if the key clock of the key says that the filtered RDB must have the key: there is none, or it is newer. */
+static int mmRdbFilterKeyClockKeeps(sds mvcc_key) {
+    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mvcc_key);
+    return e == NULL || e->clock == 0 || mmRdbFilterNewer(e->clock, mvccTieStr(e->tie, &(mvccTieBuf){{0}}));
+}
+
+/* The check of the element entry elems and of the log of partial writes log of a key (NULL: none) for the filter f, in
+ * steps (mmSnapEncoder): out is not NULL at the end if the RDB must have the key. part: 0 the clocks of the entry, 1 to 3
+ * its tables, 4 the log. */
+typedef struct mmRdbFilterDecider {
+    mmSnapEncoder enc;
+    const struct mmRdbFilter *f;
+    mvccKeyElems *e;
+    void *log;
+    int part;
+    dictIterator *di;
+    size_t pos;
+} mmRdbFilterDecider;
+
+/* Return 1 if a clock is newer, 0 if none is, -1 at the deadline. */
+static int mmRdbFilterDecide(mmRdbFilterDecider *w, uint64_t deadline) {
+    mvccKeyElems *e = w->e;
+    if (w->part == 0 && e && mmRdbFilterElemsHeadNewer(e)) return 1;
+    if (w->part == 0) w->part = 1;
+    for (; w->part < 4; w->part++) {
+        dict *d = e ? (dict *[]){e->elems, e->groups, e->fttl}[w->part - 1] : NULL;
+        if (d == NULL) continue;
+        if (w->di == NULL) w->di = dictGetSafeIterator(d);
+        dictEntry *de;
+        for (unsigned long i = 1; (de = dictNext(w->di)) != NULL; i++) {
+            void *v = dictGetVal(de);
+            if (mmRdbFilterClockNewer(w->part == 3 ? &((mvccFieldTtl *)v)->clock : (mvccClock *)v)) return 1;
+            if (deadline && i % MVCC_ENC_TIME_CHECK == 0 && getMonotonicUs() >= deadline) return -1;
+        }
+        dictReleaseIterator(w->di);
+        w->di = NULL;
+    }
+    size_t n = w->log ? mmOpsSnapWeight(w->log) : 0;
+    while (w->pos < n) {
+        const char *tb;
+        uint64_t ts = mmOpsSnapClock(w->log, w->pos++, &tb);
+        if (mmRdbFilterNewer(ts, tb)) return 1;
+        if (deadline && w->pos % MVCC_ENC_TIME_CHECK == 0 && getMonotonicUs() >= deadline) return -1;
+    }
+    return 0;
+}
+
+/* Return 1 if the RDB of the filter in use must have the key mvcc_key: replicationMMRdbFilterKeep(), also for a forkless
+ * save. steps 1: return -1 if the key has too many clocks for one step; the caller goes on with
+ * replicationMMRdbFilterDecider(). */
+static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
+    if (mmRdbFilterKeyClockKeeps(mvcc_key)) return 1;
+    if (mmListHasState(mvcc_key, sdslen(mvcc_key))) return 1;
+    dict *logs = mmOpsSnapTable(MM_SNAP_OPS);
+    dictEntry *elems = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL, *log = logs ? dictFind(logs, mvcc_key) : NULL;
+    if (elems == NULL && log == NULL) return 0;
+    mmRdbFilterDecider w = {.e = elems ? dictGetVal(elems) : NULL, .log = log ? dictGetVal(log) : NULL};
+    if (steps && ((w.e && replicationMMElemsSnapWeight(w.e) > MM_SNAP_BIG_STATE) || (w.log && mmOpsSnapWeight(w.log) > MM_SNAP_BIG_STATE)))
+        return -1;
+    int keep = mmRdbFilterDecide(&w, 0);
+    if (w.di) dictReleaseIterator(w.di);
+    return keep;
+}
+
 /* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the key has
  * no key clock (data without a clock), a list state, or a clock (key, element, TTL, register, entry of the log of
  * partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
  * the data of this node, so a merge of the key changes nothing. Always 1 without a filter. */
 int replicationMMRdbFilterKeep(sds mvcc_key) {
     if (mm_rdb_filter.imports && !replicationMMRdbFilterKeepSlot(mvccComposedKeySlot(mvcc_key))) return 0;
-    if (mm_rdb_filter.covers == NULL) return 1;
-    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mvcc_key);
-    if (e == NULL || e->clock == 0) return 1;
-    if (mmRdbFilterNewer(e->clock, mvccTieStr(e->tie, &(mvccTieBuf){{0}}))) return 1;
-    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
-    if (de && mmRdbFilterElemsNewer(dictGetVal(de))) return 1;
-    if (mmListHasState(mvcc_key, sdslen(mvcc_key))) return 1;
-    return mmOpsKeyAnyEntry(mvcc_key, sdslen(mvcc_key), mmRdbFilterNewer);
+    return mm_rdb_filter.covers == NULL || mmRdbFilterKeepKey(mvcc_key, 0);
 }
 
 /* replicationMMRdbFilterKeep() for a key of the keyspace, with the count of the kept and the left out keys. */
@@ -42267,6 +42331,72 @@ int replicationMMRdbFilterSaveAux(rio *rdb) {
     int rc = (int)rdbSaveAuxField(rdb, "mm-filtered", 11, v, sdslen(v));
     sdsfree(v);
     return rc == -1 ? -1 : 0;
+}
+
+/* A forkless save takes the filter over (mm_snapshot.c). NULL if there is none. */
+struct mmRdbFilter *replicationMMRdbFilterTake(void) {
+    if (mm_rdb_filter.covers == NULL) return NULL;
+    struct mmRdbFilter *f = zmalloc(sizeof(*f));
+    *f = mm_rdb_filter;
+    memset(&mm_rdb_filter, 0, sizeof(mm_rdb_filter));
+    return f;
+}
+
+void replicationMMRdbFilterFree(struct mmRdbFilter *f) {
+    if (f == NULL) return;
+    zfree(f->covers);
+    zfree(f);
+}
+
+/* mmRdbFilterKeepKey() with the filter f of a forkless save. */
+int replicationMMRdbFilterDecideKey(const struct mmRdbFilter *f, sds mvcc_key, int steps) {
+    struct mmRdbFilter other = mm_rdb_filter;
+    mm_rdb_filter = *f;
+    int keep = mmRdbFilterKeepKey(mvcc_key, steps);
+    mm_rdb_filter = other;
+    return keep;
+}
+
+static int mmRdbFilterDeciderStep(mmSnapEncoder *enc, uint64_t deadline) {
+    mmRdbFilterDecider *w = (mmRdbFilterDecider *)enc;
+    struct mmRdbFilter other = mm_rdb_filter;
+    mm_rdb_filter = *w->f;
+    int newer = mmRdbFilterDecide(w, deadline);
+    mm_rdb_filter = other;
+    if (newer == 1) enc->out = sdsempty();
+    return newer != -1;
+}
+
+static void mmRdbFilterDeciderRelease(mmSnapEncoder *enc) {
+    mmRdbFilterDecider *w = (mmRdbFilterDecider *)enc;
+    if (w->di) dictReleaseIterator(w->di);
+    sdsfree(enc->out);
+    zfree(w);
+}
+
+mmSnapEncoder *replicationMMRdbFilterDecider(const struct mmRdbFilter *f, void *elems, void *log) {
+    mmRdbFilterDecider *w = zcalloc(sizeof(*w));
+    w->enc = (mmSnapEncoder){mmRdbFilterDeciderStep, mmRdbFilterDeciderRelease, NULL};
+    w->f = f;
+    w->e = elems;
+    w->log = log;
+    return &w->enc;
+}
+
+void replicationMMRdbFilterCount(struct mmRdbFilter *f, int keep) {
+    if (keep)
+        f->kept++;
+    else
+        f->skipped++;
+}
+
+/* replicationMMRdbFilterSaveAux() for the RDB with the filter f. */
+int replicationMMRdbFilterSaveAuxOf(const struct mmRdbFilter *f, rio *rdb) {
+    struct mmRdbFilter other = mm_rdb_filter;
+    mm_rdb_filter = *f;
+    int rc = replicationMMRdbFilterSaveAux(rdb);
+    mm_rdb_filter = other;
+    return rc;
 }
 
 /* AUX mm-filtered of a peer RDB in a full sync with merge: count the keys of the RDB and the keys that the peer left out. */
@@ -42344,12 +42474,13 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
     return 1;
 }
 
-/* Before the fork of an RDB for a cohort with REPLICA_REQ_MM_FILTER that waits for it (startBgsaveForReplication()): set the filter if
- * the cover of each replica of the cohort is valid, and the lowest cover of the replicas for each origin of the data of
- * this node is at least the GC limit (mmRdbFilterCoverOk()). The filter uses the lowest cover of the replicas for each
- * origin (mmRdbFilterTakeCover()): replicas that ask for a sync while a child runs, or in the repl-diskless-sync-delay,
- * share one RDB. Return 1 if the RDB is filtered; the caller calls replicationMMRdbFilterEnd() after the fork. Else the
- * RDB has all keys (a full sync with merge as before). */
+/* Before the start of an RDB for a cohort with REPLICA_REQ_MM_FILTER that waits for it (startBgsaveForReplication()): set
+ * the filter if the cover of each replica of the cohort is valid, and the lowest cover of the replicas for each origin of
+ * the data of this node is at least the GC limit (mmRdbFilterCoverOk()). The filter uses the lowest cover of the replicas
+ * for each origin (mmRdbFilterTakeCover()): replicas that ask for a sync while a child runs, or in the
+ * repl-diskless-sync-delay, share one RDB. Return 1 if the RDB is filtered; the caller calls replicationMMRdbFilterEnd()
+ * after the fork, or after the start of a forkless save, which has taken the filter then. The GC can go on after that: the
+ * RDB has the clocks and the GC limit of its start. Else the RDB has all keys (a full sync with merge as before). */
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
     client *target = NULL;
     int n = 0;

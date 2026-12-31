@@ -290,6 +290,8 @@ rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
 void rdbFreeStreamReader(rio *rdb, streamReader *reader);
 int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, size_t timeout, sds *err);
 int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi);
+streamWriter *rdbStreamCompressionStart(rio *rdb, compressionAlgo algo);
+int rdbStreamCompressionEnd(rio *rdb, streamWriter *writer, int finish);
 ssize_t rdbSaveFunctions(rio *rdb);
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi);
 int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi);

@@ -439,6 +439,162 @@ start_server [list overrides $mms_overrides] {
 }
 }
 
+# Two nodes with the same data ask A for a full sync with merge, with their covers: A leaves out the keys whose writes they
+# have. B gets the RDB of a fork and C the RDB without a fork, with the data of the same time. For C, clients change keys of
+# each kind before the scan of A has their clocks, and in the time of the values: keys that are left out and keys that are
+# not. A must decide with the state of the start for them, so the counts are those of the fork.
+start_server [list tags {"repl external:skip"} overrides $mms_overrides] {
+start_server [list overrides $mms_overrides] {
+start_server [list overrides $mms_overrides] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set n 300
+    set ::mms_total 0
+    set big {}
+    for {set i 0} {$i < 3000} {incr i} {lappend big f$i [string repeat $i 5]}
+
+    # The filtered RDBs, their keys and the keys that they left out, on node r after the values of before.
+    proc mms_filtered {r {before {0 0 0}}} {
+        set l {}
+        foreach f {mm_merge_filtered mm_merge_filtered_keys mm_merge_filtered_skipped} b $before {lappend l [expr {[status $r $f] - $b}]}
+        return $l
+    }
+
+    # Return 1 if node r has all writes of $::mms_node, and its cover says so.
+    proc mms_covered {r} {
+        if {![mms_equal $::mms_node $r]} {return 0}
+        set id [status $::mms_node mm_origin_id]
+        if {![regexp "mm_origin_\[0-9\]+:id=$id,\[^\r\n\]*" [$r info multimaster] line]} {return 0}
+        expr {[regexp {max_clock=(\d+)} $line -> max] && [regexp {data_cover=(\d+)} $line -> cover] && $cover >= $max}
+    }
+
+    proc mms_filter_away {r} {
+        $r replicaof no one
+        wait_for_condition 50 100 {[status $::mms_node connected_slaves] == 0} else {fail "a link stays"}
+        $::mms_node debug change-repl-id
+    }
+
+    test {MM save: a full sync with merge that leaves out keys does not fork, and the keys are those of a fork, under writes} {
+        set ::mms_node $A
+        foreach r [list $B $C] {
+            $r replicaof add [srv -2 host] [srv -2 port]
+            wait_for_condition 100 100 {[status $r master_link_status] eq {up}} else {fail "no link"}
+        }
+        mms_fill $A $n
+        for {set i 0} {$i < $n} {incr i} {
+            $A incr cnt:$i
+            $A sadd s:$i a b c
+            $A zadd z:$i 1 a 2 b
+            $A set gone:$i x
+        }
+        foreach k {left changed early} {$A hset big:$k {*}$big}
+        foreach r [list $B $C] {wait_for_condition 200 100 {[mms_covered $r]} else {fail "a node lacks writes"}}
+        $B replicaof no one
+        mms_filter_away $C
+        for {set i 0} {$i < $n} {incr i 10} {
+            $A incr cnt:$i
+            $A hset h:$i e new
+            $A set str:$i new
+            $A del gone:$i
+            $A set only:$i 1
+        }
+        $A hset big:changed f7 new
+        $A debug populate 20 plain 10
+        set before_b [mms_filtered $B]
+        set before_c [mms_filtered $C]
+
+        $A config set forkless-policy require-fork
+        $B replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [mms_equal $A $B]} else {fail "no sync of B"}
+        lassign [mms_filtered $B $before_b] rdbs kept left_out
+        assert_equal 1 $rdbs
+        assert_morethan $left_out $kept
+        waitForBgsave $A
+        $A config set forkless-policy prefer-forkless
+
+        set before [mms_counters $A]
+        $A debug mm-snapshot verify 1
+        $A debug mm-snapshot pause clocks 10
+        $A config set rdb-key-save-delay 4000
+        $C replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 50 {[string match {*table=clocks*} [$A debug mm-snapshot status]]} else {fail "no scan"}
+        for {set i 0} {$i < $n} {incr i 3} {
+            $A incr cnt:$i
+            $A hset h:$i e scan
+            $A append str:$i scan
+            $A srem s:$i a
+            $A del gone:[expr {$i + 1}]
+            $A set plain:$i scan
+        }
+        set waits [valkey_deferring_client -2]
+        $waits hset big:early f9 scan
+        wait_for_condition 50 20 {[status $A blocked_clients] == 1} else {fail "the write to a large key does not wait"}
+        $A debug mm-snapshot resume
+        assert_equal 0 [$waits read]
+        $waits close
+        wait_for_condition 100 20 {[string match {*table=end*} [$A debug mm-snapshot status]]} else {fail "the scan does not end"}
+        assert_equal 1 [status $A rdb_bgsave_in_progress]
+        for {set i 0} {$i < $n} {incr i 2} {
+            $A incr cnt:$i
+            $A hincrby h:$i d 1
+            $A append str:$i keys
+            $A zadd z:$i 5 a
+            $A sadd s:$i d
+            $A pexpire gone:$i 1
+            $A set new:$i keys
+        }
+        $A hdel big:left f3
+        assert_equal 1 [status $A rdb_bgsave_in_progress]
+        $A config set rdb-key-save-delay 0
+        wait_for_condition 100 100 {[status $C master_link_status] eq {up} && [mms_equal $A $C] && [mms_equal $A $B]} else {fail "the nodes differ"}
+        $A debug mm-snapshot verify 0
+        assert_equal [list 1 $kept $left_out] [mms_filtered $C $before_c]
+        mms_wait_files_gone $A
+        assert_equal [lreplace $before 1 1 [expr {[lindex $before 1] + 1}]] [mms_counters $A]
+        assert_equal {0 0} [list [status $A mm_snapshot_check_failures] [status $A mm_snapshot_restarts]]
+        foreach r [list $A $B $C] {assert_equal OK [$r debug mm-digest-check]}
+    }
+
+    test {MM save: a BGSAVE after a full sync that leaves out keys has all keys} {
+        set saves [status $A rdb_saves]
+        $A bgsave
+        mms_wait_forkless $A $saves
+        set dir [tmpdir mm-save-all]
+        file copy [file join [lindex [$A config get dir] 1] dump.rdb] $dir
+        set all [list [$A dbsize] [$A debug digest] [status $A mm_digest]]
+        start_server [list overrides [concat $mms_overrides [list dir $dir]]] {
+            assert_equal $all [list [r dbsize] [r debug digest] [status r mm_digest]]
+        }
+    }
+
+    test {MM save: a compressed full sync does not fork, with all keys and with keys left out} {
+        foreach r [list $A $B $C] {$r config set repl-compression lz4}
+        foreach {cover filtered} {1 0 0 1} {
+            set forks [status $A total_forks]
+            set files [status $A mm_sync_files]
+            set count [status $C mm_merge_filtered]
+            wait_for_condition 100 100 {[mms_covered $C]} else {fail "the cover does not move"}
+            $B replicaof no one
+            mms_filter_away $C
+            for {set i 0} {$i < 50} {incr i} {$A set lz:$i [string repeat "$cover text " 300]}
+            $C debug mm-merge-cover-off $cover
+            $A config set rdb-key-save-delay 200
+            $C replicaof add [srv -2 host] [srv -2 port]
+            wait_for_condition 100 20 {[status $A rdb_bgsave_in_progress] == 1} else {fail "no save"}
+            while {[status $A rdb_bgsave_in_progress]} {mms_round $A $n}
+            $A config set rdb-key-save-delay 0
+            verify_log_message -2 "*target: temporary file*compression: lz4*method: forkless*" 0
+            wait_for_condition 100 100 {[status $C master_link_status] eq {up} && [mms_equal $A $C]} else {fail "the nodes differ"}
+            assert_equal [list $forks [expr {$files + 1}] $filtered] [list [status $A total_forks] [status $A mm_sync_files] [expr {[status $C mm_merge_filtered] - $count}]]
+            assert_equal OK [$C debug mm-digest-check]
+        }
+        assert_equal 0 [status $A mm_sync_file_failed]
+    }
+}
+}
+}
+
 # A frame that a plain replica applies does not go to a forkless sync by socket, so a key that was sent before lost fields on the
 # sub-replica. The keys of DEBUG POPULATE have no key clocks: with key clocks the sync used fork.
 start_server [list tags {"repl external:skip"} overrides $mms_overrides] {
@@ -550,6 +706,8 @@ mm_start_two_clusters_nodes 1 1 1 0 {0 {forkless-infrastructure-enabled yes fork
         wait_for_condition 100 100 {[status [srv -1 client] master_link_status] eq {up} && [status $X rdb_bgsave_in_progress] == 0} else {fail "no replica"}
         set before [mms_counters $X]
         $X config set rdb-key-save-delay 1000
+        # The replica has the RDB file of its first sync. With the same replication ID it needs only the backlog.
+        $X debug change-repl-id
         restart_server -1 false false
         wait_for_condition 100 50 {[status $X rdb_bgsave_in_progress] == 1} else {fail "no save"}
         while {[status $X rdb_bgsave_in_progress]} {

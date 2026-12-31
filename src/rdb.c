@@ -2433,6 +2433,26 @@ static void rdbCompressionFree(rio *rdb, streamWriter *writer) {
     streamWriterFree(writer);
 }
 
+/* Compress the stream of a forkless save from here on, as rdbSaveRio(). NULL after an error. */
+streamWriter *rdbStreamCompressionStart(rio *rdb, compressionAlgo algo) {
+    streamWriter *writer = zmalloc(sizeof(*writer));
+    if (rdbCompressionInit(rdb, writer, algo, server.rdb_checksum) == C_ERR) {
+        zfree(writer);
+        return NULL;
+    }
+    rdb->flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
+    rdb->update_cksum = NULL;
+    return writer;
+}
+
+/* The end of rdbStreamCompressionStart(). finish 0: the stream is not complete, only free the writer. */
+int rdbStreamCompressionEnd(rio *rdb, streamWriter *writer, int finish) {
+    int rc = finish ? streamWriterFinish(writer) : C_OK;
+    rdbCompressionFree(rdb, writer);
+    zfree(writer);
+    return rc;
+}
+
 /* Save logical RDB bytes, applying whole-stream compression when requested.
  * ALGO_NONE and ALGO_LZF write a plain RDB; per-string LZF remains controlled
  * by rdbcompression in rdbSaveRawString() and is disabled while a stream writer

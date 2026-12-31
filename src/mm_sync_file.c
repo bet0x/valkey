@@ -142,8 +142,8 @@ static ssize_t mmSyncFileRead(mmSyncFile *f, char *buf, size_t len, size_t min, 
     return n;
 }
 
-/* Write handler of a replica: send the next bytes of its file. The write of TLS reads errno, so an old value must not stay. With no ready bytes the handler goes, until the thread of the
- * save completes more (mmSyncFileWake()). */
+/* Write handler of a replica: send the next bytes of its file. The write of TLS reads errno, so an old value must not stay.
+ * With no ready bytes the handler goes, until the thread of the save completes more (mmSyncFileWake()). */
 static void mmSyncFileSend(connection *conn) {
     static char buf[MM_SYNC_FILE_CHUNK];
     client *c = connGetPrivateData(conn);
@@ -305,14 +305,14 @@ const char *mmSyncFilePath(mmSyncFile *f) {
 }
 
 /* The save started: its replicas read from the file. They are in REPLICA_STATE_WAIT_BGSAVE_END, with the offset of now. */
-void mmSyncFileAttach(mmSyncFile *f, int req, int rdbver, int stream_db) {
+void mmSyncFileAttach(mmSyncFile *f, int req, int rdbver, compressionAlgo compr, int stream_db) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         ClientReplicationData *rd = c->repl_data;
-        if (rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(c, req, rdbver, ALGO_NONE)) continue;
+        if (rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(c, req, rdbver, compr)) continue;
         if (req & REPLICA_REQ_RDB_CHANNEL) {
             sendCurrentOffsetToReplica(c, stream_db);
             addRdbReplicaToPsyncWait(c);

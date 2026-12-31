@@ -2403,18 +2403,19 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       or after a failed check, the next rewrite forks. A save and a rewrite do not run at the same time, as with a fork.
       `INFO multimaster`: `mm_aof_forkless_rewrites`. `rdb_bgsave_in_progress` stays 0, `aof_rewrite_in_progress` is 1.
     - `MODULE LOAD` fails while such a save or rewrite runs.
-    - These full syncs fork: a full sync with merge that leaves out the keys whose writes
-      the peer has (most full syncs between two nodes with data, `mm_merge_filter_rdbs`), and a full sync with stream
-      compression. So plan the memory for a fork.
-    - The other full syncs do not fork: to a plain replica, to a node of a cluster, to a node that starts without data, and
-      with merge when the RDB has all keys. The node writes the RDB to a temporary file in its `dir` and sends the file while
+    - The full syncs do not fork: to a plain replica, to a node of a cluster, and with merge, also when the RDB leaves out the
+      keys whose writes the peer has (most full syncs between two nodes with data, `mm_merge_filter_rdbs`), and with
+      `repl-compression`. The node writes the RDB to a temporary file in its `dir` and sends the file while
       it grows, also with `repl-diskless-sync yes`. More than one replica can use one file. A slow replica does not stop the
       save, and a new save can start when the file is complete.
     - The file needs the disk space of one RDB until the last replica has it. The node checks the free space first. If the free space
       is less than the size of the last RDB (or the memory of the data, if there is no RDB) plus 64 MB, the full sync forks.
       If less than 64 MB are free while the node writes the file, the full sync stops, the disk gets the space back at once,
       and the next full sync forks. The peer keeps the keys that it merged, as when a fork child stops, and syncs again. The file has no name in the
-      directory, so `ls` does not show it. `INFO multimaster`: `mm_sync_files` (full syncs without a fork),
+      directory, so `ls` does not show it.
+    - These full syncs still fork: with too little free disk space (see above), one time after a full sync without a fork that
+      failed, while the node imports slots, with a module that does not support saves without a fork, and to a replica without
+      the EOF capability. So plan the memory for a fork if one of them can occur. `INFO multimaster`: `mm_sync_files` (full syncs without a fork),
       `mm_sync_files_open` and `mm_sync_files_bytes` (now), `mm_sync_file_no_space`, `mm_sync_file_failed` and, of these,
       `mm_sync_file_disk_full`. A file size limit of the process (`ulimit -f`) is a write error of the save, and the node goes on.
       `mm_merge_dropped_syncs` counts the replicas whose full sync a merge of this node

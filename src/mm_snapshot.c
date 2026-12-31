@@ -20,6 +20,13 @@
  * The thread of the save writes the fields of a later table to a side file until their place in the RDB comes. The values
  * of the keys that a client changes before the end of the tables go to a side file too: the loader needs the clocks first.
  *
+ * The RDB of a full sync with merge can leave out the keys whose writes the replica has (replicationMMRdbFilterBegin()). The
+ * save owns the filter. The states of a key that is not in "done" are those of T0, in all tables, so the main thread
+ * decides for such a key when it needs to know (mmSnapDecide()). A key that goes into "done" gets its decision there,
+ * before the change. The hooks stay on until the end of the keys then, because the decision for a value also comes from
+ * them (mmSnapWants()): a value that is left out does not go to the thread. A key with a large state is always in "done",
+ * and the check of its clocks is a job (MM_SNAP_DECIDE) that comes before the jobs that encode.
+ *
  * At the end of the tables the save checks itself: the number of the saved entries of each table is the size of the table
  * at T0, and the XOR of the digest terms of the saved clocks and lists is the digest of the node at T0. */
 
@@ -49,12 +56,24 @@ typedef struct mmSnapItem {
     sds data;
 } mmSnapItem;
 
+/* The table of a job that decides if a filtered RDB has the key. unsaved: the tables (bits) with a state of the key that the
+ * scan did not pass when the job started. */
+#define MM_SNAP_DECIDE -1
+
 typedef struct mmSnapJob {
     int table;
     sds mk;
     mmSnapEncoder *enc;
     int running;
+    int unsaved;
 } mmSnapJob;
+
+/* The decision for a key, as the value of the key in the set "done". */
+enum {
+    MM_SNAP_LEAVE_OUT,
+    MM_SNAP_KEEP,
+    MM_SNAP_NOT_DECIDED
+};
 
 static struct {
     bgIterator *it;
@@ -76,6 +95,8 @@ static struct {
     uint64_t saved_digest;
     int failed;
     mmSnapOwner owner;
+    struct mmRdbFilter *rdb_filter; /* NULL: the RDB has all keys. It stays after mmSnapEnd(), for mmSnapFilterSaveAux(). */
+    sds name;                       /* A buffer for the keys of mmSnapWants(). */
 } snap;
 
 /* DEBUG MM-SNAPSHOT. sums: the check of each state at T0 (verify), by table. */
@@ -369,11 +390,13 @@ static sds mmSnapEncodeAll(mmSnapEncoder *enc) {
     return out;
 }
 
-/* Save the entry de of the table t. With steps, a state with many elements becomes a job. */
-static void mmSnapCapture(int t, dictEntry *de, int steps) {
+/* Save the entry de of the table t. With steps, a state with many elements becomes a job. keep 0: the filtered RDB does not
+ * have the key, so the entry only counts for the checks at the end. */
+static void mmSnapCapture(int t, dictEntry *de, int steps, int keep) {
     snap.saved[t]++;
     if (t == MM_SNAP_CLOCKS) snap.saved_digest ^= replicationMMKeyClockSnapTerm(de);
     if (t == MM_SNAP_LISTS) snap.saved_digest ^= mmListSnapTerm(dictGetVal(de));
+    if (!keep) return;
     if (t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL) {
         if (snap.buf[t] == NULL) snap.buf[t] = sdsempty();
         size_t before = sdslen(snap.buf[t]);
@@ -385,7 +408,7 @@ static void mmSnapCapture(int t, dictEntry *de, int steps) {
     mmSnapEncoder *enc = mmSnapEncoderOf(t, de);
     if (steps && mmSnapWeight(t, de) > MM_SNAP_BIG_STATE) {
         mmSnapJob *job = zmalloc(sizeof(*job));
-        *job = (mmSnapJob){t, sdsdup(dictGetKey(de)), enc, 0};
+        *job = (mmSnapJob){t, sdsdup(dictGetKey(de)), enc, 0, 0};
         listAddNodeTail(snap.jobs, job);
         return;
     }
@@ -420,6 +443,35 @@ static void mmSnapJobEnd(listNode *ln) {
     zfree(job);
 }
 
+/* The entry of the key mk in the table t, or NULL. */
+static void *mmSnapStateOf(int t, sds mk) {
+    dictEntry *de = snap.tables[t] ? dictFind(snap.tables[t], mk) : NULL;
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* Decide if the RDB has the key mk. The key is not in the set "done", so its states are those of T0. With steps, return
+ * MM_SNAP_NOT_DECIDED if the key has too many clocks for one step. */
+static int mmSnapDecide(sds mk, int steps) {
+    if (snap.rdb_filter == NULL) return MM_SNAP_KEEP;
+    mm_snap_encoding++;
+    int keep = replicationMMRdbFilterDecideKey(snap.rdb_filter, mk, steps);
+    mm_snap_encoding--;
+    if (keep == -1) return MM_SNAP_NOT_DECIDED;
+    return keep ? MM_SNAP_KEEP : MM_SNAP_LEAVE_OUT;
+}
+
+/* Save the states of the key mk in the tables of the bits unsaved. The log goes last: its encoder can remove a stale element
+ * entry of the key, which calls mmSnapTakeKey() again. */
+static void mmSnapCaptureKey(sds mk, int unsaved, int steps, int keep) {
+    static const int order[MM_SNAP_TABLES] = {MM_SNAP_CLOCKS, MM_SNAP_LISTS, MM_SNAP_MARKS, MM_SNAP_PARTIAL, MM_SNAP_ELEMS, MM_SNAP_OPS};
+    mm_snap_encoding++;
+    for (int i = 0; i < MM_SNAP_TABLES; i++) {
+        dictEntry *de = unsaved & (1 << order[i]) ? dictFind(snap.tables[order[i]], mk) : NULL;
+        if (de) mmSnapCapture(order[i], de, steps, keep);
+    }
+    mm_snap_encoding--;
+}
+
 /* Run a job until the deadline (0: to its end). Return 1 if it ended. */
 static int mmSnapJobRun(listNode *ln, uint64_t deadline) {
     mmSnapJob *job = listNodeValue(ln);
@@ -431,7 +483,14 @@ static int mmSnapJobRun(listNode *ln, uint64_t deadline) {
     if (!end) return 0;
     sds out = job->enc->out;
     job->enc->out = NULL;
-    mmSnapEmitField(job->table, job->mk, out);
+    if (job->table == MM_SNAP_DECIDE) {
+        int keep = out != NULL;
+        sdsfree(out);
+        dictSetUnsignedIntegerVal(dictFind(snap.done, job->mk), keep ? MM_SNAP_KEEP : MM_SNAP_LEAVE_OUT);
+        mmSnapCaptureKey(job->mk, job->unsaved, 1, keep);
+    } else {
+        mmSnapEmitField(job->table, job->mk, out);
+    }
     mmSnapJobEnd(ln);
     return 1;
 }
@@ -473,20 +532,26 @@ static int mmSnapIsDone(const_sds mk) {
     return (snap.filter[bit / 64] >> (bit % 64) & 1) && dictFind(snap.done, mk) != NULL;
 }
 
-/* Save all states of the key mk that the scan did not pass, and take the key out of the scan. The log goes last: its
- * encoder can remove a stale element entry of the key, which calls this function again. */
+/* Save all states of the key mk that the scan did not pass, and take the key out of the scan. For a filtered RDB, first
+ * decide if it has the key. */
 static void mmSnapTakeKey(sds mk, int steps) {
-    static const int order[MM_SNAP_TABLES] = {MM_SNAP_CLOCKS, MM_SNAP_LISTS, MM_SNAP_MARKS, MM_SNAP_PARTIAL, MM_SNAP_ELEMS, MM_SNAP_OPS};
     if (dictFind(snap.done, mk) == NULL) {
+        int decision = mmSnapDecide(mk, steps), unsaved = 0;
+        for (int t = 0; t < MM_SNAP_TABLES; t++)
+            if (mmSnapUnsaved(t, mk)) unsaved |= 1 << t;
         uint64_t bit = mmSnapFilterBit(mk);
         snap.filter[bit / 64] |= 1ULL << (bit % 64);
-        dictAdd(snap.done, sdsdup(mk), NULL);
-        mm_snap_encoding++;
-        for (int i = 0; i < MM_SNAP_TABLES; i++) {
-            dictEntry *de = mmSnapUnsaved(order[i], mk);
-            if (de) mmSnapCapture(order[i], de, steps);
+        sds key = sdsdup(mk);
+        dictAdd(snap.done, key, NULL);
+        dictSetUnsignedIntegerVal(dictFind(snap.done, key), decision);
+        if (decision == MM_SNAP_NOT_DECIDED) {
+            mmSnapJob *job = zmalloc(sizeof(*job));
+            mmSnapEncoder *enc = replicationMMRdbFilterDecider(snap.rdb_filter, mmSnapStateOf(MM_SNAP_ELEMS, mk), mmSnapStateOf(MM_SNAP_OPS, mk));
+            *job = (mmSnapJob){MM_SNAP_DECIDE, sdsdup(mk), enc, 0, unsaved};
+            listAddNodeTail(snap.jobs, job);
+        } else {
+            mmSnapCaptureKey(mk, unsaved, steps, decision);
         }
-        mm_snap_encoding--;
     }
     if (!steps && listLength(snap.jobs)) mmSnapFinishJobs(mk);
 }
@@ -499,6 +564,41 @@ void mmSnapTake(int table, const char *mk, size_t len) {
     mmSnapTakeKey(key, 0);
     sdsfree(replicationMMLookupKeySwap(lookup));
     sdsfree(key);
+}
+
+/* Return 1 if the save still decides which keys the RDB has. */
+int mmSnapDecides(void) {
+    return mm_snap_active && snap.rdb_filter != NULL;
+}
+
+/* bgIteratorPrescan.wants for a filtered RDB: the iterator has the value of a key of T0. Return false if the RDB does not
+ * have the key. The iterator asks one time for each key, so this also counts them. */
+static bool mmSnapWants(void *privdata, int dbid, const_sds key) {
+    UNUSED(privdata);
+    if (!mm_snap_active) return true;
+    uint64_t dbid_be = htonu64((uint64_t)dbid);
+    sdsclear(snap.name);
+    snap.name = sdscatlen(snap.name, &dbid_be, sizeof(dbid_be));
+    snap.name = sdscatlen(snap.name, key, sdslen(key));
+    int decision;
+    dictEntry *de = mmSnapIsDone(snap.name) ? dictFind(snap.done, snap.name) : NULL;
+    if (de == NULL) {
+        decision = mmSnapDecide(snap.name, 0);
+    } else {
+        if (dictGetUnsignedIntegerVal(de) == MM_SNAP_NOT_DECIDED) {
+            sds lookup = replicationMMLookupKeySwap(NULL);
+            mmSnapTakeKey(snap.name, 0);
+            sdsfree(replicationMMLookupKeySwap(lookup));
+        }
+        decision = (int)dictGetUnsignedIntegerVal(dictFind(snap.done, snap.name));
+    }
+    replicationMMRdbFilterCount(snap.rdb_filter, decision == MM_SNAP_KEEP);
+    return decision == MM_SNAP_KEEP;
+}
+
+/* The end of a filtered RDB, after mmSnapEnd(): the counts of its keys (replicationMMRdbFilterSaveAux()). */
+int mmSnapFilterSaveAux(rio *rdb) {
+    return snap.rdb_filter ? replicationMMRdbFilterSaveAuxOf(snap.rdb_filter, rdb) : 0;
 }
 
 /* A merge is about to work on the key mk: a large state is encoded in steps, and the merge processes events between two
@@ -561,9 +661,14 @@ static void mmSnapScanEntry(dictEntry *de) {
         mmSnapTakeKey(mk, 1);
         return;
     }
+    int decision = mmSnapDecide(mk, 1);
+    if (decision == MM_SNAP_NOT_DECIDED) {
+        mmSnapTakeKey(mk, 1);
+        return;
+    }
     snap.scan_key = mk;
     mm_snap_encoding++;
-    mmSnapCapture(snap.table, de, 0);
+    mmSnapCapture(snap.table, de, 0, decision);
     mm_snap_encoding--;
     snap.scan_key = NULL;
 }
@@ -623,9 +728,12 @@ void mmSnapEnd(void) {
     snap.done = NULL;
     zfree(snap.filter);
     snap.filter = NULL;
+    sdsfree(snap.name);
+    snap.name = NULL;
 }
 
-/* A time slice of the scan. Return true when all tables are saved: the iterator then goes on with the keys. */
+/* A time slice of the scan. Return true when all tables are saved: the iterator then goes on with the keys. For a filtered
+ * RDB the hooks stay on until the end of the iterator. */
 static bool mmSnapStep(void *privdata, uint64_t deadline) {
     UNUSED(privdata);
     while (snap.table < MM_SNAP_TABLES) {
@@ -660,7 +768,7 @@ static bool mmSnapStep(void *privdata, uint64_t deadline) {
         forklessSaveCancel();
         return false;
     }
-    mmSnapEnd();
+    if (snap.rdb_filter == NULL) mmSnapEnd();
     return true;
 }
 
@@ -705,7 +813,10 @@ static void mmSnapVerifyStart(int t) {
  * was only the child. Without the signal it is a write error of the save (EFBIG). */
 void mmSnapStart(bgIterator *it, mmSnapOwner owner) {
     signal(SIGXFSZ, SIG_IGN);
+    replicationMMRdbFilterFree(snap.rdb_filter);
     memset(&snap, 0, sizeof(snap));
+    if (owner == MM_SNAP_SYNC) snap.rdb_filter = replicationMMRdbFilterTake();
+    snap.name = sdsempty();
     snap.owner = owner;
     snap.it = it;
     snap.tables[MM_SNAP_OPS] = mmOpsSnapTable(MM_SNAP_OPS);
@@ -725,7 +836,7 @@ void mmSnapStart(bgIterator *it, mmSnapOwner owner) {
         snap.passed[t] = snap.size[t] == 0;
     }
     mm_snap_active = 1;
-    bgIteratorSetPrescan(it, (bgIteratorPrescan){mmSnapStep, mmSnapStop, mmSnapTorn});
+    bgIteratorSetPrescan(it, (bgIteratorPrescan){mmSnapStep, mmSnapStop, mmSnapTorn, snap.rdb_filter ? mmSnapWants : NULL});
 }
 
 /* A change of a table as a whole (a flush, a load that replaces the data, multi-master off): it stops the save. A merge

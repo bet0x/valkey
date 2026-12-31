@@ -9,12 +9,13 @@
 
 #include <stdio.h>
 #include "sds.h"
+#include "compression.h"
 
 struct client;
 typedef struct mmSyncFile mmSyncFile;
 
 mmSyncFile *mmSyncFileOpen(const char **why);
-void mmSyncFileAttach(mmSyncFile *f, int req, int rdbver, int stream_db);
+void mmSyncFileAttach(mmSyncFile *f, int req, int rdbver, compressionAlgo compr, int stream_db);
 FILE *mmSyncFileStream(mmSyncFile *f);
 const char *mmSyncFilePath(mmSyncFile *f);
 int mmSyncFileStopped(mmSyncFile *f, size_t bytes);

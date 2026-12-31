@@ -138,7 +138,6 @@ int mmOpsMergeJoinKey(int dbid, const char *name, size_t len);
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len));
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts);
 uint64_t mmOpsGcMark(const char *mvcc_key, size_t len);
-int mmOpsKeyAnyEntry(const char *mvcc_key, size_t len, int (*fn)(uint64_t ts, const char *tb));
 unsigned long mmOpsGcMarkCount(void);
 void mmOpsNoteInDoubt(robj *key, uint64_t ts);
 int mmOpsGcMarksForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t ts, void *privdata), void *privdata);
