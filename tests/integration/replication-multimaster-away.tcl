@@ -2880,7 +2880,10 @@ mma_mesh 3 {mm-divergence-repair no} {
 
 # C leaves the mesh and makes a partial write of an element, then A deletes the key and writes it again. The GC of A passes the
 # clock of the write. A never had the write, so C keeps the element (replicationMMAwayOpKept()): its old write
-# applies on the value and mm_ops_late_applied counts it, although the delete is newer. A repair brings it to the other nodes.
+# applies on the value and mm_ops_late_applied counts it, although the delete is newer. B
+# merges with C first, and A gets the write from B: the filter of the RDB of B must count the write of C that came with the merge.
+# Without the key in this RDB, A had the data cover of B but not the write, and its delete then won in its merge with C. All
+# nodes decide the same without a repair.
 mma_mesh 3 {mm-divergence-repair no} {
     test "MM away: the partial write of a removed node applies on an element that stays after a newer delete of the key" {
         lassign $nodes A B C
@@ -2903,19 +2906,23 @@ mma_mesh 3 {mm-divergence-repair no} {
             }
         }
         foreach n $nodes {assert_equal 0 [status $n mm_ops_late_applied]}
-        foreach i {0 1} {
-            [lindex $nodes $i] replicaof add {*}[mm_net_addr $net 2]
-            $C replicaof add {*}[mm_net_addr $net $i]
+        $B replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 1]
+        wait_for_condition 300 100 {[$C hget kept:hash a1] eq {v} && [$C hexists kept:hash g] == 0 && [$C zscore kept:zset g] eq {}} else {
+            fail "C did not merge: [$C hgetall kept:hash]"
         }
-        wait_for_condition 300 100 {[$C hget kept:hash a1] eq {v}} else {fail "C did not merge: [$C hgetall kept:hash]"}
         assert_equal {6 {f 6 a1 7}} [list [$C hget kept:hash f] [$C zrange kept:zset 0 -1 withscores]]
         assert_equal 2 [status $C mm_ops_late_applied]
-        foreach n $nodes {$n config set mm-divergence-repair yes}
-        wait_for_condition 300 100 {[mma_equal $nodes] && [$A hexists kept:hash f]} else {fail "no convergence: [lmap n $nodes {$n hgetall kept:hash}]"}
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "A did not get the write from B: [lmap n $nodes {$n hgetall kept:hash}]"}
+        $A replicaof add {*}[mm_net_addr $net 2]
+        $C replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1} else {fail "the mesh did not close"}
+        after 2000
+        assert_equal 1 [mma_equal $nodes]
         foreach n $nodes {
             assert_equal {6 v} [$n hmget kept:hash f a1]
             assert_equal {f 6 a1 7} [$n zrange kept:zset 0 -1 withscores]
-            assert_equal {0 0} [list [status $n mm_ops_late_lost] [status $n mm_ops_late_unknown]]
+            assert_equal {0 0 0} [list [status $n mm_ops_late_lost] [status $n mm_ops_late_unknown] [status $n mm_divergence_repairs]]
             $n debug mm-tombstone-check
         }
     }
