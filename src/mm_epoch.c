@@ -184,6 +184,7 @@ static struct {
     long long next_j;
     mmeResult res[MME_RESULTS];
     int nres;
+    long long last_closed;
     sds mk;
     sds name;
     unsigned long long closed;
@@ -1853,6 +1854,20 @@ static void mmePushResult(long long j, uint64_t lsdb, const uint64_t *d) {
         }
     }
     mme.res[mme.nres++] = r;
+    mme.last_closed = j;
+}
+
+/* A merge starts: the results are of the data before it. A peer can close or send one of these epochs later than the
+ * end of the merge, and the two results then show a divergence that the merge already ended (and that a repair would
+ * merge again). So this node compares and sends no result from before a merge. No epoch closes during it. */
+void mmEpochResultsDrop(void) {
+    for (int i = 0; i < mme.nres; i++) mmeResultFree(&mme.res[i]);
+    mme.nres = 0;
+}
+
+/* The newest epoch that this node closed, also if its result is gone (mmEpochResultsDrop()), 0 if none. */
+long long mmEpochLastClosed(void) {
+    return mme.last_closed;
 }
 
 /* Add the sums of the database dbnum (-1: all) in the bitmap slots (NULL: all) in the cut of e without the keys of the
@@ -1900,8 +1915,7 @@ static void mmeReset(void) {
     mme.dirty = 1;
     mme.next_j = 0;
     mme.line = 0;
-    for (int i = 0; i < mme.nres; i++) mmeResultFree(&mme.res[i]);
-    mme.nres = 0;
+    mmEpochResultsDrop();
     mme.flush_wait = 0;
     mmePendingClear();
     zfree(mme.view);

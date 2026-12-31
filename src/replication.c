@@ -7763,8 +7763,8 @@ static int mmDigestGcHeartbeat(client *c, sds value) {
 /* Compare the digest of epoch j of an origin with the digest of this node for the same epoch and the same mesh. Both
  * are the digest of the same cut of the frames (mm_epoch.c), so they must be equal also while all nodes write. A
  * difference is a divergence if the compared epochs stay different for mm-divergence-confirm-time seconds of epochs.
- * A node closes no epoch during a load or a merge, so a compared epoch is not from such a time. Return 1 if this node
- * asks the origin for a repair sync. */
+ * A node closes no epoch during a load or a merge and drops its results from before a merge (mmEpochResultsDrop()), so
+ * a compared epoch is not from such a time. Return 1 if this node asks the origin for a repair sync. */
 static unsigned long long mm_epoch_compared = 0;
 static unsigned long long mm_epoch_mismatches = 0;
 
@@ -7821,8 +7821,9 @@ static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
  * - lsdb: the LSDB digest of the mesh at the close, in hexadecimal
  * - digest: the epoch digest, in hexadecimal
  * - flags: MM_EPOCH_FLAG_BUSY if the origin is busy (replicationMMConvergenceBusy()); other bits are ignored
- * "-:<flags>" if the origin has no epoch result. Return 1 if the origin must do a repair sync from this node, 0 if not,
- * -1 if the value is not valid. */
+ * "-:<flags>" if the origin has no epoch result. Its older results that wait here for the result of this node then go:
+ * they can be from before a merge of the origin (mmEpochResultsDrop()). Return 1 if the origin must do a repair sync
+ * from this node, 0 if not, -1 if the value is not valid. */
 static int mmEpochHeartbeat(client *c, sds value) {
     long long j = 0;
     unsigned long long lsdb = 0, digest = 0;
@@ -7846,6 +7847,7 @@ static int mmEpochHeartbeat(client *c, sds value) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_busy = (flags & MM_EPOCH_FLAG_BUSY) != 0;
     p->epoch_seen = server.unixtime;
+    if (j == 0) p->npeer_epochs = 0;
     if (j && j != p->epoch_peer_last) {
         if (j < p->epoch_peer_last) p->npeer_epochs = 0;
         p->epoch_peer_last = j;
@@ -11297,12 +11299,10 @@ static void mmRepairRequestFree(void *ptr) {
 /* A divergence repair asks for the sync of r (full): note the state of the checks now. Only an equal digest found after
  * this ask ends the repair before its sync starts (mmRepairDivergenceEnded()). */
 static void mmRepairNoteAsk(mmRepairRequest *r) {
-    long long epoch = 0;
-    uint64_t lsdb, digest;
     r->repair_seq = mm_digest_match_seq;
     r->ask_ms = mstime();
     r->after_peer = 0;
-    r->repair_epoch = mmEpochLatest(&epoch, &lsdb, &digest) ? epoch : 0;
+    r->repair_epoch = mmEpochLastClosed();
 }
 
 /* Queue a sync from host:port, or update the sync from it that is in the queue, and return it. The reason (MM_ASK_*) of
@@ -14375,6 +14375,7 @@ static void mmMergeLoadDelay(void) {
 void replicationMMMergeLoadStarts(void) {
     if (mm_merge_load) return;
     mm_merge_load = 1;
+    mmEpochResultsDrop();
     mmAwayBegin();
     mm_merge_phase = MM_MERGE_PHASE_AUX;
     mm_merge_aux_ready = 0;

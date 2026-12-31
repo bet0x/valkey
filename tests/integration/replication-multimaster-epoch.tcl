@@ -553,7 +553,12 @@ start_server [list overrides $mm_epoch_overrides] {
         } else {
             fail "the repair did not merge the keys of B: A [$nodeA dbsize] B [$nodeB dbsize] C [$nodeC dbsize]; [mm_epoch_counters $nodes]"
         }
-        assert_morethan [status $nodeA mm_epoch_rebuilds] $rebuilds
+        # The walk that computes the epoch terms again starts in the cron after the merge.
+        wait_for_condition 50 100 {
+            [status $nodeA mm_epoch_rebuilds] > $rebuilds
+        } else {
+            fail "A did not compute its epoch terms again after the merge: [mm_epoch_counters $nodes]"
+        }
         # Each node must compare an epoch after the repair with each origin: a node keeps the state of a divergence with
         # an origin (mm_status diverged) up to its next equal epoch of that origin. A node compares the epochs of an origin
         # only at the same LSDB digest, so after the new links of the full syncs one origin can compare later than the
@@ -675,6 +680,73 @@ start_server [list overrides $mm_epoch_overrides] {
 
     mm_net_stop $net
 }
+}
+}
+
+# The forward link of B to A stops (A keeps its own link to B) after A closed an epoch with a true difference and before
+# B sends its result of this epoch. A merges from B, and then gets the result.
+set mm_epoch_late {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 3600}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_late] {
+start_server [list overrides $mm_epoch_late] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodes [list $nodeA $nodeB]
+    set net [mm_net_setup {-1 0}]
+
+    test {MM epoch: the result of an epoch from before a merge that comes after the merge gives no mismatch and no second repair} {
+        $nodeA replicaof add {*}[mm_net_addr $net 1]
+        $nodeB replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs: [mm_epoch_counters $nodes]"
+        }
+        $nodeB debug populate 3000 ep:late
+        wait_for_condition 50 100 {
+            [status $nodeA mm_epoch_mismatches] > 0
+        } else {
+            fail "A does not see the difference: [mm_epoch_counters $nodes]"
+        }
+        set closed [status $nodeA mm_epoch_closed]
+        wait_for_condition 600 5 {
+            [status $nodeA mm_epoch_closed] > $closed
+        } else {
+            fail "A closes no epoch: [mm_epoch_counters $nodes]"
+        }
+        mm_net_control [lindex $net 0] "cut [dict get [lindex $net 1] src] drop"
+        set last [status $nodeA mm_epoch_last]
+        assert_lessthan [mm_epoch_min_compared $nodeA] $last
+        set rebuilds [status $nodeA mm_epoch_rebuilds]
+        wait_for_condition 50 100 {
+            [status $nodeB mm_epoch_last] >= $last
+        } else {
+            fail "B did not close the epoch $last: [mm_epoch_counters $nodes]"
+        }
+        # B gets the epochs of A and confirms the divergence, so A merges from B. Only B repairs: it always asks.
+        $nodeB config set mm-divergence-repair yes
+        $nodeB config set mm-divergence-confirm-time 1
+        wait_for_condition 150 100 {
+            [$nodeA dbsize] == 3000 && [status $nodeA mm_epoch_rebuilds] > $rebuilds &&
+            [status $nodeA mm_merge_in_progress] == 0
+        } else {
+            fail "A did not merge from B: [$nodeA dbsize] keys, [mm_epoch_counters $nodes]"
+        }
+        set mismatches [status $nodeA mm_epoch_mismatches]
+        set repairs [status $nodeA mm_divergence_repairs]
+        $nodeB config set mm-divergence-repair no
+        $nodeA config set mm-divergence-repair yes
+        $nodeA config set mm-divergence-confirm-time 1
+        mm_net_heal $net
+        wait_for_condition 200 100 {
+            [mm_epoch_min_compared $nodeA] > $last + 2 && [mm_epoch_min_compared $nodeB] > $last + 2 &&
+            [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the nodes do not see the same data after the merge: [mm_epoch_counters $nodes]; [mm_epoch_origins_not_ok $nodes]"
+        }
+        assert_equal $mismatches [status $nodeA mm_epoch_mismatches] [mm_epoch_counters $nodes]
+        assert_equal $repairs [status $nodeA mm_divergence_repairs] [mm_epoch_counters $nodes]
+    }
+    mm_net_stop $net
 }
 }
 

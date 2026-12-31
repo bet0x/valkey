@@ -197,6 +197,9 @@ The behavior that this branch implements includes:
      A busy node sends a busy flag in `REPLCONF mm-epoch` (bit 0 of `<flags>`). No check confirms a divergence with a
      busy node. The confirm time starts again after the busy time. Thus the merges of a restart of all nodes do not give
      a false divergence.
+   - A merge also removes the results of the epochs that the node closed before it. A peer can send its result of such
+     an epoch after the merge. That result then gives no mismatch and no second repair. The node sends no result until
+     it closes an epoch with the merged data (`mm_epoch_last:0` in this time).
    - A load and a merge make the open epochs not valid. Then the node computes the terms of the epoch digest again with
      a walk over the keys. The walk uses slices of at most 1 ms, one slice in each turn of the event loop. For 1M keys,
      this is about 170 slices, with no stop of the event loop. The node compares again after the walk. Writes during the
