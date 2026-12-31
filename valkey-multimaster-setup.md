@@ -134,6 +134,8 @@ The behavior that this branch implements includes:
    two directions. This merge has all keys, with no filter by covers. The newer clock of each key wins. Thus a node that
    lacks the key clocks of some keys gets them. With `no`, the node only reports the divergence. A later
    `CONFIG SET mm-divergence-repair yes` starts the repair at the next check.
+   With `no`, a value that was on hold (`mm_partial_held`) can also stay different after its hold ends: INFO multimaster
+   shows `mm_status:diverged` and `mm_diverged_origins`, and `CONFIG SET mm-divergence-repair yes` on all nodes corrects it.
 
    Each direction is a merge session (also without cluster mode). The node keeps its primary, its primary link and its
    position in the stream of its primary. The log shows "A merge session from peer ... for the repair of a divergence
