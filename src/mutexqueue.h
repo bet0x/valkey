@@ -48,6 +48,9 @@ void mutexQueueRelease(mutexQueue *theQueue);
 /* Number of items in the mutexQueue. */
 unsigned long mutexQueueLength(mutexQueue *theQueue);
 
+/* Number of priority items in the mutexQueue. */
+unsigned long mutexQueuePriorityLength(mutexQueue *theQueue);
+
 /* Insert a priority item at the beginning of the mutexQueue (but after existing priority items). */
 void mutexQueuePushPriority(mutexQueue *theQueue, void *value);
 

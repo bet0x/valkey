@@ -404,6 +404,11 @@ bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n
  * that did not get the key yet gets it now.  Returns true while an iterator uses the key: it must not change then. */
 bool bgIteration_expediteKey(int dbid, const_sds key);
 
+
+/* The number of keys that a running iterator got before their turn and did not process yet (the largest number of all
+ * iterators).  A key that bgIteration_expediteKey() gives to the iterator now waits behind them. */
+unsigned long bgIteration_earlyKeysWaiting(void);
+
 /* Same, and waits in the main thread until no iterator uses the key.  Returns true if it had to wait. */
 bool bgIteration_claimKey(int dbid, const_sds key);
 

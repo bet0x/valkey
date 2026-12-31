@@ -69,6 +69,16 @@ unsigned long mutexQueueLength(mutexQueue *theQueue) {
 }
 
 
+unsigned long mutexQueuePriorityLength(mutexQueue *theQueue) {
+    mutexQueue *mq = theQueue;
+
+    pthread_mutex_lock(&mq->mutex);
+    unsigned long len = fifoLength(mq->priority_fifo);
+    pthread_mutex_unlock(&mq->mutex);
+    return len;
+}
+
+
 void mutexQueuePushPriority(mutexQueue *theQueue, void *value) {
     mutexQueue *mq = theQueue;
 

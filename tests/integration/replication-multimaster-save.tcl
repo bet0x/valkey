@@ -130,6 +130,32 @@ start_server [list overrides $mms_overrides] {
         }
     }
 
+    # The peer values replace 10000 keys, and the save must have the old values first. The merge must not let them collect in
+    # the queue of the save: the next key that needs the save then stops the main thread until all of them are written.
+    test {MM save: a merge that replaces many keys during a slow save does not stop the events} {
+        wait_for_condition 100 100 {[status $B loading] == 0 && [status $B rdb_bgsave_in_progress] == 0} else {fail "node B is not ready"}
+        $B replicaof remove [srv -1 host] [srv -1 port]
+        foreach r [list $B $A] {
+            for {set i 0} {$i < 10000} {incr i} {$r set q:$i $r$i; $r hset qh:[expr {$i % 50}] $r$i 1}
+        }
+        $B config set latency-monitor-threshold 100
+        $B latency reset
+        $B config set rdb-key-save-delay 100
+        $B bgsave
+        assert_equal forkless [status $B rdb_current_bgsave_type]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[status $B master_link_status] eq {up} && [status $B loading] == 0} else {fail "the merge did not end"}
+        assert_equal 1 [status $B rdb_bgsave_in_progress]
+        $B config set rdb-key-save-delay 0
+        set gap 0
+        foreach e [$B latency latest] {if {[lindex $e 0] eq {mm-merge-gap}} {set gap [lindex $e 3]}}
+        assert_lessthan $gap 500
+        wait_for_condition 300 100 {[status $B rdb_bgsave_in_progress] == 0} else {fail "the save did not end"}
+        assert_equal {forkless ok} [list [status $B rdb_last_bgsave_type] [status $B rdb_last_bgsave_status]]
+        assert_equal OK [$B debug mm-digest-check]
+        $B config set latency-monitor-threshold 0
+    }
+
     test {MM save: a full sync of a node with prefer-forkless uses fork} {
         verify_log_message -1 "*Falling back to fork-based save for SYNC: a multi-master node needs fork for a full sync*" 0
         $A replicaof add [srv 0 host] [srv 0 port]

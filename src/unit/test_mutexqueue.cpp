@@ -73,6 +73,7 @@ TEST_F(MutexQueueTest, TestMutexQueuePriorityOrdering) {
     priorityAdd(1);
     add(11);
     priorityAdd(2);
+    EXPECT_EQ(mutexQueuePriorityLength(q), 2ul);
     popTest(1);
     popTest(2);
     popTest(10);

@@ -14062,26 +14062,36 @@ void replicationMMMergeYieldUnit(void) {
     mmMergeYieldIfDue();
 }
 
+#define MM_MERGE_SAVE_QUEUE 256
+
+/* One step of a wait of a merge for a forkless save: give the save time and process events. */
+static void mmMergeWaitForSave(void) {
+    usleep(100);
+    bgIteration_feedWhileBlocked();
+    replicationMMMergeYieldUnit();
+}
+
 /* A merge is about to decide the key with the composed key mk, which no client uses in its steps. A forkless save that does
  * not have the large state or the large value of the key gets it now, and the merge processes events until it did. The
- * other keys do not wait here: mmSnapBefore() and replicationMMClaimKey() are short for them, and most keys of a merge
- * do not change. */
+ * same for a key that is in the queue of the save. The other keys do not wait here: mmSnapBefore() and
+ * replicationMMClaimKey() are short for them, and most keys of a merge do not change. They are short only if few keys are
+ * before them in the queue: each key that a merge replaces or removes goes there without a wait. So the merge first
+ * processes events until the queue has at most MM_MERGE_SAVE_QUEUE of these keys. Without this limit, one wait stopped the
+ * main thread for 14 s (242000 keys). */
 void replicationMMMergeSaveKey(const_sds mk) {
     if (!bgIteration_iterationActive() || sdslen(mk) < sizeof(uint64_t)) return;
     mmSnapTakeInMerge(mk);
+    while (bgIteration_earlyKeysWaiting() > MM_MERGE_SAVE_QUEUE) mmMergeWaitForSave();
     uint64_t dbid_be;
     memcpy(&dbid_be, mk, sizeof(dbid_be));
     uint64_t dbid = ntohu64(dbid_be);
     if (dbid >= (uint64_t)server.dbnum || server.db[dbid] == NULL) return;
     robj *key = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
     robj *o = dbFind(server.db[dbid], objectGetVal(key));
-    if (o && (o->type == OBJ_STRING ? stringObjectLen(o) > MM_MERGE_SAVE_BIG_STRING
-                                    : lazyfreeGetFreeEffort(key, o, (int)dbid) > MM_SNAP_BIG_STATE)) {
-        while (bgIteration_expediteKey((int)dbid, objectGetVal(key))) {
-            usleep(100);
-            bgIteration_feedWhileBlocked();
-            replicationMMMergeYieldUnit();
-        }
+    if (o && (bgIteration_isEntryInuse(o) ||
+              (o->type == OBJ_STRING ? stringObjectLen(o) > MM_MERGE_SAVE_BIG_STRING
+                                     : lazyfreeGetFreeEffort(key, o, (int)dbid) > MM_SNAP_BIG_STATE))) {
+        while (bgIteration_expediteKey((int)dbid, objectGetVal(key))) mmMergeWaitForSave();
     }
     decrRefCount(key);
 }
@@ -23570,6 +23580,11 @@ static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
     listRewind(mvcc_merge_pending, &li);
     while ((ln = listNext(&li)) != NULL) {
         mvccMergePending *p = listNodeValue(ln);
+        if (bgIteration_iterationActive()) {
+            sds mk = mvccComposeKey(p->dbid, p->key);
+            replicationMMMergeSaveKey(mk);
+            sdsfree(mk);
+        }
         mvccMergeOne(p->dbid, p->key, p->val, p->expire, rsi);
         decrRefCount(p->key);
         decrRefCount(p->val);

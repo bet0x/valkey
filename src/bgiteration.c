@@ -2527,6 +2527,23 @@ bool bgIteration_expediteKey(int dbid, const_sds key) {
 
 
 // PUBLIC API
+unsigned long bgIteration_earlyKeysWaiting(void) {
+    unsigned long max = 0;
+    if (!bgIteration_iterationActive()) return 0;
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->completed || it->terminated) continue;
+        unsigned long len = mutexQueuePriorityLength(it->items_for_iterator);
+        if (len > max) max = len;
+    }
+    return max;
+}
+
+
+// PUBLIC API
 bool bgIteration_claimKey(int dbid, const_sds key) {
     bool waited = false;
     while (bgIteration_expediteKey(dbid, key)) {
