@@ -90,6 +90,8 @@ typedef struct slotMigrationJob {
                                                * (e.g. primary, or previous snapshot). */
     bool mm_applied;                          /* Export: the target announced CAPA
                                                * mm-applied (multi-master). */
+    bool mm_elems;                            /* Export: the target applies MVCCSTATE
+                                               * ELEMS (multi-master). */
 
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
@@ -858,7 +860,11 @@ void clusterCommandSyncSlotsEstablish(client *c) {
 
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
-    addReply(c, shared.ok);
+    const char *capa = replicationMMSlotEstablishCapa();
+    if (capa)
+        addReplyStatusFormat(c, "OK %s", capa);
+    else
+        addReply(c, shared.ok);
     if (job->client) job->client->flag.reply_off = 1;
     return;
 
@@ -1380,6 +1386,22 @@ bool clusterIsSlotExporting(int slot) {
     if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
     refreshSlotMigrationIndex();
     return slot_migration_index.slot_exporting[slot];
+}
+
+/* Multi-master: returns 1 if the stream of the export of the slot can have MVCCSTATE
+ * ELEMS items, 0 if its target needs full records, and -1 if no export of the slot
+ * takes commands (clusterFeedSlotExportJobs()). */
+int clusterSlotExportTakesElems(int slot) {
+    if (!clusterIsSlotExporting(slot)) return -1;
+    listNode *ln;
+    listIter li;
+    listRewind(slot_migration_index.exports, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->client || !isSlotMigrationJobInProgress(job) || job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
+        if (isSlotInSlotRanges(slot, job->slot_ranges)) return job->mm_elems;
+    }
+    return -1;
 }
 
 /* Returns true if the given slot is being exported to the given node, and we
@@ -2266,6 +2288,7 @@ void slotMigrationJobReadEstablishResponse(connection *conn) {
         return;
     }
 
+    job->mm_elems = server.active_replica && server.multi_master && strstr(job->response_buf, " mm-elems") != NULL;
     updateSlotMigrationJobState(job, SLOT_EXPORT_WAITING_TO_SNAPSHOT);
     connSetReadHandler(conn, readQueryFromClient);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
@@ -2414,6 +2437,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 return;
             }
             updateSlotMigrationJobState(job, SLOT_EXPORT_SNAPSHOTTING);
+            replicationMMSlotExportStarted();
             return;
         case SLOT_EXPORT_SNAPSHOTTING:
             /* Waiting for child process to finish */

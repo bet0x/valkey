@@ -3096,6 +3096,73 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The state of the keys with many elements of the slot export test on node i: the clocks of each element, the field TTLs
+# and the clocks of the keys, and the digest of the node.
+proc mm_export_state {i tag} {
+    set all [list [s -$i mm_digest] [s -$i mvcc_element_clocks]]
+    foreach k {h s z d} {
+        for {set j 0} {$j < 320} {incr j} {
+            set info [R $i MULTIMASTER KEYINFO "{$tag}$k" f$j]
+            lappend all [dict remove $info local element_local]
+        }
+    }
+    lappend all [R $i HPEXPIRETIME "{$tag}h" FIELDS 5 f0 f1 f2 f3 f4]
+    return $all
+}
+
+# In the stream of a slot export, a key with many elements gets one full record and then only the elements that changed.
+# R0 exports to R1, R3 is the replica of R1. The first export is cancelled in its stream, so the second one must send the
+# full records again. DEBUG LOADAOF of R1 loads the records that the import wrote to its AOF.
+start_cluster 2 2 {tags {external:skip cluster} overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes auto-aof-rewrite-percentage 0}} {
+    test "MM cluster: the stream of a slot export has only the changed elements of a large key, and the target and its replica have the same state" {
+        foreach i {0 1 2 3} { R $i DEBUG MM-GC-PAUSE 1 }
+        lassign [mm_tag_on 0] tag slot
+        for {set j 0} {$j < 300} {incr j} {
+            R 0 HSET "{$tag}h" f$j a
+            R 0 SADD "{$tag}s" f$j
+            R 0 ZADD "{$tag}z" $j f$j
+            R 0 HSET "{$tag}d" f$j a
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        foreach round {1 2} {
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            mm_wait_migration_state 0 $slot waiting-to-pause
+            R 0 HSET "{$tag}h" f$round b$round
+            R 0 SADD "{$tag}s" new$round
+            R 0 ZADD "{$tag}z" 1000 f$round
+            set before [s 0 total_net_output_bytes]
+            for {set j 0} {$j < 200} {incr j} { R 0 HSET "{$tag}h" f[expr {$j % 20 + 295}] $round }
+            assert_lessthan [expr {[s 0 total_net_output_bytes] - $before}] 1000000
+            R 0 HDEL "{$tag}h" f1$round f2$round
+            R 0 HPEXPIRE "{$tag}h" 100000000 FIELDS 2 f0 f$round
+            R 0 HPERSIST "{$tag}h" FIELDS 1 f0
+            R 0 SREM "{$tag}s" f1$round f2$round
+            R 0 ZREM "{$tag}z" f1$round
+            R 0 ZINCRBY "{$tag}z" 5 f3$round
+            R 0 DEL "{$tag}d"
+            for {set j 0} {$j < 100} {incr j} { R 0 HSET "{$tag}d" f$j c$round }
+            R 0 HDEL "{$tag}d" f5$round
+            if {$round == 1} {
+                R 0 CLUSTER CANCELSLOTMIGRATIONS
+                wait_for_condition 100 50 {[R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {fail "the import does not end"}
+                R 0 HSET "{$tag}h" f40 between
+                R 0 SREM "{$tag}s" f41
+            }
+        }
+        set state [mm_export_state 0 $tag]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {[mm_slot_owner_port 0 $slot] == [srv -1 port] && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {
+            fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        assert_equal $state [mm_export_state 1 $tag]
+        wait_for_ofs_sync [Rn 1] [Rn 3]
+        R 3 READONLY
+        assert_equal $state [mm_export_state 3 $tag]
+        R 1 DEBUG LOADAOF
+        assert_equal $state [mm_export_state 1 $tag]
+    }
+}
+
 # Writes of both clusters (the cluster clients of clients) to keys of all slots: strings, hashes, sets, counters, lists,
 # sorted sets, deletes (EXPIRE 0) and keys with a short TTL. With tag, half of the writes go to keys of the slot of the
 # tag.

@@ -14765,6 +14765,17 @@ typedef struct mvccFieldTtl {
     uint64_t epoch;
 } mvccFieldTtl;
 
+#define MVCC_SENT_AOF 0
+#define MVCC_SENT_EXPORT 1
+
+/* known: the receiver has the element clocks and field TTL registers of a key, except those of names (mvccElemNote()).
+ * For a slot export it is the number of the export (mvcc_export_gen), so a new export knows nothing. names: the
+ * elements whose clock or field TTL register changed after that (NULL: none). */
+typedef struct mvccElemsSent {
+    unsigned long long known;
+    dict *names;
+} mvccElemsSent;
+
 typedef struct mvccKeyElems {
     mvccClock key;
     mvccClock reset;
@@ -14785,8 +14796,7 @@ typedef struct mvccKeyElems {
     uint64_t charged_at; /* The clock of these bytes (mvccKeyElemsSetKey()). */
     struct mvccAges *ages; /* Upper limits of the clocks of the elements whose clocks a forced GC removed (NULL: none). */
     int slim;              /* The entry is there only for ages: the GC cutoff passed its key clock (mvccAgesSlim()). */
-    int aof_known;         /* The AOF has the element clocks and field TTL registers, except those of aof_names (mvccElemNote()). */
-    dict *aof_names;       /* The elements whose clock or field TTL register changed after that (NULL: none). */
+    mvccElemsSent sent[2]; /* The elements that the AOF (MVCC_SENT_AOF) and the target of a slot export (MVCC_SENT_EXPORT) have. */
 } mvccKeyElems;
 
 /* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
@@ -14897,25 +14907,39 @@ static long long mvccElemClockBytes(const_sds name) {
 
 static int mvccAofTracking(void);
 
-/* The next record of e in the AOF has all its elements (mvccElemNote()). */
-static void mvccElemsNoteAll(mvccKeyElems *e) {
-    e->aof_known = 0;
-    if (e->aof_names) dictRelease(e->aof_names);
-    e->aof_names = NULL;
+/* The number of the last slot export that started its stream (replicationMMSlotExportStarted()). */
+static unsigned long long mvcc_export_gen = 1;
+
+/* The next record of e for this receiver has all its elements (mvccElemNote()). */
+static void mvccElemsSentReset(mvccElemsSent *sent) {
+    sent->known = 0;
+    if (sent->names) dictRelease(sent->names);
+    sent->names = NULL;
 }
 
-/* The clock or the field TTL register of the element name of e changes. The AOF record of a key with many elements has
- * only the elements that changed since its last record (ELEMS item, mvccStateRecordAddState()): one write of a hash
- * with 100000 fields wrote the clocks of all fields. A change that the AOF does not follow, or a change of more than
- * half of the elements, gives a record with all elements. */
-static void mvccElemNote(mvccKeyElems *e, const_sds name) {
-    if (!e->aof_known) return;
-    if (!mvccAofTracking() || (e->aof_names && dictSize(e->aof_names) > dictSize(e->elems) / 2)) {
-        mvccElemsNoteAll(e);
+/* The next record of e for each receiver has all its elements. */
+static void mvccElemsNoteAll(mvccKeyElems *e) {
+    mvccElemsSentReset(&e->sent[MVCC_SENT_AOF]);
+    mvccElemsSentReset(&e->sent[MVCC_SENT_EXPORT]);
+}
+
+static void mvccElemSentNote(mvccKeyElems *e, mvccElemsSent *sent, int tracking, const_sds name) {
+    if (!tracking || (sent->names && dictSize(sent->names) > dictSize(e->elems) / 2)) {
+        mvccElemsSentReset(sent);
         return;
     }
-    if (e->aof_names == NULL) e->aof_names = dictCreate(&mvccNameSetDictType);
-    if (dictFind(e->aof_names, name) == NULL) dictAdd(e->aof_names, sdsdup(name), NULL);
+    if (sent->names == NULL) sent->names = dictCreate(&mvccNameSetDictType);
+    if (dictFind(sent->names, name) == NULL) dictAdd(sent->names, sdsdup(name), NULL);
+}
+
+/* The clock or the field TTL register of the element name of e changes. The record of a key with many elements for the
+ * AOF or for a slot export has only the elements that changed since its last record (ELEMS item,
+ * mvccStateRecordAddState()): one write of a hash with 100000 fields wrote the clocks of all fields. A change that the
+ * receiver does not follow, or a change of more than half of the elements, gives a record with all elements. */
+static void mvccElemNote(mvccKeyElems *e, const_sds name) {
+    mvccElemsSent *aof = &e->sent[MVCC_SENT_AOF], *export = &e->sent[MVCC_SENT_EXPORT];
+    if (aof->known) mvccElemSentNote(e, aof, mvccAofTracking(), name);
+    if (export->known) mvccElemSentNote(e, export, export->known == mvcc_export_gen && clusterIsAnySlotExporting(), name);
 }
 
 /* Set the clock c of the element name of e (mvccElemClockAdd()). */
@@ -14987,12 +15011,15 @@ static void mvccKeyElemsSetKey(mvccKeyElems *e, uint64_t ts, const char *tie_bre
  * the newest partial write in a slot.
  * The record is valid only for the reset clock that the GC gave (reset, reset_tie): each other change of the reset
  * clock can bring elements without a clock that are newer (mvccAgesValid()).
- * dirty: MVCC_AGES_AOF and MVCC_AGES_FEED, the AOF or the plain replicas do not have the last state. next: the time from
+ * dirty: MVCC_AGES_AOF, MVCC_AGES_FEED and MVCC_AGES_EXPORT, the AOF, the plain replicas or the target of a slot export
+ * do not have the last state. next: the time from
  * which a large record goes there again. same: a KEY item with only the note that the record did not change. */
 #define MVCC_AGES_ORIGINS 7
 #define MVCC_AGES_TIME_MAX ((1U << 29) - 1)
 #define MVCC_AGES_AOF 1
 #define MVCC_AGES_FEED 2
+#define MVCC_AGES_EXPORT 4
+#define MVCC_AGES_ALL (MVCC_AGES_AOF | MVCC_AGES_FEED | MVCC_AGES_EXPORT)
 typedef struct mvccAges {
     uint64_t reset;
     uint32_t reset_tie;
@@ -15117,7 +15144,7 @@ static mvccAges *mvccAgesNew(mvccKeyElems *e, uint64_t ops) {
     mvccClockSet(&a->old, e->reset.ts, e->reset.tie_break);
     a->ops = ops;
     a->all = mvcc_ages.safe;
-    a->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+    a->dirty = MVCC_AGES_ALL;
     mvccAgesCount(1, mvccAgesBytes(a));
     mvccAgesStamp(e);
     return a;
@@ -15371,7 +15398,7 @@ static void mvccAgesJoin(mvccKeyElems *e, const mvccKeyElems *pe, int valid) {
         break;
     }
     if (late > a->late) a->late = late;
-    a->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+    a->dirty = MVCC_AGES_ALL;
 }
 
 static void mvccGroupClocksRelease(mvccKeyElems *e);
@@ -15394,7 +15421,7 @@ static void mvccKeyElemsMemFree(mvccKeyElems *e) {
     for (uint32_t i = 0; i < e->nlasts; i++) zfree(e->lasts[i].clock.tie_break);
     zfree(e->lasts);
     if (e->fttl) dictRelease(e->fttl);
-    if (e->aof_names) dictRelease(e->aof_names);
+    mvccElemsNoteAll(e);
     for (uint32_t i = 0; i < e->nprev; i++) zfree(e->prev[i].clock.tie_break);
     zfree(e->prev);
     zfree(e);
@@ -18225,7 +18252,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     if (!late) mvccClockSet(&e->reset, ts, tie_break);
     if (aged) {
         mvccClockSet(&e->ages->old, ts, tie_break);
-        e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+        e->ages->dirty = MVCC_AGES_ALL;
         mvccAgesStamp(e);
         if (op > ts) mvccNoteInDoubt(dbid, keyobj, ts);
     }
@@ -18775,7 +18802,7 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break) {
     }
     decrRefCount(keyobj);
     if (!valid || o == NULL) return 0;
-    e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+    e->ages->dirty = MVCC_AGES_ALL;
     mvccMarkComposed(mk);
     mvccGcMarkForReplicas(mk);
     if (!mvccAgesHasElement(o, name) || mvccAgesNote(e->ages, name, &(mvccClock){ts, (char *)tie_break}, 1)) return 1;
@@ -18792,7 +18819,7 @@ void replicationMMOpMark(sds mk, uint64_t ts) {
     if (!mvccAgesValid(e) || ts <= e->ages->ops) return;
     mmSnapBefore(MM_SNAP_ELEMS, mk);
     e->ages->ops = ts;
-    e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+    e->ages->dirty = MVCC_AGES_ALL;
     mvccMarkComposed(mk);
 }
 
@@ -18823,7 +18850,7 @@ static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccCl
         }
         mvccAgesNew(e, mvccAgesOpsOf(mk));
     }
-    e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+    e->ages->dirty = MVCC_AGES_ALL;
     e->ages->all = mvcc_ages.safe;
     if (fttl && c->ts <= mvcc_ages.safe) return 1;
     long long expire;
@@ -18879,9 +18906,11 @@ static void mvccAgesMarkLate(sds mk, mvccKeyElems *e) {
     if (e->ages->dirty & MVCC_AGES_FEED && e->ages->next[1] && now >= e->ages->next[1] && mvcc_gc_feed) mvccGcMarkForReplicas(mk);
 }
 
-/* Return 1 if the GC keeps the element state e of the key mk for its log of partial writes (mmOpsHoldsElems()). The
- * bytes of a large key are an estimate. */
+/* Return 1 if the GC keeps the element state e of the key mk: for its log of partial writes (mmOpsHoldsElems(), the bytes
+ * of a large key are an estimate), or because its slot is importing. The source of the import removes its old state and
+ * sends the change, and later items with only the changed elements (ELEMS) need the state that the source sent. */
 static int mvccGcHoldsElems(sds mk, mvccKeyElems *e) {
+    if (server.cluster_enabled && clusterIsAnySlotImporting() && clusterIsSlotImporting(mvccComposedKeySlot(mk))) return 1;
     if (mmOpsKeyCount() == 0) return 0;
     size_t n = dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0);
     return mmOpsHoldsElems(mk, sdslen(mk), mvcc_gc.cutoff, e->reset.ts, e->charge + n * 128);
@@ -18900,7 +18929,7 @@ static int mvccGcLasts(sds mk, mvccKeyElems *e, robj *o) {
             mvcc_ages.refused++;
         } else {
             mvccAgesNew(e, mvccAgesOpsOf(mk));
-            e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+            e->ages->dirty = MVCC_AGES_ALL;
             changed = 1;
         }
     }
@@ -19615,8 +19644,9 @@ static int mvccDecodeTtlBefore(const char **p, const char *end, int *known, long
     return 1;
 }
 
-/* The state of mvccEncodeKeyElems(): MVCC_AGES_AOF for the AOF and MVCC_AGES_FEED for the stream of the plain replicas, 0
- * for each full state (an RDB, a rewrite of the AOF, a slot migration). */
+/* The state of mvccEncodeKeyElems(): MVCC_AGES_AOF for the AOF, MVCC_AGES_FEED for the stream of the plain replicas,
+ * MVCC_AGES_EXPORT for the stream of a slot export whose target knows ELEMS, 0 for each full state (an RDB, a rewrite of
+ * the AOF, the snapshot of a slot migration). */
 static int mvcc_ages_target = 0;
 
 /* A record above this number of slots goes to the AOF and the plain replicas at most once in a second for each such
@@ -19625,7 +19655,7 @@ static int mvcc_ages_target = 0;
 
 /* Append the record of e (mvccAges) to an mvcc-elems-N value. The AOF and the plain replicas get a record that did not
  * change as one byte: a write of a key gives them the full entry, and the record can have a slot for each element. A
- * large record that changed again too early is left out: the elements are in doubt there until it comes
+ * large record that changed again too early is left out (not for a slot export, which has an end): the elements are in doubt there until it comes
  * (mvccAgesMarkLate()). */
 static void mvccAgesEncode(sds *blob, mvccKeyElems *e) {
     mvccAges *a = e->ages;
@@ -19637,7 +19667,7 @@ static void mvccAgesEncode(sds *blob, mvccKeyElems *e) {
             *blob = sdscatlen(*blob, &same, 1);
             return;
         }
-        if (a->n > MVCC_AGES_BIG) {
+        if (a->n > MVCC_AGES_BIG && target != MVCC_AGES_EXPORT) {
             if (server.mstime < *next) return;
             *next = server.mstime + (long long)a->n * 1000 / MVCC_AGES_BIG;
         }
@@ -20370,8 +20400,9 @@ static dictType mvccNameSetDictType = {
  *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
  *   ELEMS <mvcc-key> <ts> <tie-break> <element entry> <removed>: as KEY, but the entry has only the elements that changed
  *     (their clocks and field TTL registers), and removed has the changed elements without a clock ([u32 len][element]
- *     for each). The other elements of the key stay. Only in the AOF. A version without this item ignores the rest
- *     of the record and logs a warning
+ *     for each). The other elements of the key stay. In the AOF, and in the stream of a slot export whose target
+ *     announced it (replicationMMSlotEstablishCapa()). A version without this item ignores the rest of the record and
+ *     logs a warning
  *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
  *   CLOCK <ts>: the HLC of the node
  *   GCHIGH <ts>: the highest GC cutoff of the node (only with mm-set-conflict add-wins)
@@ -20405,7 +20436,7 @@ static dictType mvccNameSetDictType = {
  *     replicationMMAofShutdownMark()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
-#define MVCC_AOF_ELEMS_MIN 64 /* A key with more elements gets ELEMS items after its first KEY item in the AOF. */
+#define MVCC_AOF_ELEMS_MIN 64 /* A key with more elements gets ELEMS items after its first KEY item in the AOF or a slot export. */
 
 typedef struct mvccStateRecord {
     robj **argv;
@@ -20496,14 +20527,14 @@ static dictType mvccElemViewDictType = {
     .entryDestructor = zfree,
 };
 
-/* The element entry of an ELEMS item: e with only the elements of e->aof_names. removed gets those without a clock. */
-static sds mvccEncodeChangedElems(sds mvcc_key, mvccKeyElems *e, sds *removed) {
+/* The element entry of an ELEMS item: e with only the elements of names. removed gets those without a clock. */
+static sds mvccEncodeChangedElems(sds mvcc_key, mvccKeyElems *e, dict *names, sds *removed) {
     mvccKeyElems part = *e;
     part.elems = dictCreate(&mvccElemViewDictType);
     part.fttl = e->fttl ? dictCreate(&mvccElemViewDictType) : NULL;
     *removed = sdsempty();
-    if (e->aof_names) {
-        dictIterator *di = dictGetIterator(e->aof_names);
+    if (names) {
+        dictIterator *di = dictGetIterator(names);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             sds name = dictGetKey(de);
@@ -20526,20 +20557,26 @@ static sds mvccEncodeChangedElems(sds mvcc_key, mvccKeyElems *e, sds *removed) {
 /* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry, and a
  * PARTIAL item for a key that can lack older writes (a KEY item without it removes that state). No
  * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
- * sets the empty tie-break and not no tie-break. With changed, the element entry can have only the elements that
- * changed (ELEMS item, mvccElemNote()). */
-static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts, int changed) {
+ * sets the empty tie-break and not no tie-break. For the receiver sent_to (MVCC_SENT_AOF, MVCC_SENT_EXPORT; -1: a full
+ * state), the element entry can have only the elements that changed (ELEMS item, mvccElemNote()). */
+static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts, int sent_to) {
+    static const int ages_of[2] = {MVCC_AGES_AOF, MVCC_AGES_EXPORT};
     mvccTieBuf tie_buf;
     const char *tie_break = ts ? mvccKcTie(server.mvcc_key_clock, mvcc_key, &tie_buf) : NULL;
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     size_t tblen = tie_break ? strlen(tie_break) : 0;
     if (tie_break && tblen == 0) tblen = 1;
     mvccKeyElems *e = ee ? dictGetVal(ee) : NULL;
+    mvccElemsSent *sent = e && sent_to >= 0 ? &e->sent[sent_to] : NULL;
+    unsigned long long gen = sent_to == MVCC_SENT_EXPORT ? mvcc_export_gen : 1;
     sds removed = NULL, entry;
-    if (changed && e && e->aof_known)
-        entry = mvccEncodeChangedElems(mvcc_key, e, &removed);
+    if (sent) mvcc_ages_target = ages_of[sent_to];
+    if (sent_to == MVCC_SENT_EXPORT && e && e->ages && sent->known != gen) e->ages->dirty |= MVCC_AGES_EXPORT;
+    if (sent && sent->known == gen)
+        entry = mvccEncodeChangedElems(mvcc_key, e, sent->names, &removed);
     else
         entry = e ? mvccEncodeKeyElems(mvcc_key, e) : sdsempty();
+    if (sent) mvcc_ages_target = 0;
     mvccStateRecordAdd(r, removed ? createStringObject("ELEMS", 5) : createStringObject("KEY", 3));
     mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)ts));
@@ -20549,13 +20586,13 @@ static void mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t t
     r->keys++;
     uint64_t since = mvccPartialGet(mvcc_key);
     if (since) mvccStateRecordAddPartial(r, mvcc_key, since);
-    if (!changed || !e) return;
-    mvccElemsNoteAll(e);
-    e->aof_known = dictSize(e->elems) > MVCC_AOF_ELEMS_MIN;
+    if (!sent) return;
+    mvccElemsSentReset(sent);
+    if (dictSize(e->elems) > MVCC_AOF_ELEMS_MIN) sent->known = gen;
 }
 
 static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
-    mvccStateRecordAddState(r, mvcc_key, ts, 0);
+    mvccStateRecordAddState(r, mvcc_key, ts, -1);
 }
 
 static void mvccStateRecordAddDrop(mvccStateRecord *r, const unsigned char *slots) {
@@ -20832,9 +20869,7 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
         if (mmListBase(mvcc_key, sdslen(mvcc_key), &base_ts, &base_origin))
             mvccStateRecordAddListBase(r, mvcc_key, sdslen(mvcc_key), base_ts, base_origin);
         if (mmListAofAnnounce(mvcc_key, sdslen(mvcc_key))) mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
-        mvcc_ages_target = MVCC_AGES_AOF;
-        mvccStateRecordAddState(r, mvcc_key, clockp ? *clockp : 0, 1);
-        mvcc_ages_target = 0;
+        mvccStateRecordAddState(r, mvcc_key, clockp ? *clockp : 0, MVCC_SENT_AOF);
         if (r->keys == MVCC_STATE_KEYS_PER_RECORD) mvccStateRecordWrite(r, queued);
     }
     dictReleaseIterator(di);
@@ -21078,7 +21113,9 @@ static void mvccAofRules(int rules) {
 
 /* Called after the commands of an execution unit went to the slot export jobs: the state of each marked key of an
  * exporting slot follows its commands, as a KEY item. The clock of a local write is stamped after the export feed
- * (propagateNow()), so the item has the new clock.
+ * (propagateNow()), so the item has the new clock. If the target knows ELEMS items (replicationMMSlotEstablishCapa()), a
+ * key with many elements gets one KEY item after the start of the snapshot and then only its changes. Before the
+ * snapshot starts nothing goes to the target.
  * The log of partial writes goes once with the snapshot, then each change goes with the commands (MMOP, MVCCSTATE OPS,
  * OPSPUT, OPSVAL). An entry that a newer full write made old can stay in the log of the target: no node applies it. */
 void replicationMMSlotExportFeed(void) {
@@ -21088,14 +21125,15 @@ void replicationMMSlotExportFeed(void) {
     while ((de = dictNext(di)) != NULL) {
         sds mvcc_key = dictGetKey(de);
         int slot = mvccComposedKeySlot(mvcc_key);
-        if (!clusterIsSlotExporting(slot)) continue;
+        int takes = clusterSlotExportTakesElems(slot);
+        if (takes < 0) continue;
         uint64_t dbid_be;
         memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
         dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
         uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
         mvccStateRecord r = {0};
         mvccStateRecordAddClock(&r);
-        mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
+        mvccStateRecordAddState(&r, mvcc_key, clockp ? *clockp : 0, takes ? MVCC_SENT_EXPORT : -1);
         mvccStateRecordAddList(&r, mvcc_key, sdslen(mvcc_key));
         clusterFeedSlotExportJobs((int)ntohu64(dbid_be), r.argv, r.argc, slot);
         mvccStateRecordReset(&r);
@@ -21103,6 +21141,11 @@ void replicationMMSlotExportFeed(void) {
     }
     dictReleaseIterator(di);
     dictEmpty(mvcc_export_dirty, NULL);
+}
+
+/* The snapshot of a slot export starts: the target has nothing of the elements that an earlier export sent. */
+void replicationMMSlotExportStarted(void) {
+    mvcc_export_gen++;
 }
 
 /* A primary drops the MVCC state of each slot that another node owns and that it does not import: the source after an
@@ -21139,8 +21182,10 @@ static void mvccSlotStateCron(void) {
 }
 
 /* The entry e of an ELEMS item gets the elements of the key that did not change: the tables of the current entry of the
- * key, with the changes of e and without the elements of removed. Return 0 if removed is not valid. */
-static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed) {
+ * key, with the changes of e and without the elements of removed. e also takes what the AOF of this node has of them, so
+ * its next record there has only the changes too. Return 0 if removed is not valid, or in a slot import (import) if the
+ * key has no entry: the migration then fails, and the source keeps the slot. */
+static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed, int import) {
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     mvccKeyElems *last = de ? dictGetVal(de) : NULL;
     const char *p = removed, *end = removed + sdslen(removed);
@@ -21150,8 +21195,8 @@ static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed) {
         p += ntohl(len);
     }
     if (last == NULL) {
-        serverLog(LL_WARNING, "MVCCSTATE: the AOF has changes of the elements of a key without its elements. The element clocks of the key can be incomplete.");
-        return 1;
+        serverLog(LL_WARNING, "MVCCSTATE: changes of the elements of a key without its elements. The element clocks of the key can be incomplete.");
+        return !import;
     }
     for (p = removed; p < end; p += ntohl(len)) {
         mvccDecodeBytes(&p, end, &len, sizeof(len));
@@ -21185,13 +21230,15 @@ static int mvccElemsTakeUnchanged(sds mvcc_key, mvccKeyElems *e, sds removed) {
     e->fttl = last->fttl;
     last->elems = elems;
     last->fttl = fttl;
+    memcpy(e->sent, last->sent, sizeof(e->sent));
+    memset(last->sent, 0, sizeof(last->sent));
     mvccFieldTtlCompact(e);
     return 1;
 }
 
 /* Apply a KEY item (removed NULL) or an ELEMS item: the key gets exactly this state. A record that did not change
  * (mvccAgesEncode()) stays. Return C_ERR if the item is not valid. */
-static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry, sds removed) {
+static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry, sds removed, int import) {
     uint64_t dbid_be;
     if (sdslen(mvcc_key) < sizeof(dbid_be) || ts < 0) return C_ERR;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
@@ -21210,7 +21257,7 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         }
     }
     mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
-    if (removed && (e == NULL || !mvccElemsTakeUnchanged(mvcc_key, e, removed))) {
+    if (removed && (e == NULL || !mvccElemsTakeUnchanged(mvcc_key, e, removed, import))) {
         if (e) mvccKeyElemsDestructor(e);
         return C_ERR;
     }
@@ -21330,10 +21377,10 @@ void mvccstateCommand(client *c) {
             mm_frame_clock_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), NULL) == C_OK) {
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), NULL, 0) == C_OK) {
             j += 5;
-        } else if (!strcasecmp(item, "ELEMS") && j + 5 < c->argc && c->id == CLIENT_ID_AOF && mvccStateClock(c->argv[j + 2], &clk, 1) &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5])) == C_OK) {
+        } else if (!strcasecmp(item, "ELEMS") && j + 5 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4]), objectGetVal(c->argv[j + 5]), c->slot_migration_job != NULL) == C_OK) {
             j += 6;
         } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
                    mvccStateClock(c->argv[j + 2], &clk, 0) && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
@@ -30057,6 +30104,14 @@ sds replicationMMSlotAppliedExport(list *slot_ranges) {
 const char *replicationMMSlotMigrationCapa(void) {
     if (!server.active_replica || !server.multi_master || server.debug_slot_migration_mm_no_applied) return NULL;
     return "mm-applied";
+}
+
+/* The word after OK in the reply of the target to SYNCSLOTS ESTABLISH, NULL with multi-master off: the target applies
+ * MVCCSTATE ELEMS. The source must know it before the snapshot, and CAPA comes later. A source of an older version
+ * takes each reply that is not an error. */
+const char *replicationMMSlotEstablishCapa(void) {
+    if (!server.active_replica || !server.multi_master || server.debug_slot_migration_mm_no_applied) return NULL;
+    return "mm-elems";
 }
 
 /* The APPLIED item of the import stream of an atomic slot migration: take the values for the slots that this node

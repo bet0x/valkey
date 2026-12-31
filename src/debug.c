@@ -559,7 +559,7 @@ void debugCommand(client *c) {
             "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
             "SLOTMIGRATION MM-NO-APPLIED <0|1>",
-            "    Multi-master: when set to 1, the target of a slot migration does not announce CAPA mm-applied and refuses",
+            "    Multi-master: when set to 1, the target of a slot migration does not announce mm-applied and mm-elems and refuses",
             "    MVCCSTATE APPLIED, as a node of an older version.",
             "MM-PARTIAL-HOLD <milliseconds>",
             "    Set the longest time that a merge holds a key whose newest value is not known.",

@@ -2914,6 +2914,10 @@ Rules and limits:
    `valkey-cli --cluster reshard|rebalance --cluster-use-atomic-slot-migration`.
    - The MVCC state of the slot (clocks, tombstones, element clocks, flush clocks) moves with the keys.
    - During the migration, the writes that the peer clusters send to the source go to the target.
+   - A write of a hash, set, sorted set or stream with many elements sends only the clocks of the changed elements to
+     the target. A target of an older version gets the clocks of all elements for each write, so a write of a key with
+     100000 elements is very slow during the migration. During an upgrade, move slots only after all nodes have the new
+     version: a replica of an older version whose primary gets the slot ignores these clocks.
    - The node refuses legacy migration (`CLUSTER SETSLOT <slot> MIGRATING|IMPORTING`, the default of
      `valkey-cli --cluster reshard` and `--cluster fix`).
    - A flush during a migration fails the migration. Start the migration again.
