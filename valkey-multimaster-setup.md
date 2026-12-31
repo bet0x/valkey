@@ -1502,10 +1502,11 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
   `mm_data_cover_compared`: 1 if this node had equal data with all members after its last such range (a few seconds after
   the links are up). It is for keys that only partial writes made.
-  `mm_away_missed`: 1 if this node merged from a node that still had such keys to remove (three or more nodes, not in cluster
-  mode). This node can then have the same keys. Its next merges are full, and the first one that shows the deletes ends this:
+  `mm_away_missed`: 1 if this node merged from a node that still had such keys to remove (three or more nodes or
+  clusters). This node can then have the same keys. Its next merges are full, and the first one that shows the deletes ends this:
   a merge from the node that deleted the keys, or from a node that removed them. A restart does not end it. The node that
-  deleted the keys does not get this state, except after a crash in which it lost its own deletes.
+  deleted the keys does not get this state, except after a crash in which it lost its own deletes. In cluster mode the node
+  does not know which node made the deletes, so only a merge from a node without this state ends it.
   With `mm-divergence-repair no`, that merge comes only when a link to one of the nodes comes back.
 - In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
   In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
@@ -1579,8 +1580,10 @@ In doubt, the key stays on all nodes:
   a frame after that (an eviction, a write of a script with `REPL_NONE`), or if one of the two started from an AOF without
   a clean shutdown. A clean restart keeps the proof.
 - A key that was written less than about one second before the links went down.
-- In cluster mode with three or more clusters, if the clusters merge at different times: a cluster that did not merge yet with
-  the cluster that deleted the key can give the key back. Outside cluster mode the key stays deleted.
+- In cluster mode with three or more clusters, also if a cluster was removed from `multi-master-peers` and comes back: a node
+  that got data of unknown origin (a start from an AOF without a clean shutdown, a new primary, a merge from an older version)
+  must first merge with each of the two nodes. The same if a slot of a node has no owner in one node of the other cluster (the
+  clusters divide the slots in different ways), or if one of the two nodes has a version without this check.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
 - Cluster mode: the keys of a slot that moved to another node, and of a node that became a primary (a failover), in one of

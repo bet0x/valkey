@@ -731,3 +731,162 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         }
     }
 }
+
+# Give each of the three clusters R0, R1 and R2 its password: only nodes with the same password have links.
+proc mmca_groups {passes} {
+    foreach i {0 1 2} pass $passes {
+        R $i CONFIG SET primaryauth $pass
+        R $i CONFIG SET requirepass $pass
+        R $i CONFIG SET rreplay-pending-max-entries 5
+    }
+    foreach i {0 1 2} {R $i CLIENT KILL TYPE normal SKIPME yes}
+    mmca_links $passes
+}
+
+# Wait until the links are up only between the nodes with the same name in groups.
+proc mmca_links {groups} {
+    set want -3
+    foreach a $groups {foreach b $groups {incr want [expr {$a eq $b}]}}
+    wait_for_condition 200 100 {[mmca_sum {0 1 2} active_upstream_runtime_links] == $want} else {
+        fail "[mmca_sum {0 1 2} active_upstream_runtime_links] links, $want expected"
+    }
+}
+
+# Wait for the merges of the first contact of three clusters, then write 40 keys that all of them have.
+proc mmca_three_fill {} {
+    foreach i {0 1 2} {
+        R $i CONFIG SET repl-ping-replica-period 1
+        R $i CONFIG SET mm-hold-tombstones no
+    }
+    wait_for_condition 200 100 {
+        [mmca_sum {0 1 2} mm_cluster_claim_frozen] == 0 && [mmca_sum {0 1 2} mm_repair_queue] == 0 && [mmca_sum {0 1 2} mm_cluster_synced_origins] >= 6
+    } else {
+        fail "the merges of the first contact do not end"
+    }
+    for {set i 0} {$i < 10} {incr i} {
+        R 0 SET "{x}old:s:$i" v
+        R 0 HSET "{x}old:h:$i" f v
+        R 1 RPUSH "{x}old:l:$i" a b
+        R 2 SET "{x}old:c:$i" v
+    }
+    wait_for_condition 100 100 {[mmca_count {0 1 2} *old:*] == 120} else {fail "the keys did not reach all clusters"}
+    after 2100
+}
+
+# R0 deletes the 40 keys and removes the tombstones. R2 writes new keys, and a new value of one of the 40 keys.
+proc mmca_three_delete {} {
+    foreach k [R 0 KEYS *old:*] {R 0 DEL $k}
+    for {set i 0} {$i < 10} {incr i} {R 2 SET "{x}new:$i" v}
+    R 2 SET "{x}old:s:0" new
+    mmca_pad {0 1 2}
+}
+
+proc mmca_three_check {} {
+    wait_for_condition 300 100 {
+        [mmca_sum {0 1 2} mm_repair_queue] == 0 && [mmca_sum {0 1 2} mm_away_keys_pending] == 0 &&
+        [mmca_count {0 1 2} *new:*] == 30 && [mmca_equal 0 1] && [mmca_equal 1 2]
+    } else {
+        fail "no convergence: old [lmap i {0 1 2} {mmca_count $i *old:*}] new [lmap i {0 1 2} {mmca_count $i *new:*}]"
+    }
+    foreach i {0 1 2} {
+        assert_equal [list "{x}old:s:0"] [R $i KEYS *old:*]
+        assert_equal new [R $i GET "{x}old:s:0"]
+    }
+}
+
+# The third cluster merges from a cluster whose keys still wait for their removal, and only later has a link to the
+# cluster that deleted them. The slow save of R1 gives the time for the new link: the RDB for R2 starts at its end, before
+# R1 removes the keys. If R0 asks R1 for an RDB first, the save of R1 waits for this slow RDB.
+mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: deleted keys stay deleted when three clusters merge at different times" {
+        foreach i {0 1 2} {R $i CONFIG SET mm-divergence-repair no}
+        mmca_three_fill
+        mmca_groups {passa passb passb}
+        mmca_three_delete
+        mmca_gc 0
+        foreach i {1 2} {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        wait_for_condition 50 100 {[mmca_count 1 *new:*] == 10} else {fail "the new keys did not reach R1"}
+        mmca_groups {passa passb passc}
+        mmca_pad {0 1 2}
+        R 1 CONFIG SET rdb-key-save-delay 400000
+        mmca_groups {passa passa passc}
+        wait_for_log_messages -1 {"*a child saves an RDB with 39 keys that the peer deleted*"} 0 600 100
+        set line [count_log_lines -2]
+        mmca_groups {passa passb passb}
+        assert_equal 39 [s -1 mm_away_keys_pending]
+        R 1 CONFIG SET rdb-key-save-delay 0
+        wait_for_log_messages -2 [list "*MM merge from peer 127.0.0.1:[srv -1 port] * completed*"] $line 400 100
+        assert_equal 40 [mmca_count 2 *old:*]
+        wait_for_condition 300 100 {[s -1 mm_away_keys_pending] == 0} else {fail "R1 does not remove the keys"}
+        mmca_groups {passa passa passa}
+        mmca_three_check
+    }
+}
+
+mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: deleted keys stay deleted when a removed cluster comes back to two others" {
+        mmca_three_fill
+        set peers [lmap i {0 1 2} {lindex [R $i CONFIG GET multi-master-peers] 1}]
+        R 0 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
+        R 1 CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"
+        R 2 CONFIG SET multi-master-peers ""
+        mmca_links {a a c}
+        mmca_three_delete
+        wait_for_condition 100 100 {[mmca_count {0 1} *old:*] == 0} else {fail "the deletes did not reach R1"}
+        mmca_gc {0 1}
+        foreach i {0 1 2} p $peers {R $i CONFIG SET multi-master-peers $p}
+        mmca_links {a a a}
+        mmca_three_check
+        assert_equal 0 [mmca_sum {0 1 2} mm_away_missed]
+    }
+}
+
+# R1 gets a write of an origin that no other node knows, and loses its proof table: it starts from an AOF after kill -9, so
+# its base is new. R2 merges from R1. R0 deleted the keys and has all writes that it can see in the clocks of R2, but it
+# did not merge from R1 after that base. So it cannot know that write, and no key of R2 is a delete.
+# The write comes after the links are cut: the GC floor of R2, which follows the acks of its peers, stays below its clock.
+mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: a key stays if a third cluster can have a write of an unknown origin in it" {
+        R 1 CONFIG SET multi-master-no-forward yes
+        foreach i {0 1 2} {R $i CONFIG SET multi-master-ops-keep-memory 0}
+        R 0 SET "{x}n" 10
+        mmca_three_fill
+        mmca_groups {passa passb passc}
+        set peer [valkey [srv -1 host] [srv -1 port] 0 $::tls]
+        $peer auth passb
+        $peer replconf capa rreplay-peer uuid [string repeat e 40]
+        set t [clock microseconds]
+        mm_peer_rreplay $peer [string repeat e 40] 0 1 $t MMOP "{x}n" $t [string repeat e 40] INCRBY 5
+        $peer close
+        assert_equal {10 15 10} [lmap i {0 1 2} {R $i GET "{x}n"}]
+        after 1100
+        assert_lessthan [s -2 mm_ops_gc_floor] $t
+        foreach k [concat [R 0 KEYS *old:*] [list "{x}n"]] {R 0 DEL $k}
+        mmca_pad {0 1 2}
+        mmca_gc 0
+        foreach i {1 2} {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[s -1 mm_ops_entries] == 0} else {fail "R1 keeps the log of the write"}
+        R 1 CONFIG SET appendonly yes
+        waitForBgrewriteaof [srv -1 client]
+        foreach o {primaryauth requirepass} {R 1 CONFIG SET $o ""}
+        R 1 CONFIG REWRITE
+        exec kill -9 [srv -1 pid]
+        wait_for_condition 50 100 {![process_is_alive [srv -1 pid]]} else {fail "R1 does not stop"}
+        restart_server -1 true false
+        wait_for_condition 100 100 {[string match "*cluster_state:ok*" [R 1 CLUSTER INFO]]} else {fail "the cluster of R1 is down"}
+        assert_equal 15 [R 1 GET "{x}n"]
+        assert_morethan [s -1 mm_cluster_known_base] 0
+        mmca_groups {passa passb passb}
+        wait_for_condition 100 100 {[mmca_sum 1 mm_cluster_synced_origins] == 1} else {fail "R1 does not merge from R2"}
+        mmca_groups {passa passb passc}
+        mmca_pad 1
+        mmca_groups {passa passb passb}
+        wait_for_condition 300 100 {[R 2 GET "{x}n"] == 15 && [mmca_sum {1 2} mm_repair_queue] == 0} else {fail "R1 and R2 have [R 1 GET "{x}n"] and [R 2 GET "{x}n"]"}
+        mmca_groups {passa passb passa}
+        wait_for_condition 300 100 {[mmca_count 0 *old:*] == 40 && [mmca_equal 0 2]} else {fail "R0 has [mmca_count 0 *old:*] keys, R2 has [mmca_count 2 *old:*]"}
+        mmca_groups {passa passa passa}
+        wait_for_condition 300 100 {[mmca_sum {0 1 2} mm_repair_queue] == 0 && [mmca_equal 0 1] && [mmca_equal 1 2]} else {fail "no convergence"}
+        assert_equal {40 40 40} [lmap i {0 1 2} {mmca_count $i *old:*}]
+        assert_equal {15 15 15} [lmap i {0 1 2} {R $i GET "{x}n"}]
+    }
+}
