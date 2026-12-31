@@ -2626,6 +2626,24 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       `-NOPERM`. The link logs "Error reply on multi-master peer link" and connects again. `ACL LOG` of the peer shows
       the command.
     - The `val-lab` configurations have no `requirepass`. Test a setup with passwords before production.
+    - TLS with a post-quantum key exchange. With `tls-replication yes` (and `tls-cluster yes` in cluster mode) all links
+      between nodes use the TLS settings of the node. These settings permit only TLS 1.3 with the group X25519MLKEM768:
+      ```
+      tls-protocols TLSv1.3
+      tls-groups X25519MLKEM768
+      ```
+      The group needs OpenSSL 3.5 or later on each node and each client. The test used these settings on all nodes with
+      `port 0`. The primary link, the forward link, the merge session, the writer link, the link to a node of a peer
+      cluster, the owner link and the link of a plain replica work.
+      - `CONFIG SET tls-groups` operates at run time. The open links stay, and new links use the new groups. A group that
+        OpenSSL does not know gives an error, and the old value stays.
+      - To change the group without a stop of the links, first set the old and the new group on each node (for example
+        `tls-groups X25519MLKEM768:X25519`). When all nodes have both, set only the new group on each node.
+      - Two nodes without a common group do not connect. Each link tries again one time each second. The node that opens
+        the link logs "ssl/tls alert handshake failure". The other node logs "no suitable key share": this is the line that
+        shows the cause. After a common group is set, the links connect in about 1 second and the writes arrive.
+      - The crypto policy of some Linux distributions does not permit the group for clients. The node refuses such a
+        client until the policy permits it (for example the policy `DEFAULT:PQ`).
 35. Add-wins for sets (`mm-set-conflict lww|add-wins`, default `lww`). With `lww`, the newer clock wins: a SREM on one
     node removes a member that another node added at almost the same time, although the SREM did not see that SADD. With
     `add-wins`, a remove deletes only what it saw. **An add wins if it is newer than the newest add of the member that the
