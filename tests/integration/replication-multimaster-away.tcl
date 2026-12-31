@@ -478,6 +478,9 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [status $R mm_digest] eq [status $P mm_digest] && [$R debug digest] eq [$P debug digest]} else {
                 fail "the replica has other data than its primary"
             }
+            wait_for_condition 300 100 {[status $P aof_rewrite_scheduled] == 0 && [status $P aof_rewrite_in_progress] == 0} else {
+                fail "the AOF rewrite after the merge does not end"
+            }
             set before [$P debug digest]
             $P debug loadaof
             assert_equal $before [$P debug digest]
