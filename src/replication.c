@@ -12619,7 +12619,8 @@ static int mmAwayMissedFrom(const char *origin) {
  * - a request for a frame of the stream of the primary that this node rejects (reject, mmStreamRejectRepair()) is a
  *   merge session from the primary (mmFirstContactMergeCron()); after a failed session, a full sync with merge from
  *   it. The stream of the primary does not complete it, and a closed hole does not remove it.
- * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue
+ * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue. A request of
+ *   the primary that waits for the primary link (a hole, missed deletes) too: the link can be down for a long time
  * - a request for a peer that cannot be reached lets the others go first (mmRepairOtherIsUp()) */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -12650,11 +12651,13 @@ static void mmRepairCron(void) {
     int is_primary = mmIsPrimaryAt(r->host, r->port);
     mmOriginProgress *hp = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
     int hole = hp && r->last_switch == 0 && mmOriginHoleOpen(r->origin, hp);
+    int lacks = is_primary && r->last_switch == 0 && mmAwayMissedFrom(r->origin);
+    if (is_primary && !r->full && server.repl_state != REPL_STATE_CONNECTED && (hole || (lacks && r->session && !r->primary_session))) {
+        r->hole_wait_ms = 0;
+        if (mmRepairTurnEnded(r)) mmRepairQueueRotate();
+        return;
+    }
     if (is_primary && hole && !r->full) {
-        if (server.repl_state != REPL_STATE_CONNECTED) {
-            r->hole_wait_ms = 0;
-            return;
-        }
         long long now = mstime();
         if (r->hole_wait_ms == 0) r->hole_wait_ms = now;
         if (now - r->hole_wait_ms < MM_HOLE_STREAM_WAIT_MS) return;
@@ -12679,9 +12682,7 @@ static void mmRepairCron(void) {
         mmRepairQueueRotate();
         return;
     }
-    int lacks = is_primary && r->last_switch == 0 && mmAwayMissedFrom(r->origin);
     if (lacks && r->session && !r->full && !r->primary_session) {
-        if (server.repl_state != REPL_STATE_CONNECTED) return;
         r->primary_session = 1;
         serverLog(LL_NOTICE, "This node can lack deletes of its primary %s:%d (origin %s), and the stream of the primary does not bring them. A merge session from it follows; the primary link stays.",
                   r->host, r->port, r->origin);

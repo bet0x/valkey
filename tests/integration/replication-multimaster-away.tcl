@@ -2996,6 +2996,40 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 
+# A is the only upstream of C. The links of C to A are down and the link of A to C is up, so the merge that A asks for waits for the
+# primary link. B is no upstream of C, and its merge is behind it in the queue: it gets its turn after 60 seconds.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a merge that waits for the primary link does not stop the merges behind it" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        foreach {i j} {0 1 0 2 1 2} {mma_mark_link $net $i $j cut}
+        mma_mark_wait $nodes $net 0 1 -1
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 200 100 {[status $C mm_away_missed] == 1} else {fail "C did not take the mark"}
+        wait_for_condition 200 100 {[status $C mm_repair_queue] == 0} else {fail "a merge of C waits"}
+        mma_mark_link $net 1 2 cut
+        $C replicaof remove {*}[mm_net_addr $net 1]
+        mma_mark_pad $nodes
+        $B set behind 1
+        set idA [status $A mm_origin_id]
+        set idB [status $B mm_origin_id]
+        set asked "has this node as upstream.*A merge session from it is queued"
+        set a [count_log_message 0 "origin $idA) $asked"]
+        set b [count_log_message 0 "origin $idB) $asked"]
+        mm_net_control [lindex $net 2] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 200 100 {[count_log_message 0 "origin $idA) $asked"] > $a} else {fail "A did not ask for a merge"}
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 200 100 {[count_log_message 0 "origin $idB) $asked"] > $b} else {fail "B did not ask for a merge"}
+        assert_equal {down 1 2 0} [list [status $C master_link_status] [status $C mm_away_missed] [status $C mm_repair_queue] [$C exists behind]]
+        wait_for_condition 900 100 {[$C exists behind] == 1} else {fail "no merge from B: [$C info multimaster]"}
+        assert_equal {down} [status $C master_link_status]
+        if {[status $C mm_away_missed] == 0} {
+            wait_for_condition 100 100 {[mma_count $C old:*] == 0} else {fail "the mark ended and the old keys stay: [$C info multimaster]"}
+        }
+    }
+}
+
 # A starts again from an RDB from before its deletes. B got them, but its keys still wait: the RDB of B does not show A its own
 # lost deletes, so A takes the mark for itself.
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
