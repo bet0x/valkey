@@ -1278,6 +1278,57 @@ mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# One cluster removes a field, a member or a key. The other one has a newer partial write of it, and its frame comes before the
+# merge: the log of both nodes has the write. The element or the key then keeps its old value with the write on both
+# nodes, as with a frame that was lost. The same if the cluster that removed it does the partial write (the names with w).
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: a partial write of a removed element gives the same value if its frame comes before the merge" {
+        foreach i {0 1} {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        wait_for_condition 200 100 {
+            [mmca_sum {0 1} mm_cluster_claim_frozen] == 0 && [mmca_sum {0 1} mm_repair_queue] == 0 && [mmca_sum {0 1} mm_cluster_synced_origins] >= 2
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        foreach w {{} w} {
+            R 0 HSET h$w f 1 keep 1
+            R 0 ZADD z$w 1 f 1 keep
+            R 0 SET c$w 1
+        }
+        R 0 SET gone 1
+        wait_for_condition 100 100 {[mmca_equal 0 1]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed 0 1
+        mmca_wait_clocks_gone 1
+        mmca_cut 0 1
+        foreach w {{} w} {
+            R 0 HDEL h$w f
+            R 0 ZREM z$w f
+            R 0 DEL c$w
+        }
+        R 0 DEL gone
+        mmca_pad {0 1}
+        mmca_gc 0
+        R 1 CONFIG SET mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[s -1 mvcc_element_clocks] == 0} else {fail "node 1 has element clocks"}
+        foreach i {1 0} w {{} w} {
+            R $i HINCRBY h$w f 5
+            R $i ZINCRBY z$w 5 f
+            R $i INCRBY c$w 5
+        }
+        mmca_heal 0 1
+        mmca_converged 0 1
+        foreach i {0 1} {
+            foreach w {{} w} {
+                assert_equal [list $i $w 6 6 6] [list $i $w [R $i HGET h$w f] [R $i ZSCORE z$w f] [R $i GET c$w]]
+            }
+            assert_equal 0 [R $i EXISTS gone]
+        }
+    }
+}
+
 # The links stop for a moment, and the queues overflow. The links are up again and the maps can be read when the slot moves in
 # both clusters, before the repair merge of the old owners: the new owners know of the loss only from them. The repair after a divergence is off: it would hide a lost write.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {

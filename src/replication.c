@@ -49442,7 +49442,9 @@ static int mmAwayBareParts(const mmAwaySide *side, sds mk, const mvccKeyElems *e
  *   element, also of one that the side wrote. A clock in the record that is newer than the element clock is a partial
  *   write. The partial writes in the log then apply again on the value of the element at the end of the merge, also if
  *   they are older than the delete (replicationMMAwayOpKept()). Without a record, a partial write of the GC mark can be in
- *   each element that has no newer clock (mmAwayMarkOpen())
+ *   each element that has no newer clock (mmAwayMarkOpen()). Also if the logs of both nodes have a partial write of the
+ *   element: the side deleted the element and then got or did the write. The node with the element does not remove an element
+ *   with a newer write (mmAwayElemsRemove()), so the side takes the old value back, and both have the same sum
  * - 0: the clocks decide. Also for a side that can lack older writes of the key: it gives no proof. */
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *own, int ops, const mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock) {
     if (since) return 0;
@@ -49451,7 +49453,9 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
     mvccClock age;
     int open;
     side = mmAwaySideAt(side, mk, c->ts);
-    if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open)) return 1;
+    int shared = ops && mm_away.ages && mmOpsMergeShared(mk, name);
+    if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open) && !shared) return 1;
+    if (shared) open = 1;
     if (mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) {
         if (own == NULL)
             c = &age;

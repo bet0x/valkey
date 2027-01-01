@@ -125,7 +125,8 @@ typedef struct mmoEntry {
     uint8_t kind;
     uint8_t flags;
     uint8_t additive : 1;
-    uint8_t late : 2; /* In a merge: MMO_LATE_* (mmOpsMergeLate()). */
+    uint8_t late : 2;   /* In a merge: MMO_LATE_* (mmOpsMergeLate()). */
+    uint8_t shared : 1; /* In a merge: the logs of both nodes have the entry (mmOpsMergeShared()). */
     uint8_t cmd;
     uint32_t charge : 31;
     uint32_t peer_had : 1; /* mmOpsMergePeerHad() */
@@ -6385,6 +6386,15 @@ uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb) {
     return en->ts;
 }
 
+/* Return 1 if the logs of both nodes of the current merge have a partial write of the element elem of the key mk. */
+int mmOpsMergeShared(sds mk, sds elem) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL;
+    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev)
+        if (en->shared) return 1;
+    return 0;
+}
+
 /* As mmOpsMergeNewestWrite(), for the oldest kept entry. */
 uint64_t mmOpsMergeOldestWrite(sds mk, sds elem, int local, const char **tb) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
@@ -6441,7 +6451,8 @@ static void mmoMergeNotePeer(sds mk) {
  * - mmOpsMergeEnd(): apply the kept entries that are not older than the merge floor (the local floor for a key that the
  *   peer RDB does not have) and newer than the full write of their target after the merge. The base value of the side
  *   with the higher floor wins over an equal clock, so it holds the older entries (mvccMergeFloorCmp() in replication.c).
- * Two entries with the same clock and other writes are a divergence: the entry with the higher write stays (mmoWriteCmp()). */
+ * Two entries with the same clock and other writes are a divergence: the entry with the higher write stays (mmoWriteCmp()).
+ * An entry of both sides is shared. */
 static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     if (mmo.merge == NULL) mmo.merge = dictCreate(&mmoKeyDictType);
     sds key = sdsnewlen(mk, len);
@@ -6467,6 +6478,7 @@ static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     while (i < on || j < n) {
         mmoEntry *pick;
         int c = i == on ? 1 : (j == n ? -1 : mmoEntryCmp(old[i], e[j]));
+        if (c == 0 && i < on && j < n && ((old[i]->flags ^ e[j]->flags) & MMO_LOCAL_KEPT)) old[i]->shared = e[j]->shared = 1;
         if (c < 0) {
             pick = old[i++];
         } else if (c > 0) {
@@ -7138,7 +7150,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                     mmoEntry *x = me[r];
                     if (!(x->flags & MMO_LOCAL_KEPT)) changes++;
                     late += mmoMergeIsLate(x, kfloor, gc_floor);
-                    x->late = 0;
+                    x->late = x->shared = 0;
                     mmoEntryClearUndo(x);
                     x->flags = MMO_EXISTED | MMO_DELTA | MMO_CHANGED;
                     mmoInsertSorted(k, x);
@@ -7176,7 +7188,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
             en->flags &= ~MMO_LOCAL_KEPT;
             late += mmoMergeIsLate(en, kfloor, gc_floor);
-            en->late = 0;
+            en->late = en->shared = 0;
             mmoMergeRun(k, en, &seq);
             mmoInsertSorted(k, en);
             applied++;
