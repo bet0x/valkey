@@ -276,6 +276,7 @@ static struct {
     robj *fold_payload;
     unsigned long long folds_below_floor;
     unsigned long late_both;
+    unsigned long unknown_keys;
     unsigned long long late_applied;
     unsigned long long late_lost;
     unsigned long long late_unknown;
@@ -7056,8 +7057,14 @@ void mmOpsMergeBothLack(void) {
     mmo.late_both++;
 }
 
+/* In a merge: the values of a key are different, and the value that goes has old partial writes. It is not known if the value
+ * that stays has them (mvccMergeCountDoubt() in replication.c). */
+void mmOpsMergeUnknown(void) {
+    mmo.unknown_keys++;
+}
+
 /* The end of a merge: count and log the partial writes that are older than the GC floor. lost: also each key of
- * mmOpsMergeBothLack(). */
+ * mmOpsMergeBothLack(). unknown: also each key of mmOpsMergeUnknown(). */
 static void mmoLateReport(unsigned long late, unsigned long lost, unsigned long unknown) {
     mmo.late_applied += late;
     mmo.late_lost += lost;
@@ -7069,7 +7076,7 @@ static void mmoLateReport(unsigned long late, unsigned long lost, unsigned long 
                   lost, mmo.late_lost);
     if (unknown)
         serverLog(LL_WARNING,
-                  "MM merge: %lu partial writes that are older than the GC floor or a fold did not apply: it is not known if the other node had them (mm_ops_late_unknown %llu). If one of the nodes was removed from the mesh, its writes from that time can be missing: a removed node must come back with an empty data directory.",
+                  "MM merge: %lu partial writes, or keys with such writes, that are older than the GC floor or a fold did not apply: it is not known if the other node had them (mm_ops_late_unknown %llu). If one of the nodes was removed from the mesh, its writes from that time can be missing: a removed node must come back with an empty data directory.",
                   unknown, mmo.late_unknown);
 }
 
@@ -7091,15 +7098,16 @@ static void mmoLateReport(unsigned long late, unsigned long lost, unsigned long 
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     mmoMergeMarksEnd(floor);
     unsigned long both = floor ? mmo.late_both : 0;
-    mmo.late_both = 0;
+    unsigned long unknown = floor ? mmo.unknown_keys : 0;
+    mmo.late_both = mmo.unknown_keys = 0;
     if (mmo.merge == NULL) {
-        mmoLateReport(0, both, 0);
+        mmoLateReport(0, both, unknown);
         return 0;
     }
     dict *merge = mmo.merge;
     mmo.merge = NULL;
     int keep_floor = replicationMMMergeKeepsNodeFloor();
-    unsigned long applied = 0, changes = 0, late = 0, lost = 0, unknown = 0;
+    unsigned long applied = 0, changes = 0, late = 0, lost = 0;
     dictIterator *di = dictGetIterator(merge);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {

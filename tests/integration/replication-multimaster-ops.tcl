@@ -4492,6 +4492,56 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# B has old partial writes of an origin, below its GC floor and with GC marks. A can have such writes (its data is from a time
+# without multi-master), but it does not have them, so the merge has no proof and the value digest gives each value. A
+# counts each value that loses the partial writes, and no other one.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a merge counts the values that lose old partial writes when it is not known if the other value has them} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        set t [expr {[clock microseconds] - 5000000}]
+        set rid $::mmo_rid
+        foreach node [list $A $B] level {-1 0} {
+            $node select 9
+            $node debug mm-gc-pause 1
+            set ::mmo_rid $rid
+            set p [mmo_peer $level]
+            for {set i 0} {$i < 20} {incr i} {
+                mmo_apply $p dt:c$i [list "$t SET KEY $i"]
+                mmo_apply $p dt:h$i [list "$t HSET KEY f $i g 1"]
+                mmo_apply $p dt:e$i [list "$t SET KEY $i"]
+                if {$level == 0} {
+                    mmo_apply $p dt:c$i [list "[expr {$t + 1}] @$::mmo_origin2 OP INCRBY 500"]
+                    mmo_apply $p dt:h$i [list "[expr {$t + 1}] @$::mmo_origin2 OP HINCRBY f 500"]
+                } else {
+                    incr ::mmo_rid 2
+                }
+            }
+            $p close
+        }
+        foreach node [list $A $B] {assert_equal OK [$node debug mm-ops-gc [expr {$t + 1000}]]}
+        assert_equal 40 [status $B mm_ops_gc_marks]
+        $A config set multi-master no
+        $A config set multi-master yes
+        assert_equal 0 [status $A mm_ops_late_unknown]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0} else {fail "no merge"}
+        set gone 0
+        for {set i 0} {$i < 20} {incr i} {
+            foreach v [list [$A get dt:c$i] [$A hget dt:h$i f]] {
+                assert {$v == $i || $v == $i + 500}
+                incr gone [expr {$v == $i}]
+            }
+            assert_equal $i [$A get dt:e$i]
+        }
+        assert_morethan $gone 0
+        assert_equal $gone [status $A mm_ops_late_unknown]
+        assert_equal 0 [status $A mm_ops_late_lost]
+    }
+}
+}
+
 # A fold (MMFOLD) of a peer origin at ts+200 goes to A (GC floor 0: it applies) and to B (GC floor ts+350: it gives only
 # its clocks). A second fold is not on B yet. A then merges B: its fold clock is newer, but its floor is lower.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {

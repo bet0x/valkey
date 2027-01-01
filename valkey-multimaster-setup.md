@@ -1138,8 +1138,9 @@ Other fields (not a complete list):
 - `mm_ops_kept_dropped`: partial writes that left the logs above `multi-master-ops-keep-memory` while a peer could lack them.
 - `mm_ops_late_applied`, `mm_ops_late_lost`, `mm_ops_late_unknown`: partial writes in merges that are older than the GC floor.
   The first are writes that the other node never had, and they applied. The second are such writes that are lost, or keys of
-  which each node had such writes without a log. For the third it is not known if the other node had them, so they did not apply (see "A removed node that
-  comes back").
+  which each node had such writes without a log. For the third it is not known if the other node had them, so they did not
+  apply (see "A removed node that comes back"). The third also counts each key whose value lost a comparison with a different
+  value, if it had old partial writes and it is not known if the other value has them.
 - `mm_partial_held`: values that the last merge kept different on the two nodes, because it is not known which node has all
   writes (see "A node that comes back after a long outage").
 - `mm_partial_newest_wins`: values where no node had all writes, so the newest write won and another write was lost.
