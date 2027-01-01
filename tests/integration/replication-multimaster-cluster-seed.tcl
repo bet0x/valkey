@@ -167,3 +167,21 @@ mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
         }
     }
 }
+
+# The peer cluster of the node is down since its start, so the node never read its map. A node that asks for a merge can be
+# of that peer cluster: its request stays while its link is up, and goes when the link is down.
+start_server {overrides {active-replica yes multi-master yes} tags {"repl external:skip"}} {
+    test "MM cluster seed: a merge asked by a node in no known map goes with the link of that node" {
+        set dead [find_available_port $::baseport $::portcount]
+        r config set multi-master-peers 127.0.0.1:$dead
+        set peer [valkey_client]
+        $peer replconf capa active-replica capa rreplay-peer uuid 8888888888888888888888888888888888888888
+        assert_equal OK [$peer replconf mm-repair 127.0.0.1:$dead]
+        set reads [s mm_cluster_map_reads]
+        wait_for_condition 100 100 {[s mm_cluster_map_reads] >= $reads + 3} else {fail "the node does not read the map"}
+        assert_equal 1 [s mm_repair_queue]
+        $peer close
+        wait_for_condition 50 100 {[s mm_repair_queue] == 0} else {fail "the request stays without a link"}
+        assert_match {*,gap=0,*} [s mm_origin_0]
+    }
+}

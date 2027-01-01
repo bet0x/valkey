@@ -11718,7 +11718,7 @@ struct mmRepairRequest {
     int again;        /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
     int session;      /* Standalone: a merge session (REPLCONF mm-first-contact of a one-way link), not a primary switch. */
     int reason;       /* Why the sync is necessary (MM_ASK_*), for the logs. */
-    time_t link_seen; /* Standalone merge session: last time a forward link of the origin was connected to this node. */
+    time_t link_seen; /* Standalone merge session: last time a forward link of the origin was connected to this node. Cluster mode: the time of the request. */
     long long hole_wait_ms; /* The peer is the primary and the origin has a hole: start of the wait for its stream (mmRepairCron()). */
     int restart;            /* Step 1 of the restart repair of this node: a merge from the upstream (mmRepairQueueHasLocal()). */
     int own;                /* Only this node needs the sync (restart, a hole of the link): no ask of the peer and no divergence repair. */
@@ -30909,6 +30909,7 @@ typedef struct mmPeerCluster {
     sds lineage_reply;
     int conn_check; /* The read is not from the seed: the answer must be of the cluster of saved (mmPeerClusterAnswerErr()). */
     sds error;
+    time_t error_time; /* The time of the last read that failed. */
 } mmPeerCluster;
 
 static void mmGoneNodeFree(void *ptr) {
@@ -36047,6 +36048,7 @@ static void mmPeerClusterFail(mmPeerCluster *pc, const char *err) {
     }
     sdsfree(pc->error);
     pc->error = sdsnew(err);
+    pc->error_time = server.unixtime;
     mmPeerClusterCloseConn(pc);
     pc->source = mmPeerClusterSource(pc, pc->source + 1) ? pc->source + 1 : -1;
 }
@@ -37998,9 +38000,44 @@ static int mmClusterRepairOtherIsUp(mmRepairRequest *r) {
     return 0;
 }
 
+/* Return 1 if pc has the slot map that decides a request of the time since: a map that is newer, or the last map of a peer
+ * cluster that could not be reached after the request. */
+static int mmPeerClusterMapDecides(const mmPeerCluster *pc, time_t since) {
+    return pc->owner && (pc->map_time > since || (pc->error && pc->error_time > since));
+}
+
+/* Return 1 if the request r is for a node that owns no slot of this node: no link goes to it, and the slot maps show it.
+ * The request of a peer node can come before this node has the map that shows its slots: after a restart of this node, or
+ * after a slot moved in the peer cluster. The peer node asks only once on a link, so such a request waits for the maps,
+ * which are read now. A node that is in the map of one peer cluster does not wait for the maps of the others. Else the
+ * node can be of a peer cluster whose map this node never read (a seed that is down, a wrong password): then the request
+ * also goes when a read after it failed and the node has no link to this node now. On its next link the node asks again. */
+static int mmClusterRepairNotALink(const mmRepairRequest *r) {
+    if (mmClusterRuntimeAt(r->host, r->port)) return 0;
+    int known = 1, linked = -1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (mmPeerClusterMapDecides(pc, r->link_seen)) {
+            for (int i = 0; i < pc->nodes_count; i++)
+                if (pc->nodes[i].port == r->port && !strcasecmp(pc->nodes[i].host, r->host)) return 1;
+            continue;
+        }
+        pc->refresh = 1;
+        if (pc->owner == NULL && pc->error && pc->error_time > r->link_seen) {
+            if (linked < 0) linked = r->origin && mmPeerLinkOf(r->origin);
+            if (!linked) continue;
+        }
+        known = 0;
+    }
+    return known;
+}
+
 /* Cluster mode: do the repair queue with merge sessions, one at a time. A peer node that cannot be reached does not
  * stop the merges from the others (mmClusterRepairOtherIsUp()). A request for a node that is not a link of this node
- * now is removed: the node does not own a slot of this node. The session of a divergence repair that this node asked
+ * is removed when the slot maps show it (mmClusterRepairNotALink()). The session of a divergence repair that this node asked
  * for waits for the session of the other direction (mmRepairWaitsForPeer()): a merge with changes on the peer closes
  * the connection that serves the session of this node. Then the check of the divergence runs again
  * (mmRepairDivergenceEnded()). A request that comes while a session from the same peer runs (again) starts one more
@@ -38016,11 +38053,15 @@ static void mmClusterRepairCron(void) {
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
-    if (mmClusterRuntimeAt(r->host, r->port) == NULL) {
+    if (mmClusterRepairNotALink(r)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) p->gap = 0;
         serverLog(LL_NOTICE, "Merge from %s:%d removed: it is not a link of this node now.", r->host, r->port);
         listDelNode(mm_repair_queue, ln);
+        return;
+    }
+    if (mmClusterRuntimeAt(r->host, r->port) == NULL) {
+        mmRepairQueueRotate();
         return;
     }
     if (mmRepairTurnEnded(r) || mmClusterRepairOtherIsUp(r)) {

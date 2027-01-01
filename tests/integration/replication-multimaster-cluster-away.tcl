@@ -284,6 +284,29 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
     }
     }
 
+    # Node 4 cannot read the slot map of cluster A after its restart, but node 1 reaches node 4: the request of node 1 comes
+    # first. Node 1 does not ask again on the same link, so node 4 keeps the request until it has the map.
+    test "MM cluster away: a merge that a peer node asks for before its slot map is known" {
+        R 1 SET "{$tag1}early" 0
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed $A $B
+        mmca_cut {0 1 2} {3 4 5}
+        for {set i 1} {$i <= 10} {incr i} {R 1 SET "{$tag1}early" $i}
+        wait_for_condition 100 100 {[s -1 mm_cluster_claim_frozen] == 1} else {fail "node 1 lost no frames"}
+        restart_server -4 true false 1 save
+        R 4 CONFIG SET primaryauth wrong
+        R 4 CONFIG SET requirepass passa
+        wait_for_condition 200 100 {[count_log_message -4 "lost frames for this node. A sync from it is queued"] > 0} else {
+            fail "node 1 did not ask for a merge"
+        }
+        set reads [s -4 mm_cluster_map_reads]
+        wait_for_condition 100 100 {[s -4 mm_cluster_map_reads] >= $reads + 3} else {fail "node 4 does not read the map"}
+        assert_equal 1 [s -4 mm_repair_queue]
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        assert_equal 10 [R 4 GET "{$tag1}early"]
+    }
+
     test "MM cluster away: an old delete, flush or overwrite does not remove a newer partial write that the GC removed from the log" {
         foreach tag $tags n $A {
             foreach k {del set flush} {
