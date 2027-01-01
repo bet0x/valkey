@@ -325,6 +325,8 @@ static struct {
     uint64_t own_merged;
     unsigned long long fresh_asks;
     dict *tags;
+    dict *chains;   /* The process chain of each other origin (mmDataChain). */
+    int chains_due; /* The next stream claim has the chains: a tag or a chain changed (mmCoverSendStreamClaim()). */
     uint64_t own_gen;
     uint64_t own_floor;
     uint64_t node_gen;
@@ -2164,6 +2166,19 @@ static void upstreamRuntimeAnnounceDataFrom(valkeyUpstreamRuntime *runtime) {
 }
 
 static sds mmDataTagsCat(sds s);
+static sds mmDataChainsCat(sds s, int own_only);
+
+/* Queue REPLCONF mm-data-chain on the forward link client c, before the tags that need it: the chains of all origins that
+ * this node knows, or only its own chain. An older version replies with an error, and the link then gets no more. */
+static void upstreamRuntimeSendDataChain(client *c, int own_only) {
+    sds list = mmDataChainsCat(sdsempty(), own_only);
+    if (sdslen(list)) {
+        const char *argv[] = {"REPLCONF", "mm-data-chain", list + 1};
+        size_t lens[] = {8, 13, sdslen(list) - 1};
+        queueUpstreamForwardCommand(c, 3, argv, lens);
+    }
+    sdsfree(list);
+}
 
 /* Tell the upstream the process tag of each origin that this node knows, the own tag included (REPLCONF mm-data-tags
  * <origin>:<gen>:<boot>:<floor>,...), on each new link and after a tag changed, before the next frame, heartbeat or
@@ -2179,6 +2194,7 @@ static void upstreamRuntimeAnnounceDataTags(valkeyUpstreamRuntime *runtime) {
         sdsfree(list);
         return;
     }
+    if (!runtime->mm_data_chain_unsupported) upstreamRuntimeSendDataChain(runtime->link_client, 0);
     const char *argv[] = {"REPLCONF", "mm-data-tags", list + 1};
     size_t lens[] = {8, 12, sdslen(list) - 1};
     queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
@@ -2799,6 +2815,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
     runtime->mm_data_tags_unsupported = 0;
+    runtime->mm_data_chain_unsupported = 0;
     runtime->mm_data_tags_announce = 1;
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
@@ -2963,6 +2980,7 @@ static void queueUpstreamForwardHandshake(client *c, int ask_origin) {
     }
     if (!mmClusterProto() && server.active_replica && server.multi_master) {
         char tag[64];
+        upstreamRuntimeSendDataChain(c, 1);
         snprintf(tag, sizeof(tag), "%llu:%llu", (unsigned long long)mm_dcover.own_gen, (unsigned long long)mm_dcover.own_floor);
         const char *tag_argv[] = {"REPLCONF", "mm-data-tag", tag};
         size_t tag_lens[] = {8, 11, strlen(tag)};
@@ -3747,6 +3765,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_cover_unsupported = 1;
                     upstreamRuntimeEndCoverRuns(runtime);
+                } else if (strstr(line, "mm-data-chain")) {
+                    runtime->mm_data_chain_unsupported = 1;
                 } else if (strstr(line, "mm-data-tag")) {
                     if (!runtime->mm_data_tags_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-data-tags. It does not know when an origin runs a new process with lower clocks.",
@@ -4017,6 +4037,7 @@ static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connect
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
     runtime->mm_data_tags_unsupported = 0;
+    runtime->mm_data_chain_unsupported = 0;
     runtime->mm_data_tags_announce = 1;
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
@@ -5346,7 +5367,9 @@ static unsigned long long mmNodeTextGen(sds text) {
 }
 
 /* Return the content of mm-node.local (fd). If a power loss damaged it, return the content of its copy. A file without a sum
- * of an older version, which can run after this one, has a higher gen than the copy: it is not damaged. */
+ * of an older version, which can run after this one, has a higher gen than the copy: it is not damaged. The process
+ * chain of the copy does not count: the write that failed can be the one of a process that is not in it
+ * (replicationMMNodeSaveAtStart()). */
 static sds mmNodeLoad(int fd) {
     sds text = mmNodeReadFd(fd);
     int sealed = mmNodeSealed(text);
@@ -5358,6 +5381,8 @@ static sds mmNodeLoad(int fd) {
     if (damaged && mmNodeSealed(copy) == 1) {
         serverLog(LL_WARNING, "%s is damaged (a power loss during a write?): the node uses %s.", MM_NODE_FILENAME, MM_NODE_COPY_FILENAME);
         sdsfree(text);
+        char *chain = strstr(copy, "\nchain ");
+        if (chain) chain[1] = '-';
         return copy;
     }
     sdsfree(copy);
@@ -5388,9 +5413,31 @@ static void mmHadPeersStartup(sds peers) {
     serverLog(LL_NOTICE, "MM GC: nodes that this node had as peers can come back: it keeps the deletes that they can lack. If a node is gone for good, run MULTIMASTER FORGET <origin-id>. Origin IDs: %s", mm_had_peers);
 }
 
-/* Read the origin ID (first line), the gen ("gen <n>", second line), the lineage ("lineage <copy> <id>,...|-"), the lost
- * IDs ("lost <id>,..."), mm_had_peers ("peers <id>,...") and the state of the replication IDs (mmReplidNodeRead()) of
- * mm-node.local from fd. A file without a valid origin ID gives none. */
+/* Chain of the last processes of an origin (spec 007 D15 rule 16), the last one is the process gen. id:
+ * mmDataChainId() of the process, 0 for a gen that the process replaced (mmDataOwnGenNext()). floor: each write of the
+ * process has a higher clock. A data cover of a process of the chain counts for the last process up to the lowest floor
+ * after it: what the node with the cover has does not change, and only a write of a later process can be missing there.
+ * At most MM_CHAIN_FLOORS different floors in sequence: two neighbours then get the lower one of their floors.
+ * mm_own_chain: of this node, on the disk in mm-node.local before the first write and the first link of the process
+ * (mm_own_chain_ready), else the node does not use it. mm_node_chain: of the file, for the origin mm_node_chain_origin. */
+#define MM_CHAIN_PROCS 64
+#define MM_CHAIN_FLOORS 16
+typedef struct mmDataChain {
+    uint64_t gen;
+    int n;
+    uint32_t id[MM_CHAIN_PROCS];
+    uint64_t floor[MM_CHAIN_PROCS];
+} mmDataChain;
+static mmDataChain mm_own_chain;
+static int mm_own_chain_ready = 0;
+static mmDataChain mm_node_chain;
+static char mm_node_chain_origin[CONFIG_RUN_ID_SIZE + 1];
+static sds mmDataChainCat(sds s, const mmDataChain *ch);
+static int mmDataChainParse(const char *p, mmDataChain *ch);
+
+/* Read the origin ID (first line), the gen ("gen <n>", second line), the chain of the last processes ("chain ..."), the
+ * lineage ("lineage <copy> <id>,...|-"), the lost IDs ("lost <id>,..."), mm_had_peers ("peers <id>,...") and the state
+ * of the replication IDs (mmReplidNodeRead()) of mm-node.local from fd. A file without a valid origin ID gives none. */
 static void mmNodeParse(int fd) {
     sds buf = mmNodeLoad(fd);
     size_t n = sdslen(buf);
@@ -5404,6 +5451,7 @@ static void mmNodeParse(int fd) {
     mm_node_lost = NULL;
     sdsfree(mm_node_peers);
     mm_node_peers = NULL;
+    mm_node_chain.n = 0;
     if (n < CONFIG_RUN_ID_SIZE) {
         sdsfree(buf);
         return;
@@ -5422,6 +5470,8 @@ static void mmNodeParse(int fd) {
             mm_node_lineage_turn = mmLineageTurn(list);
             sdsfree(list);
         }
+        line = strstr(buf + CONFIG_RUN_ID_SIZE, "\nchain ");
+        if (line && mmDataChainParse(line + 7, &mm_node_chain)) memcpy(mm_node_chain_origin, mm_node_origin, sizeof(mm_node_origin));
         line = strstr(buf + CONFIG_RUN_ID_SIZE, "\npeers ");
         if (line) mm_node_peers = sdsnewlen(line + 7, strcspn(line + 7, "\n"));
         line = strstr(buf + CONFIG_RUN_ID_SIZE, "\nlost ");
@@ -5570,12 +5620,14 @@ static uint64_t mmNodeGen(void) {
 }
 
 /* The content of mm-node.local: the origin ID of this node, and the count of its processes (a second line "gen <n>",
- * the gen of the process tag, spec 007 D15 rule 13) when it is known, its lineage and lost IDs (mm_lineage) if it has
- * them, mm_had_peers, and the state of the replication IDs. An older version ignores the lines that it does not know. */
+ * the gen of the process tag, spec 007 D15 rule 13) when it is known, the chain of its processes (mmDataChain), its
+ * lineage and lost IDs (mm_lineage) if it has them, mm_had_peers, and the state of the replication IDs. An older
+ * version ignores the lines that it does not know. */
 static sds replicationMMNodeContent(void) {
     sds text = sdscatfmt(sdsempty(), "%s\n", server.mm_origin_id);
     uint64_t gen = mmNodeGen();
     if (gen) text = sdscatfmt(text, "gen %U\n", (unsigned long long)gen);
+    if (mm_own_chain.n && mm_own_chain.gen == gen) text = sdscat(mmDataChainCat(sdscat(text, "chain "), &mm_own_chain), "\n");
     if (mm_lineage_copy || (mm_lineage && sdslen(mm_lineage)))
         text = sdscat(mmLineageTurnCat(sdscatfmt(text, "lineage %i %s", mm_lineage_copy, mm_lineage && sdslen(mm_lineage) ? mm_lineage : "-"),
                                        mm_lineage && sdslen(mm_lineage) ? mm_lineage_turn : 0),
@@ -5655,10 +5707,14 @@ static int replicationMMNodeReplace(const char *buf, size_t len) {
  * same gen, and a peer that did not see this process counts its writes below the floor of the next process as present
  * (spec 007 D15 rule 13). The file is replaced atomically (replicationMMNodeReplace()): a crash in the write leaves the
  * old file. Then the copy of the file is written in the same way, for the later writes in place.
- * If the replace fails, the file is written in place with an fsync. This is one wait at start-up, or at the
- * first CONFIG SET multi-master yes of a process that started without it (replicationMMEnableAtRuntime()); the later
- * writes flush in the background (replicationMMNodeSave()). */
+ * The chain of the processes (mmDataChain) goes with it. If the file cannot be written, this process has no chain: a
+ * later write of the gen then has none, so the next process starts a new chain. If the replace fails, the file is
+ * written in place with an fsync. This is one wait at start-up, or at the first CONFIG SET multi-master yes of a
+ * process that started without it (replicationMMEnableAtRuntime()); the later writes flush in the background
+ * (replicationMMNodeSave()). */
 static void replicationMMNodeSaveAtStart(void) {
+    int chain = mm_own_chain.n != 0 && mm_node_fd != -1;
+    if (!chain) mm_own_chain.n = 0;
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
         (mm_node_copied && !strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen() && !mm_lineage_dirty && !mm_replid_dirty && !mm_had_peers_dirty))
         return;
@@ -5674,8 +5730,10 @@ static void replicationMMNodeSaveAtStart(void) {
     sdsfree(text);
     if (!written) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
+        mm_own_chain.n = 0;
         return;
     }
+    mm_own_chain_ready = chain;
     atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)gen, memory_order_relaxed);
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = gen;
@@ -6964,6 +7022,174 @@ static int mmDataTagNewer(const mmDataTag *a, const mmDataTag *b) {
     return a->gen > b->gen || (a->gen == b->gen && a->boot > b->boot);
 }
 
+/* The id of the process (gen, boot) in a chain, the same on each node, never 0. */
+static uint32_t mmDataChainId(uint64_t gen, unsigned long long boot) {
+    uint64_t x = boot + gen * 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (uint32_t)x ? (uint32_t)x : 1;
+}
+
+/* Give the two neighbours with the closest floors the lower one, until the chain has at most MM_CHAIN_FLOORS floors. */
+static void mmDataChainJoin(mmDataChain *ch) {
+    for (;;) {
+        int floors = 1, at = 0;
+        uint64_t best = UINT64_MAX;
+        for (int i = 1; i < ch->n; i++) {
+            uint64_t a = ch->floor[i - 1], b = ch->floor[i], d = a > b ? a - b : b - a;
+            if (d == 0) continue;
+            floors++;
+            if (d < best) {
+                best = d;
+                at = i;
+            }
+        }
+        if (floors <= MM_CHAIN_FLOORS) return;
+        uint64_t a = ch->floor[at - 1], b = ch->floor[at], low = a < b ? a : b;
+        for (int i = at - 1; i >= 0 && ch->floor[i] == a; i--) ch->floor[i] = low;
+        for (int i = at; i < ch->n && ch->floor[i] == b; i++) ch->floor[i] = low;
+    }
+}
+
+/* Add the process (gen, boot) to the chain. A gap of gens starts the chain again: the floor of a process is not known. */
+static void mmDataChainAdd(mmDataChain *ch, uint64_t gen, unsigned long long boot, uint64_t floor) {
+    if (ch->n && gen != ch->gen + 1) ch->n = 0;
+    if (ch->n == MM_CHAIN_PROCS) {
+        ch->n--;
+        memmove(ch->id, ch->id + 1, sizeof(ch->id[0]) * ch->n);
+        memmove(ch->floor, ch->floor + 1, sizeof(ch->floor[0]) * ch->n);
+    }
+    ch->gen = gen;
+    ch->id[ch->n] = mmDataChainId(gen, boot);
+    ch->floor[ch->n++] = floor;
+    mmDataChainJoin(ch);
+}
+
+/* Return 1 if the last process of the chain is the process of the tag t. */
+static int mmDataChainIsOf(const mmDataChain *ch, const mmDataTag *t) {
+    return ch && ch->n && ch->gen == t->gen && ch->id[ch->n - 1] == mmDataChainId(t->gen, t->boot);
+}
+
+/* The chain that ends at the process t of origin. NULL if this node has none. */
+static const mmDataChain *mmDataChainOf(const char *origin, const mmDataTag *t) {
+    const mmDataChain *ch = NULL;
+    if (!strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) {
+        ch = mm_own_chain_ready ? &mm_own_chain : NULL;
+    } else if (mm_dcover.chains) {
+        sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+        ch = dictFetchValue(mm_dcover.chains, key);
+        sdsfree(key);
+    }
+    return mmDataChainIsOf(ch, t) ? ch : NULL;
+}
+
+/* The highest data cover of origin that still counts for its process to, of a node that knew only the earlier process
+ * from: the lowest floor of the processes after from. 0 if the process from is not in the chain, or without a chain if to
+ * is not the next process. */
+static uint64_t mmDataTagStep(const char *origin, const mmDataTag *from, const mmDataTag *to) {
+    const mmDataChain *ch = mmDataChainOf(origin, to);
+    if (ch && from->gen < to->gen && to->gen - from->gen < (uint64_t)ch->n) {
+        int i = ch->n - 1 - (int)(to->gen - from->gen);
+        if (ch->id[i] != mmDataChainId(from->gen, from->boot)) return 0;
+        uint64_t floor = to->floor;
+        while (++i < ch->n)
+            if (ch->floor[i] < floor) floor = ch->floor[i];
+        return floor;
+    }
+    return to->gen == from->gen + 1 ? to->floor : 0;
+}
+
+/* Append the chain as "<gen>;<floor>.<id>.<id>...;<floor>.<id>...", from the oldest process, the ids with the same floor
+ * together. */
+static sds mmDataChainCat(sds s, const mmDataChain *ch) {
+    s = sdscatprintf(s, "%llu", (unsigned long long)ch->gen);
+    for (int i = 0; i < ch->n; i++) {
+        if (i == 0 || ch->floor[i] != ch->floor[i - 1]) s = sdscatprintf(s, ";%llu", (unsigned long long)ch->floor[i]);
+        s = sdscatprintf(s, ".%x", ch->id[i]);
+    }
+    return s;
+}
+
+/* Parse the text of mmDataChainCat() up to its end, a newline or a NUL. Return 0, with an empty chain, if it is not
+ * valid. */
+static int mmDataChainParse(const char *p, mmDataChain *ch) {
+    char *end;
+    int floors = 0;
+    memset(ch, 0, sizeof(*ch));
+    if (!isdigit((unsigned char)*p)) return 0;
+    errno = 0;
+    uint64_t gen = strtoull(p, &end, 10);
+    while (errno == 0 && *end == ';' && isdigit((unsigned char)end[1]) && ++floors <= MM_CHAIN_FLOORS) {
+        uint64_t floor = strtoull(end + 1, &end, 10);
+        while (errno == 0 && *end == '.' && isxdigit((unsigned char)end[1]) && ch->n < MM_CHAIN_PROCS) {
+            unsigned long id = strtoul(end + 1, &end, 16);
+            if (id > UINT32_MAX) break;
+            ch->id[ch->n] = (uint32_t)id;
+            ch->floor[ch->n++] = floor;
+        }
+    }
+    if (errno == 0 && (*end == '\0' || *end == '\n') && ch->n && ch->id[ch->n - 1] && gen >= (uint64_t)ch->n) {
+        ch->gen = gen;
+        return 1;
+    }
+    memset(ch, 0, sizeof(*ch));
+    return 0;
+}
+
+/* Append ",<origin>:c<chain>" for each origin whose chain this node has and that has more than one process, the own chain
+ * included. Only the own chain with own_only. The c keeps the readers of clocks and tags, also of older versions, from
+ * taking it: they skip the entry. */
+static sds mmDataChainsCat(sds s, int own_only) {
+    const mmDataTag *t = mmDataTagOf(server.mm_origin_id);
+    const mmDataChain *ch = t ? mmDataChainOf(server.mm_origin_id, t) : NULL;
+    if (ch && ch->n > 1) s = mmDataChainCat(sdscatprintf(s, ",%.*s:c", CONFIG_RUN_ID_SIZE, server.mm_origin_id), ch);
+    if (own_only || mm_dcover.chains == NULL) return s;
+    dictIterator *di = dictGetIterator(mm_dcover.chains);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        t = mmDataTagOf(dictGetKey(de));
+        ch = dictGetVal(de);
+        if (t && mmDataChainIsOf(ch, t)) s = mmDataChainCat(sdscatprintf(s, ",%s:c", (char *)dictGetKey(de)), ch);
+    }
+    dictReleaseIterator(di);
+    return s;
+}
+
+/* Keep the chains in entries[from..count) of a peer, before its tags are taken: mmDataTagTake() then finds the chain of
+ * a new process. A chain of the process that this node knows stays, unless the new one is of a later process. */
+static void mmDataChainsTake(sds *entries, int from, int count) {
+    for (int i = from; i < count; i++) {
+        sds e = entries[i];
+        mmDataChain ch;
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 3 || e[CONFIG_RUN_ID_SIZE] != ':' || e[CONFIG_RUN_ID_SIZE + 1] != 'c' ||
+            !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE) || !strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE) ||
+            !mmDataChainParse(e + CONFIG_RUN_ID_SIZE + 2, &ch))
+            continue;
+        const mmDataTag *t = mmDataTagOf(e);
+        if (mm_dcover.chains == NULL) mm_dcover.chains = dictCreate(&mmDataTagDictType);
+        sds key = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        mmDataChain *have = dictFetchValue(mm_dcover.chains, key);
+        if (have && t && mmDataChainIsOf(have, t) && ch.gen <= have->gen) {
+            sdsfree(key);
+            continue;
+        }
+        if (have == NULL) {
+            have = zmalloc(sizeof(*have));
+            dictAdd(mm_dcover.chains, sdsdup(key), have);
+        }
+        *have = ch;
+        if (t && mmDataChainIsOf(have, t)) mm_dcover.tags_changed = 1;
+        sdsfree(key);
+    }
+}
+
+/* The last gen of this process is the first one of a new chain: an unknown process is before it. */
+static void mmDataChainRestart(void) {
+    mm_own_chain.n = 0;
+    mmDataChainAdd(&mm_own_chain, mm_dcover.own_gen, server.rreplay_boot_seq, mm_dcover.own_floor);
+}
+
 /* Parse "<origin>:<gen>:<boot>:<floor>" into origin (CONFIG_RUN_ID_SIZE + 1 bytes) and t. Return 0 if not valid. */
 static int mmDataTagParse(const char *e, char *origin, mmDataTag *t) {
     if (strlen(e) < CONFIG_RUN_ID_SIZE + 6 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) return 0;
@@ -7112,8 +7338,9 @@ static void mmDataOwnEarlier(void) {
 }
 
 /* Take the tag t of origin (from its forward link if direct, else from a peer). A newer tag than the tag of this node
- * becomes the tag of the origin: the data cover goes to the floor of t if t is the next process, else to 0. A higher
- * gen of the same process also makes it 0: there are writes of an earlier process that the process did not know. On the
+ * becomes the tag of the origin: the data cover goes to the floor of t if t is the next process, to the lowest floor
+ * since then if the chain of the origin has the process that this node knew (mmDataTagStep()), else to 0. A higher gen
+ * of the same process also makes it 0: there are writes of an earlier process that the process did not know. On the
  * forward link of the origin a tag that is not newer is the live process that lost its gen (a start without
  * mm-node.local and without the RDB): it becomes the next gen with floor 0 (other processes can be between, so the
  * peers that take it also go to 0), and the data cover goes to 0. A tag of this node with a higher gen for the own
@@ -7133,6 +7360,7 @@ static int mmDataTagTake(const char *origin, const mmDataTag *t, int direct) {
                       (unsigned long long)gen, (unsigned long long)mm_dcover.own_gen);
             mm_dcover.own_gen = gen;
             mm_dcover.tags_changed = 1;
+            mmDataChainRestart();
             replicationMMNodeSave();
         }
         return t->boot == server.rreplay_boot_seq;
@@ -7157,7 +7385,7 @@ static int mmDataTagTake(const char *origin, const mmDataTag *t, int direct) {
             mm_dcover.tags_changed = 1;
         }
     } else if (mmDataTagNewer(t, cur)) {
-        mmDataCoverClamp(origin, t->gen == cur->gen + 1 ? t->floor : 0, 1);
+        mmDataCoverClamp(origin, mmDataTagStep(origin, cur, t), 1);
         int lost = t->gen == cur->gen && t->gen > 0;
         *cur = *t;
         if (lost) {
@@ -7196,15 +7424,15 @@ static int mmDataTagMatch(const char *origin, const mmDataTag *peer, int own) {
 
 /* The part of the data cover cover of origin that a peer with the tag peer (NULL: none) has for the data of this node
  * (the filtered RDB, a primary switch): all of it with the same or a later tag; with an earlier tag only up to the
- * floor of the tag of this node if that is the next process, else nothing. */
+ * floors of the processes since then (mmDataTagStep()). */
 static uint64_t mmDataTagCap(const char *origin, uint64_t cover, const mmDataTag *peer) {
     const mmDataTag *mine = mmDataTagOf(origin);
     if (mine == NULL) return cover;
     if (peer == NULL) return 0;
     if (peer->boot == mine->boot) return peer->gen < mine->gen ? 0 : cover;
     if (peer->gen > mine->gen) return cover;
-    if (peer->gen + 1 == mine->gen) return cover < mine->floor ? cover : mine->floor;
-    return 0;
+    uint64_t step = peer->gen < mine->gen ? mmDataTagStep(origin, peer, mine) : 0;
+    return cover < step ? cover : step;
 }
 
 /* Find the tag of origin in the tags of a peer, entries[from..count) ("<origin>:<gen>:<boot>:<floor>"). */
@@ -7231,8 +7459,9 @@ static int mmDataLostIndex(sds *entries, int count) {
     return count;
 }
 
-/* Take the tags entries[from..count) of a peer (mmDataTagTake()). */
+/* Take the chains and then the tags entries[from..count) of a peer (mmDataTagTake()). */
 static void mmDataTagsTake(sds *entries, int from, int count) {
+    mmDataChainsTake(entries, from, count);
     char origin[CONFIG_RUN_ID_SIZE + 1];
     mmDataTag t;
     for (int i = from; i < count; i++)
@@ -7269,6 +7498,7 @@ static int mmRdbDataTags(const rdbSaveInfo *rsi, const char *origin) {
 static void mmDataTagsFlush(void) {
     if (!mm_dcover.tags_changed) return;
     mm_dcover.tags_changed = 0;
+    mm_dcover.chains_due = 1;
     if (server.upstream_runtime) {
         listIter li;
         listNode *ln;
@@ -7313,6 +7543,16 @@ static int mmDataTagLink(client *c, const char *value) {
     mmDataTagTake(c->repl_data->replica_uuid, &t, 1);
     mmDataTagsFlush();
     return C_OK;
+}
+
+/* REPLCONF mm-data-chain <origin>:c<chain>,... on the forward link of a peer, before its tags (mmDataChainsCat()). */
+static void mmDataChainReceive(sds value) {
+    int count = 0;
+    sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
+    if (entries == NULL) return;
+    mmDataChainsTake(entries, 0, count);
+    sdsfreesplitres(entries, count);
+    mmDataTagsFlush();
 }
 
 /* REPLCONF mm-data-tags <origin>:<gen>:<boot>:<floor>,... on the forward link c (upstreamRuntimeAnnounceDataTags() of
@@ -10751,9 +10991,9 @@ static int mmCoverStreamRelayNeeded(void) {
  * a new full or partial sync of a replica, while a replica needs the claims for an origin without a forward link to it
  * (mmCoverStreamRelayNeeded()), or at most each MM_COVER_STREAM_IDLE_MS: in an idle mesh only the heartbeats of the
  * origins raise the clocks, each replica gets them on the forward links, and the last claim stays true for it. A new
- * run, origin, epoch or tag goes at once. Not during a pause of the replication (a failover, a shutdown that waits for
- * the replicas): the replication offset must not change. Not on a node without active-replica and multi-master: its
- * stream is the stream of upstream Valkey. */
+ * run, origin, epoch or tag goes at once, and a new tag with the process chains (they do not count as a change). Not
+ * during a pause of the replication (a failover, a shutdown that waits for the replicas): the replication offset must
+ * not change. Not on a node without active-replica and multi-master: its stream is the stream of upstream Valkey. */
 static void mmCoverSendStreamClaim(void) {
     if (!server.active_replica || !server.multi_master_config) return;
     int can = mmCoverCanClaim();
@@ -10787,7 +11027,9 @@ static void mmCoverSendStreamClaim(void) {
     robj *argv[3];
     argv[0] = createStringObject("REPLCONF", 8);
     argv[1] = createStringObject("mm-cover", 8);
-    argv[2] = createStringObject(claim, sdslen(claim));
+    sds sent = mm_dcover.chains_due && !mmClusterProto() ? mmDataChainsCat(sdsdup(claim), 0) : sdsdup(claim);
+    mm_dcover.chains_due = 0;
+    argv[2] = createObject(OBJ_STRING, sent);
     replicationFeedReplicasMMLocal(-1, argv, 3);
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
     sdsfree(mm_cover.last_stream_claim);
@@ -11194,10 +11436,10 @@ static void mmDataEpochPrimary(const char *epoch) {
 }
 
 /* The mm-data-cover AUX value: "<data epoch>|<data epoch of the primary or ->|<origin>:<data cover>,...", this node
- * included (mmDataCoverOwn()), then ",+T" and the process tags, then ",+O" and the origins without writes of an earlier
- * process (mmDataFirstCat()), the origins of the mark +A (mmAwayFromCat()), then the lost clocks if any (",+L,...",
- * mmDataLostCat()), then the state of mm_gaps (mmGapsCat()). */
-sds replicationMMDataCoverAux(void) {
+ * included (mmDataCoverOwn()), then ",+T" and the process tags, with chains also the process chains, then ",+O" and the
+ * origins without writes of an earlier process (mmDataFirstCat()), the origins of the mark +A (mmAwayFromCat()), then
+ * the lost clocks if any (",+L,...", mmDataLostCat()), then the state of mm_gaps (mmGapsCat()). */
+sds replicationMMDataCoverAux(int chains) {
     sds out = sdscatprintf(sdsempty(), "%s|%s|%.*s:%llu", mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-",
                            CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)mmDataCoverOwn());
     if (server.mm_origin_progress == NULL) return out;
@@ -11210,7 +11452,9 @@ sds replicationMMDataCoverAux(void) {
         out = sdscatprintf(out, ",%s:%llu", origin, (unsigned long long)p->dcover);
     }
     dictReleaseIterator(di);
-    if (!mmClusterProto()) out = mmGapsCat(mmDataLostCat(mmAwayFromCat(mmDataFirstCat(mmDataTagsCat(sdscat(out, ",+T"))))));
+    if (mmClusterProto()) return out;
+    sds tags = mmDataTagsCat(sdscat(out, ",+T"));
+    out = mmGapsCat(mmDataLostCat(mmAwayFromCat(mmDataFirstCat(chains ? mmDataChainsCat(tags, 0) : tags))));
     return out;
 }
 
@@ -11382,10 +11626,15 @@ static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
 
 /* The first merge from a peer changed the data of a process that lost own writes of an earlier process, after this
  * process told its own data cover: the merged writes can be these own writes, so the peers must not count that cover.
- * The next count of this process makes them drop it (mmDataTagTake()) until their next merge from this node. */
+ * The next count of this process makes them drop it (mmDataTagTake()) until their next merge from this node. The chain
+ * keeps the old gen without an id, so that cover does not count for a later process too. */
 static void mmDataOwnGenNext(void) {
     mm_dcover.own_gen++;
     mm_dcover.tags_changed = 1;
+    if (mm_own_chain.n) {
+        mm_own_chain.id[mm_own_chain.n - 1] = 0;
+        mmDataChainAdd(&mm_own_chain, mm_dcover.own_gen, server.rreplay_boot_seq, mm_dcover.own_floor);
+    }
     mmDataOwnEarlier();
     replicationMMNodeSave();
 }
@@ -11458,6 +11707,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
     if (lpos < tpos) lpos = count;
     if (entries && replace) {
         if (mm_dcover.tags) dictEmpty(mm_dcover.tags, NULL);
+        mmDataChainsTake(entries, tpos + 1, lpos);
         char o[CONFIG_RUN_ID_SIZE + 1];
         mmDataTag t;
         for (int i = tpos + 1; i < lpos; i++) {
@@ -11577,10 +11827,10 @@ static void mmDataFromStartup(void) {
 
 /* The tag of the process of this node (spec 007 D15 rule 13): its gen is one above the last gen of this origin ID in
  * mm-node.local and in the loaded data, its floor is the clock now (the mvcc clock goes up to it, so each write of this
- * process has a higher clock). The missing keys of the loaded data prove a delete only outside of the ranges of the save
- * (mm_gaps). Not for data without the ranges, and not for an AOF without the mark of a clean shutdown: it can have
- * evictions that its last data cover record does not show. The own writes after a save that is not the last one can be
- * lost. Not in cluster mode. */
+ * process has a higher clock). The chain of mm-node.local goes on with this process, if no gen is between. The missing
+ * keys of the loaded data prove a delete only outside of the ranges of the save (mm_gaps). Not for data without the
+ * ranges, and not for an AOF without the mark of a clean shutdown: it can have evictions that its last data cover
+ * record does not show. The own writes after a save that is not the last one can be lost. Not in cluster mode. */
 static void mmDataTagStartup(void) {
     mm_dcover.own_gen = 0;
     mm_dcover.own_floor = 0;
@@ -11592,6 +11842,11 @@ static void mmDataTagStartup(void) {
     if (now > server.mvcc_clock) server.mvcc_clock = now;
     mm_dcover.own_floor = server.mvcc_clock;
     mm_dcover.tags_changed = 1;
+    mm_own_chain.n = 0;
+    if (mm_node_chain.n && mm_node_chain.gen == mm_node_gen && !strcasecmp(mm_node_chain_origin, server.mm_origin_id) &&
+        !strcasecmp(mm_node_origin, server.mm_origin_id))
+        mm_own_chain = mm_node_chain;
+    mmDataChainAdd(&mm_own_chain, mm_dcover.own_gen, server.rreplay_boot_seq, mm_dcover.own_floor);
     if (!mm_gaps.loaded || (!server.mm_loaded_shutdown_save && server.aof_enabled))
         mmGapsAddUpTo(server.mvcc_clock);
     else if (mm_dcover.floor_unknown)
@@ -25272,7 +25527,7 @@ static void mmAofDataCoverRecord(void) {
         mm_aof_dcover_wait = NULL;
         return;
     }
-    sds value = mmAofDataCoverReady(replicationMMDataCoverAux());
+    sds value = mmAofDataCoverReady(replicationMMDataCoverAux(0));
     if (value == NULL) return;
     if (mm_aof_dcover_last && !sdscmp(value, mm_aof_dcover_last)) {
         sdsfree(value);
@@ -43366,6 +43621,15 @@ void replconfCommand(client *c) {
             }
             addReply(c, shared.ok);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-chain")) {
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-data-chain is valid only on a multi-master peer link in standalone mode");
+                return;
+            }
+            mmDataChainReceive(objectGetVal(c->argv[j + 1]));
+            addReply(c, shared.ok);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-tags")) {
             if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
@@ -48776,13 +49040,14 @@ static void mmAwayCapSelf(mmAwayNode *self, const rdbSaveInfo *rsi) {
     int count = 0;
     sds *entries = bar ? sdssplitlen(bar + 1, strlen(bar + 1), ",", 1, &count) : NULL;
     int tpos = entries ? mmDataTagsIndex(entries, count) : 0;
+    if (entries) mmDataChainsTake(entries, tpos + 1, count);
     for (int i = 0; entries && i < self->n; i++) {
         mmDataTag peer;
         const mmDataTag *mine = mmDataTagOf(self->o[i].id);
         if (!strcasecmp(self->o[i].id, server.mm_origin_id) || !mmDataTagFind(entries, tpos + 1, count, self->o[i].id, &peer)) continue;
         if (mine && mine->boot == peer.boot && (mine->gen != 1 || peer.gen <= 1)) continue;
         if (mine && mine->boot != peer.boot && !mmDataTagNewer(&peer, mine) && (peer.gen != mine->gen || peer.gen == 0)) continue;
-        uint64_t cap = mine && mine->boot != peer.boot && peer.gen == mine->gen + 1 ? peer.floor : 0;
+        uint64_t cap = mine && mine->boot != peer.boot ? mmDataTagStep(self->o[i].id, mine, &peer) : 0;
         if (self->o[i].cover > cap) self->o[i].cover = cap;
     }
     if (entries) sdsfreesplitres(entries, count);

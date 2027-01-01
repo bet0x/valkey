@@ -2023,6 +2023,7 @@ typedef struct valkeyUpstreamRuntime {
     int mm_data_from_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-from or mm-data-clock. Reset on each new link. */
     unsigned long long mm_data_fresh_boot;       /* The process of the upstream that asked for a data-from clock without its lost ACKs (+MMDATAFRESH), 0: none. */
     int mm_data_tags_announce;                   /* 1 if REPLCONF mm-data-tags must go before the next frame or claim (a new link, a changed tag). */
+    int mm_data_chain_unsupported;               /* 1 if this upstream replied with an error to REPLCONF mm-data-chain. Reset on each new link. */
     int mm_data_tags_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-tags or mm-data-tag. Reset on each new link. */
     uint64_t own_data_told;                      /* The last REPLCONF mm-data-clock on the current link. */
     long long own_data_told_ms;                  /* Time of the last REPLCONF mm-data-clock. */
@@ -4672,7 +4673,7 @@ void replicationMMLoadDropState(int aof);
 int replicationMMRdbAuxNeeded(void);
 int replicaofMMOffBadArity(client *c);
 sds replicationMMForgottenAux(void);
-sds replicationMMDataCoverAux(void);
+sds replicationMMDataCoverAux(int chains);
 sds replicationMMAwayElemsAux(void);
 sds replicationMMAwayAgesAux(void);
 sds replicationMMAwayUnshownAux(void);

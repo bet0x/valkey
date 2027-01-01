@@ -3026,6 +3026,40 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
     }
 }
 
+# The process chain of the node n in its mm-node.local, empty without one.
+proc mma_chain {n} {
+    set fh [open [file join [lindex [$n config get dir] 1] mm-node.local]]
+    set text [read $fh]
+    close $fh
+    set chain {}
+    regexp {\nchain ([^\n]*)} $text -> chain
+    return $chain
+}
+
+# P is away, and A deletes keys that P has. The GC removes the tombstones, then P starts again two times. A knows only the
+# first process of P, so P must tell the clock at the start of each process since then: else the data cover of P is not known,
+# and the old keys come back on both nodes.
+if {[mm_net_supported]} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: keys that a peer deleted stay deleted when the node that was away started again two times" {
+        lassign $nodes A P
+        mma_lost_deletes $A $P $net
+        $P config rewrite
+        for {set j 0} {$j < 2} {incr j} {
+            restart_server 0 true false 1 save
+            set P [srv 0 client]
+            $P set own:$j v
+        }
+        assert_equal 3 [regexp -all {\.[0-9a-f]+} [mma_chain $P]]
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp] && [$P exists pad] && [mma_equal [list $A $P]] && [status $P mm_away_keys_pending] == 0} else {
+            fail "no convergence: [lsort [$A keys *]] / [lsort [$P keys *]]"
+        }
+        foreach n [list $A $P] {assert_equal {0 2} [list [mma_count $n old:*] [mma_count $n own:*]]}
+    }
+}
+}
+
 # C merges two times from B while the keys of B wait, and it starts again from its AOF: no RDB of B shows the deletes of A, so C
 # keeps the mark with the name of A. A merge from A shows them. A is the primary of C at the shutdown, so C continues the stream
 # of A with a partial resync after the restart, and that stream does not bring the deletes. A node that merges refuses a partial

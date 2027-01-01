@@ -1976,7 +1976,7 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
         sdsfree(cover);
         if (cover_ret == -1) return -1;
-        sds dcover = replicationMMDataCoverAux();
+        sds dcover = replicationMMDataCoverAux(1);
         int dcover_ret = rdbSaveAuxField(rdb, "mm-data-cover", 13, dcover, sdslen(dcover));
         sdsfree(dcover);
         if (dcover_ret == -1) return -1;

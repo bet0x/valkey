@@ -2554,9 +2554,21 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     (`REPLCONF mm-data-tag`). Each node sends the tags that it knows on its forward links (`REPLCONF mm-data-tags`) and
     in the stream claims. It also sends them in the RDB (AUX `mm-data-cover`) and with `PSYNC` (`MM-DATA-TAGS`). A
     node that learns of a new process of an origin lowers its data cover of that origin. It lowers it to the floor of
-    the process (the next gen) or to 0. Relays and replicas do this too. So an origin whose clock went back after a
+    the process (the next gen), to the lowest floor since the process that it knew (the chain, see below), or to 0.
+    Relays and replicas do this too. So an origin whose clock went back after a
     restart can not make a filtered merge leave out its new writes. A data cover from a peer counts only with the
     same tag. An origin of an older version gets the tag (0, boot, 0): each new process of it sets its data cover to 0.
+
+    Process chain: a node keeps the floors of its last processes (at most 64) in the line `chain` of `mm-node.local`. It
+    sends this chain before its tag (`REPLCONF mm-data-chain`), and in the RDB and the stream claims. So a node can start
+    again more than one time while it is away, and the keys that a peer deleted in that time stay deleted. The chain
+    starts again in the cases below. A peer that knows only a process from before that can set its data cover to 0, and
+    then old keys can come back:
+    - The node cannot write `mm-node.local` at the start (for example, the disk is full), or the file is damaged.
+    - An old copy of `mm-node.local` comes back from a backup.
+    - A start of an older version is between: it does not write the chain.
+
+    An older version replies with an error to `REPLCONF mm-data-chain` and uses only the tags.
 
     Relays (chains): a relay sends on each forward link `REPLCONF mm-relay-data` with, for each relayed origin, a base
     and its own data cover of that origin. The base is the highest clock of a write of that origin that came in one
