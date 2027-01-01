@@ -6721,3 +6721,59 @@ start_server {overrides {save {}}} {
     $peer close
 }
 }
+
+# The values of the keys of the next test on a node.
+proc mmo_lacks_state {n} {
+    list [$n get lk:s] [$n hget lk:h f] [$n zscore lk:z m]
+}
+
+# Each node has partial writes that the other one never had. B gets the writes of A, but A merges an RDB of B from before that,
+# when the logs of both nodes do not have these writes any more: A keeps its values and loses the writes of B. After that
+# merge the data cover of A has all writes of B. The repair must give A the values of B, which have all writes.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no mm-divergence-confirm-time 2}} {
+    test "MM partial writes: a node that lost writes in a merge does not give its value to a node that has them" {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        foreach n [list $A $B] {$n debug mm-gc-pause 1}
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        $A set lk:s x
+        $A hset lk:h f 1
+        $A zadd lk:z 1 m
+        for {set i 0} {$i < 10} {incr i} {$A set lk:fill:$i v}
+        wait_for_condition 100 50 {[$B dbsize] == 13} else {fail "B has [$B dbsize] keys"}
+        $A replicaof remove [srv 0 host] [srv 0 port]
+        $B replicaof remove [srv -1 host] [srv -1 port]
+        foreach n [list $A $B] {
+            wait_for_condition 100 50 {[status $n active_upstream_runtime_links] == 0 && [status $n connected_slaves] == 0} else {
+                fail "the links stay: [$n info replication]"
+            }
+        }
+        $B append lk:s b
+        $B hincrby lk:h f 10
+        $B zincrby lk:z 10 m
+        assert_equal OK [$B debug mm-ops-gc [clock microseconds]]
+        after 10
+        $A append lk:s a
+        $A hincrby lk:h f 5
+        $A zincrby lk:z 5 m
+        $B config set rdb-key-save-delay 200000
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 50 {[status $B rdb_bgsave_in_progress] == 1} else {fail "B does not save"}
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 20 {[mmo_lacks_state $B] eq {xba 16 16}} else {fail "B: [mmo_lacks_state $B]"}
+        assert_equal {xa 6 6} [mmo_lacks_state $A]
+        assert_equal OK [$A debug mm-ops-gc [clock microseconds]]
+        $B config set rdb-key-save-delay 0
+        wait_for_condition 200 50 {[status $A mm_ops_late_lost] == 3} else {fail "A lost [status $A mm_ops_late_lost] writes"}
+        assert_equal {xa 6 6} [mmo_lacks_state $A]
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 400 100 {[mmo_lacks_state $A] eq [mmo_lacks_state $B] && [status $A mm_digest] eq [status $B mm_digest]} else {
+            fail "the nodes are different: A [mmo_lacks_state $A] B [mmo_lacks_state $B]"
+        }
+        assert_equal {xba 16 16} [mmo_lacks_state $A]
+        foreach n [list $A $B] {assert_equal OK [$n debug mm-digest-check]}
+    }
+}
+}

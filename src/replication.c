@@ -4849,7 +4849,8 @@ static void mvccMergeDiscardPending(void);
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi);
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name);
-static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *doubt);
+typedef struct mvccMergeDoubt mvccMergeDoubt;
+static int mvccMergeFloorCmp(int dbid, robj *keyobj, mvccMergeDoubt *doubt);
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break);
 int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break);
 void mmOpsMergeOld(sds mk, int in, uint64_t floor, int *lacked, int *unsure);
@@ -26736,6 +26737,13 @@ static void mvccMergeKeyFloors(sds mk, uint64_t *local, uint64_t *peer) {
 #define MM_DOUBT_PEER 2  /* It is not known if the peer had each partial write in the GC mark of this node. */
 #define MM_DOUBT_LOCAL 4 /* It is not known if this node had each partial write in the GC mark of the peer. */
 
+/* What mvccMergeFloorCmp() knows about the partial writes of a key. bits: MM_DOUBT_*. lacks: the clock of the newest partial
+ * write in the GC mark of this node (0) and of the peer (1) that the other side never had, or 0. */
+struct mvccMergeDoubt {
+    int bits;
+    uint64_t lacks[2];
+};
+
 /* A side of the merge gives the value of a key with equal value clocks on both sides (peer: the peer gives it). Count the key
  * if the value of the other side had partial writes without a log that go: each side lacks writes of the other side
  * (mmOpsMergeBothLack()), or the values are different (differ) and it is not known if the value that stays has the
@@ -26747,6 +26755,26 @@ static void mvccMergeCountDoubt(int doubt, int peer, int differ) {
         mmOpsMergeUnknown();
 }
 
+/* Each side of the merge lacks a partial write of the other side (MM_DOUBT_BOTH), and one value stays. side: 1 the peer gives
+ * it, -1 this node, 0 each side can give a part. (ts, tie_break): the clock of the value that stays. After the merge the data
+ * cover and the GC mark of this node have the writes of both sides, and they would prove a write that the value does not
+ * have: in the next merge a node with all writes would take this value. So the key gets the state of a key that can lack
+ * older writes (mvccPartialGet()), up to the newest write that the value lacks: a node with all writes then gives the
+ * value (mvccMergePartialSide()), and two nodes with such a state select the same value. Not if the value is a full
+ * write that is newer than the lost writes. The clock of a fold is no such full write: the state then goes up to it. */
+static void mvccMergeNoteLacks(int dbid, robj *keyobj, const mvccMergeDoubt *doubt, int side, uint64_t ts, const char *tie_break) {
+    if (!(doubt->bits & MM_DOUBT_BOTH)) return;
+    uint64_t since = side > 0 ? doubt->lacks[0] : doubt->lacks[1];
+    if (side == 0 && doubt->lacks[0] > since) since = doubt->lacks[0];
+    if (since <= ts) {
+        if (tie_break == NULL || *tie_break != '~') return;
+        since = ts;
+    }
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mvccMergePartialKeep(mk, since);
+    sdsfree(mk);
+}
+
 /* Compare the partial writes that the values of the two sides of the current merge hold for a key: 1 if the peer gives the
  * value, -1 if this node gives it, 0 if this does not decide. Most keys have no log and no GC mark on both sides: 0, after one
  * lookup in each table.
@@ -26754,7 +26782,8 @@ static void mvccMergeCountDoubt(int doubt, int peer, int differ) {
  *   it (replicationMMOpNeverHad()), the side with the write gives the value. A node that came back after a removal has
  *   such writes, older than the floor of each node, and a third node must get them. If each side lacks a write of the
  *   other side, no value has both: the floors decide, and *doubt has MM_DOUBT_BOTH. The caller counts the loss
- *   (mvccMergeCountDoubt()) if the floors give the value: a newer write of the full key loses nothing. The clock of a hold
+ *   (mvccMergeCountDoubt()) and notes it for the next merges (mvccMergeNoteLacks()) if the floors give the value: a newer
+ *   write of the full key loses nothing. The clock of a hold
  *   (mvccIsHoldEntry()) is no write.
  * - The old writes of the two sides: the GC marks, and the log entries below the floor of the merge (mmOpsMergeOld()). If it is
  *   proved that one side had each old write of the other side, and that the other side lacks one of its writes, its value has
@@ -26763,9 +26792,10 @@ static void mvccMergeCountDoubt(int doubt, int peer, int differ) {
  *   floor of the other side. The side with the higher floor got all writes that are older than its floor, so its values
  *   hold the partial writes that the other side can miss (mmOpsMergeEnd()). A key without a log and such a mark (data
  *   from before multi-master was on) keeps the rules of the merge without clocks. */
-static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *doubt) {
+static int mvccMergeFloorCmp(int dbid, robj *keyobj, mvccMergeDoubt *doubt) {
     sds mk = mvccComposeKey(dbid, keyobj);
-    int log = mmOpsMergeHasLog(mk), cmp = 0, lacks[2] = {0, 0}, open[2] = {0, 0}, old[2], unsure[2];
+    int log = mmOpsMergeHasLog(mk), cmp = 0, open[2] = {0, 0}, old[2], unsure[2];
+    uint64_t lacks[2] = {0, 0};
     uint64_t own = mmOpsGcMark(mk, sdslen(mk));
     dictEntry *de = mvcc_peer_marks ? dictFind(mvcc_peer_marks, mk) : NULL;
     uint64_t mark = de ? *(uint64_t *)dictGetVal(de) : 0;
@@ -26780,7 +26810,8 @@ static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *doubt) {
         mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
         const mmGcMarkOrigin *o;
         int n = mmPartialMark(in, mk, buf, &o);
-        for (int i = 0; i < n && !lacks[in]; i++) lacks[in] = !mvccIsHoldEntry(in, mk, &o[i]) && replicationMMOpNeverHad(mk, in, o[i].ts, o[i].origin) > 0;
+        for (int i = 0; i < n; i++)
+            if (o[i].ts > lacks[in] && !mvccIsHoldEntry(in, mk, &o[i]) && replicationMMOpNeverHad(mk, in, o[i].ts, o[i].origin) > 0) lacks[in] = o[i].ts;
         for (int i = 0; i < n && !open[in]; i++) {
             if (mvccIsHoldEntry(in, mk, &o[i]) || replicationMMOpHad(mk, in, o[i].ts, o[i].origin)) continue;
             unsure[in] = 1;
@@ -26789,10 +26820,12 @@ static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *doubt) {
     }
     int partial = mvccPartialGet(mk) != 0 || mvccPeerPartialGet(mm_merge_rsi, mk) != 0;
     sdsfree(mk);
-    *doubt = (lacks[0] && lacks[1] ? MM_DOUBT_BOTH : 0) | (open[0] ? MM_DOUBT_PEER : 0) | (open[1] ? MM_DOUBT_LOCAL : 0);
+    doubt->bits = (lacks[0] && lacks[1] ? MM_DOUBT_BOTH : 0) | (open[0] ? MM_DOUBT_PEER : 0) | (open[1] ? MM_DOUBT_LOCAL : 0);
+    doubt->lacks[0] = lacks[0];
+    doubt->lacks[1] = lacks[1];
     if (!partial && (lacks[1] || old[1]) && !unsure[0]) return 1;
     if (!partial && (lacks[0] || old[0]) && !unsure[1]) return -1;
-    return lacks[0] == lacks[1] ? cmp : (lacks[1] ? 1 : -1);
+    return !lacks[0] == !lacks[1] ? cmp : (lacks[1] ? 1 : -1);
 }
 
 /* This node gives the base value of a key in a merge (mvccMergeFloorCmp() below 0): all its kept entries apply on it, also
@@ -27348,8 +27381,9 @@ static void mvccMergeEntryEnd(mvccMergeEntry *m) {
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
     mvccMergeEntry entry = {0};
     mvccMarkForFeeds(mvccLookupKey(dbid, keyobj));
-    int doubt, floor = mvccMergeFloorCmp(dbid, keyobj, &doubt);
-    if (doubt & MM_DOUBT_BOTH) mmOpsMergeBothLack();
+    mvccMergeDoubt doubt;
+    int floor = mvccMergeFloorCmp(dbid, keyobj, &doubt);
+    if (doubt.bits & MM_DOUBT_BOTH) mmOpsMergeBothLack();
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
     uint64_t local_since = mvccPartialLocal(dbid, keyobj);
@@ -27446,10 +27480,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             peer_wins = mvccUnclockedElementPeerWins(peer, local, name);
         else
             peer_wins = mvccClockIsNewer(pc->ts, pc->tie_break, lc);
-        if (doubt && !(doubt & MM_DOUBT_BOTH) && mvccClockEqual(pc, lc) && mvccHasElement(peer, name) && mvccHasElement(local, name) &&
+        if (doubt.bits && !(doubt.bits & MM_DOUBT_BOTH) && mvccClockEqual(pc, lc) && mvccHasElement(peer, name) && mvccHasElement(local, name) &&
             !mvccElementEqual(peer, local, name)) {
-            mvccMergeCountDoubt(doubt, peer_wins, 1);
-            doubt = 0;
+            mvccMergeCountDoubt(doubt.bits, peer_wins, 1);
+            doubt.bits = 0;
         }
         if (local_since || peer_since) {
             mvccPartialElem lp = {local_since, mmOpsMergeLocalFloor(), le_de != NULL, mvccHasElement(local, name), local_held, lc, le_de ? lc : &le->reset};
@@ -27554,6 +27588,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     }
     dictReleaseIterator(di);
     dictRelease(names);
+    if (ops && peer && local) mvccMergeNoteLacks(dbid, keyobj, &doubt, floor, le->reset.ts, le->reset.tie_break);
     if (partial_mk && peer && local && !taken) mvccPartialSameState(partial_mk, local_since, peer_since, le->reset.ts);
     if (partial_mk && peer && local && peer_since > local_since && pe->reset.ts == peer_since && mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset) &&
         mmPartialHadOne(&mm_away.in, partial_mk, peer_since, NULL) <= 0) {
@@ -28335,7 +28370,8 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
  * different.
  * Return 1 if the peer gives the value. */
 static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const mvccClock *lv, int value_peer, int differ, mvccClock *fold) {
-    int doubt, floor = mvccMergeFloorCmp(dbid, keyobj, &doubt);
+    mvccMergeDoubt doubt;
+    int floor = mvccMergeFloorCmp(dbid, keyobj, &doubt);
     const mvccClock *newer = value_peer ? pv : lv;
     if (floor == 0 || (floor > 0) == value_peer || newer->ts == 0 || newer->tie_break == NULL || newer->tie_break[0] != '~')
         return value_peer;
@@ -28345,7 +28381,8 @@ static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const 
     if (newer->ts >= merge_floor) return value_peer;
     fold->ts = newer->ts;
     fold->tie_break = zstrdup(newer->tie_break);
-    mvccMergeCountDoubt(doubt, floor > 0, differ);
+    mvccMergeCountDoubt(doubt.bits, floor > 0, differ);
+    mvccMergeNoteLacks(dbid, keyobj, &doubt, floor, fold->ts, fold->tie_break);
     if (floor < 0) mvccMergeLocalGives(dbid, keyobj);
     return floor > 0;
 }
@@ -28411,9 +28448,11 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
         value_peer = side > 0;
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     } else if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
-        int doubt, floor = mvccMergeFloorCmp(db->id, keyobj, &doubt);
+        mvccMergeDoubt doubt;
+        int floor = mvccMergeFloorCmp(db->id, keyobj, &doubt);
         value_peer = floor ? floor > 0 : mvccUnclockedPeerWins(db, keyobj, val, pexp, local, lexp);
-        mvccMergeCountDoubt(doubt, value_peer, !same);
+        mvccMergeCountDoubt(doubt.bits, value_peer, !same);
+        mvccMergeNoteLacks(db->id, keyobj, &doubt, value_peer ? 1 : -1, lv.ts, lv.tie_break);
         if (floor < 0) mvccMergeLocalGives(db->id, keyobj);
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     } else {
