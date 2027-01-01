@@ -2925,8 +2925,9 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     merge session, the map read of a peer cluster and the owner link.
     - The local client of the outgoing forward link is an internal client, as the primary link of a replica. The same
       is true for the writer link and the link to a node of a peer cluster. This client has no user
-      (`user=(superuser)` in `CLIENT LIST`, `cmd=NULL`). It is authenticated, and has the output buffer limits of the
-      `normal` class. So `requirepass` on a node does not limit its own outgoing links. The limit of 1 KB of output
+      (`user=(superuser)` in `CLIENT LIST`, `cmd=NULL`). It is authenticated, and the limits for clients
+      (`client-output-buffer-limit normal`, `maxmemory-clients`) are not for it. So `requirepass` on a node does not limit
+      its own outgoing links. The limit of 1 KB of output
       for a client that never authenticated does not apply to such a client. `CLIENT KILL USER` does not match it.
       Before the change of T-429, a burst of frames of more than 1 KB closed the forward links of a node with
       `requirepass` again and again.
@@ -2938,6 +2939,9 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       CONFIG SET primaryuser mmrepl
       CONFIG SET primaryauth secret
       ```
+      Give `REPLCONF`, `PSYNC`, `SYNC` and `RREPLAY` only to the user of the links, not to applications. With `REPLCONF`
+      a client can say that it is the link of a peer, and the limits for clients are then not for it.
+
       `+sync` is for the merge session:
       - the first contact of a new upstream with older writes, lost frames, step 2 of a restart repair, a merge push.
         For these, the request is `REPLCONF mm-first-contact <host>:<port>` on the forward link.
