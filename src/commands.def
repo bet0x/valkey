@@ -9241,6 +9241,23 @@ struct COMMAND_ARG MULTIMASTER_ADD_Args[] = {
 {MAKE_ARG("port",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
 };
 
+/********** MULTIMASTER CLEARSTATE ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER CLEARSTATE history */
+#define MULTIMASTER_CLEARSTATE_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER CLEARSTATE tips */
+#define MULTIMASTER_CLEARSTATE_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER CLEARSTATE key specs */
+#define MULTIMASTER_CLEARSTATE_Keyspecs NULL
+#endif
+
 /********** MULTIMASTER FORGET ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -9384,6 +9401,7 @@ struct COMMAND_ARG MULTIMASTER_REMOVE_Args[] = {
 /* MULTIMASTER command table */
 struct COMMAND_STRUCT MULTIMASTER_Subcommands[] = {
 {MAKE_CMD("add","Adds an upstream to a multi-master node. The same as REPLICAOF ADD.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_ADD_History,0,MULTIMASTER_ADD_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_ADD_Keyspecs,0,NULL,2),.args=MULTIMASTER_ADD_Args},
+{MAKE_CMD("clearstate","Frees the multi-master states that a node and its replicas keep while multi-master is off.","O(1) if the large tables go to the lazy free thread (lazyfree-lazy-server-del), else O(N) where N is the number of list elements and logs of partial writes.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_CLEARSTATE_History,0,MULTIMASTER_CLEARSTATE_Tips,0,multimasterCommand,2,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_CLEARSTATE_Keyspecs,0,NULL,0)},
 {MAKE_CMD("forget","Removes an origin that is not a node of the multi-master mesh any more, on all nodes of the mesh.","O(N) where N is the number of origins and link-state records.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_FORGET_History,0,MULTIMASTER_FORGET_Tips,0,multimasterCommand,3,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_FORGET_Keyspecs,0,NULL,1),.args=MULTIMASTER_FORGET_Args},
 {MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_HELP_History,0,MULTIMASTER_HELP_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_HELP_Keyspecs,0,NULL,0)},
 {MAKE_CMD("keyinfo","Returns the clock, the origin and the tombstone state of a key of a multi-master node.","O(1). For a list O(N) where N is the number of elements and removed elements with their own clock.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_KEYINFO_History,0,MULTIMASTER_KEYINFO_Tips,1,multimasterCommand,-3,CMD_READONLY,ACL_CATEGORY_KEYSPACE|ACL_CATEGORY_READ|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_KEYINFO_Keyspecs,1,NULL,2),.args=MULTIMASTER_KEYINFO_Args},

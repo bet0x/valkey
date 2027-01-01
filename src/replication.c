@@ -24372,10 +24372,13 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
-            if (!(server.active_replica && server.multi_master)) {
+            if (!(server.active_replica && server.multi_master) || (c->id == CLIENT_ID_AOF && mm_kept_aof)) {
                 mmListClear(server.lazyfree_lazy_user_flush);
                 mmListKeptCleared(1);
             }
+            j += 2;
+        } else if (!strcasecmp(item, "OPSCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
+            if (!(server.active_replica && server.multi_master) || (c->id == CLIENT_ID_AOF && mm_kept_aof)) mmOpsClear(server.lazyfree_lazy_user_flush);
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             if (c->id == CLIENT_ID_AOF && !replicationFollowsPrimaryFrames())
@@ -52609,6 +52612,32 @@ void replicationMMKeptSwapped(int id1, int id2) {
     mmOpsKeptFlushed(id2, 1);
 }
 
+/* MULTIMASTER CLEARSTATE: free the states that this node keeps while multi-master is off. Its replicas and its AOF do the
+ * same (MVCCSTATE LISTCLEAR ALL OPSCLEAR ALL). Until multi-master is on again, no list gets a state for data of unknown
+ * origin (mmListKeptCleared()), so the memory does not grow again. */
+static void mmClearStateCommand(client *c) {
+    if (server.active_replica && server.multi_master_config) {
+        addReplyError(c, "MULTIMASTER CLEARSTATE is valid only while multi-master is off. This node needs its states.");
+        return;
+    }
+    if (server.primary_host) {
+        addReplyError(c, "MULTIMASTER CLEARSTATE is not valid on a replica. Run it on the primary, and its replicas do the same.");
+        return;
+    }
+    unsigned long lists = mmListStateCount(), logs = mmOpsKeyCount(), marks = mmOpsGcMarkCount();
+    mmListClear(server.lazyfree_lazy_server_del);
+    mmListKeptCleared(1);
+    mmOpsClear(server.lazyfree_lazy_server_del);
+    if (mm_marks_merged.wait) dictRelease(mm_marks_merged.wait);
+    mm_marks_merged.wait = NULL;
+    robj *argv[5] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3),
+                     createStringObject("OPSCLEAR", 8), createStringObject("ALL", 3)};
+    alsoPropagate(-1, argv, 5, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    for (int i = 0; i < 5; i++) decrRefCount(argv[i]);
+    serverLog(LL_NOTICE, "MULTIMASTER CLEARSTATE: the kept states of %lu lists, %lu logs of partial writes and %lu GC marks go.", lists, logs, marks);
+    addReply(c, shared.ok);
+}
+
 /* Multi-master gets active on this node again (CONFIG SET multi-master yes, or a promotion with multi-master-peers or
  * in cluster mode). The forward links of peers that are connected got refusals of their multi-master REPLCONF options
  * while it was not active, and each link keeps some of them until its next link (upstreamRuntimeRefusalInactive()).
@@ -57288,6 +57317,10 @@ void multimasterCommand(client *c) {
             "    the clocks of its value, TTL, reset and flush, and if it is a tombstone. With an element (a hash field, a set",
             "    or sorted set member, a stream ID; for a path hash a path and a field), also the clock and the origin of the",
             "    element. It changes nothing.",
+            "CLEARSTATE",
+            "    Free the states of the lists and of the partial writes that this node keeps while multi-master is off, also on",
+            "    its replicas. Refused while multi-master is on. After it, a merge can lose list elements and count partial",
+            "    writes two times.",
             "PEERS",
             "    Return the peer links (host, port, state, offset, replay counters, lag, sync state) and the origins",
             "    (id, direct, clock, cover, age, digest, retiring) of this node, with the values of INFO multimaster.",
@@ -57335,6 +57368,10 @@ void multimasterCommand(client *c) {
             addReplySubcommandSyntaxError(c);
         else
             mmKeyInfoCommand(c);
+        return;
+    }
+    if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "clearstate")) {
+        mmClearStateCommand(c);
         return;
     }
     if (server.cluster_enabled) {

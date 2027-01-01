@@ -240,11 +240,52 @@ start_server {overrides {save {}}} {
         $N config set multi-master yes
         assert_equal OK [$N debug mm-digest-check]
         assert_equal 0 [status $N mm_states_kept]
+        $N incr mmk:again
         $N config set multi-master no
         assert_equal 1 [status $N mm_states_kept]
         $N flushall
-        assert_equal 0 [status $N mm_list_keys]
+        assert_equal {0 0} [list [status $N mm_states_kept] [status $N mm_list_keys]]
         $N config set multi-master yes
         assert_equal OK [$N debug mm-digest-check]
     }
 }}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes appendonly yes aof-use-rdb-preamble yes auto-aof-rewrite-percentage 0}} {
+start_server {overrides {save {}}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    test {MM off: MULTIMASTER CLEARSTATE frees the kept states of the node, its plain replica and its AOF, and only while multi-master is off} {
+        assert_error {ERR unknown command 'multimaster'*} {$R multimaster clearstate}
+        $R replicaof [srv -1 host] [srv -1 port]
+        mmk_wait_link $R
+        for {set i 0} {$i < 100} {incr i} {
+            $N rpush mmk:l$i a b c
+            $N incrby mmk:c$i 5
+        }
+        assert_error {*only while multi-master is off*} {$N multimaster clearstate}
+        $N config set multi-master no
+        wait_for_ofs_sync $N $R
+        foreach r [list $N $R] {
+            assert_equal {1 100 100} [list [status $r mm_states_kept] [status $r mm_list_keys] [status $r mm_ops_keys]]
+        }
+        assert_error {*not valid on a replica*} {$R multimaster clearstate}
+        assert_equal OK [$N multimaster clearstate]
+        $N rpush mmk:l0 d
+        $N incr mmk:c0
+        wait_for_ofs_sync $N $R
+        foreach r [list $N $R] {
+            foreach f {mm_states_kept mm_list_keys mm_list_ids mm_ops_keys mm_ops_gc_marks} {assert_equal 0 [status $r $f] $f}
+        }
+        $N config set multi-master yes
+        $N rpush mmk:new a
+        set digest [$N debug digest]
+        set states [status $N mm_list_keys]
+        $N debug loadaof
+        assert_equal $digest [$N debug digest]
+        assert_equal $states [status $N mm_list_keys]
+        assert_equal 0 [status $N mm_ops_keys]
+        assert_equal OK [$N debug mm-digest-check]
+        wait_for_condition 100 50 {[$R debug digest] eq $digest} else {fail "the replica has other data"}
+    }
+}
+}

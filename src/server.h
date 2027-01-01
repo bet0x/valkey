@@ -3732,10 +3732,12 @@ struct serverCommand {
  * client that is not the AOF load, the primary link, the payload of an RREPLAY frame or the import client of an atomic
  * slot migration. With active-replica and multi-master no (a runtime switch), the peer links keep their frames. An
  * MM_CMD_STATE command (MULTIMASTER KEYINFO) reads the multi-master state of the data, so it exists also on a plain
- * replica of a multi-master node, which has that state (replicationMMRules()). */
+ * replica of a multi-master node, which has that state (replicationMMRules()). An MM_CMD_KEPT command (MULTIMASTER
+ * CLEARSTATE) exists also while multi-master is off and the node keeps its states (server.mm_kept). */
 #define MM_CMD_USER 1
 #define MM_CMD_INTERNAL 2
 #define MM_CMD_STATE 3
+#define MM_CMD_KEPT 4
 
 struct serverError {
     long long count;

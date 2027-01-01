@@ -18,6 +18,7 @@
 #include "server.h"
 #include "cluster.h"
 #include "mm_list.h"
+#include "mm_ops.h"
 #include "mm_snapshot.h"
 
 #define MML_STEP (1ULL << 20)
@@ -4937,7 +4938,7 @@ char *mmListInfo(char *info) {
                         "mm_list_gc_state_resumes:%llu\r\n"
                         "mm_list_gc_big_states:%lu\r\n"
                         "mm_list_gc_lazy_frees:%llu\r\n",
-                        server.mm_kept, mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
+                        server.mm_kept && (mmListStateCount() || mmOpsKeyCount() || mmOpsGcMarkCount()), mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
                         mml.gc_removed, mml.merge_removed, mml.merge_joined, mml.gc_visited, mml.gc_step_max, mml.gc_state_resumes,
                         mml.gc_big ? listLength(mml.gc_big) : 0UL, mml.gc_lazy_frees);
 }

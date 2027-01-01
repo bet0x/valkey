@@ -1,0 +1,25 @@
+{
+    "CLEARSTATE": {
+        "summary": "Frees the multi-master states that a node and its replicas keep while multi-master is off.",
+        "complexity": "O(1) if the large tables go to the lazy free thread (lazyfree-lazy-server-del), else O(N) where N is the number of list elements and logs of partial writes.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 2,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "reply_schema": {
+            "const": "OK"
+        }
+    }
+}

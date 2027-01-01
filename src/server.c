@@ -3818,7 +3818,9 @@ static void markMultiMasterCommand(struct serverCommand *c) {
     if (c->subcommands && c->subcommands[0].proc == multimasterCommand) {
         c->mm_only = MM_CMD_USER;
         for (int j = 0; c->subcommands[j].declared_name; j++)
-            c->subcommands[j].mm_only = strcasecmp(c->subcommands[j].declared_name, "keyinfo") ? MM_CMD_USER : MM_CMD_STATE;
+            c->subcommands[j].mm_only = !strcasecmp(c->subcommands[j].declared_name, "keyinfo")      ? MM_CMD_STATE
+                                        : !strcasecmp(c->subcommands[j].declared_name, "clearstate") ? MM_CMD_KEPT
+                                                                                                     : MM_CMD_USER;
     }
 }
 
@@ -4930,6 +4932,7 @@ static int commandUnknownWithoutMM(client *c, struct serverCommand *cmd) {
     if (cmd == NULL || !cmd->mm_only || (server.active_replica && server.multi_master_config)) return 0;
     if (cmd->mm_only == MM_CMD_USER) return 1;
     if (cmd->mm_only == MM_CMD_STATE) return !replicationMMRules();
+    if (cmd->mm_only == MM_CMD_KEPT) return !server.mm_kept;
     return !server.active_replica && !(c->id == CLIENT_ID_AOF || c->flag.primary || server.rreplay_exec_depth > 0 ||
                                        (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)));
 }
