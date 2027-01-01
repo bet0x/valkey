@@ -585,6 +585,91 @@ start_server [list overrides $mme_overrides] {
 }
 }
 
+# The TTL of a key that an eviction or its last element write removed, and that a write makes again. The GC removes the
+# element entry of an existing key, so the TTL must not depend on the time of the GC.
+proc mme_ttls {r keys} {
+    lmap k $keys {list $k [$r pexpiretime $k]}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
+    replica-ignore-maxmemory no mvcc-tombstone-max-age 1}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM evict: a plain replica gives a key that comes back the TTL that its primary gives it, also when the GC ran before} {
+        set S [srv -1 client]
+        set R [srv 0 client]
+        $R replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "no link"}
+        set at [expr {[clock milliseconds] + 600000}]
+        set keys {t:h t:s t:z t:l}
+        foreach how {evict empty} {
+            $S hset t:h b 1
+            $S sadd t:s b
+            $S zadd t:z 1 b
+            $S rpush t:l b
+            foreach k $keys {$S pexpireat $k $at}
+            wait_for_condition 100 100 {[status $S mvcc_key_elems_entries] == 0} else {fail "the GC did not remove the entries"}
+            wait_for_ofs_sync $S $R
+            if {$how eq {evict}} {
+                mme_remove $S eviction
+            } else {
+                $S hdel t:h b
+                $S srem t:s b
+                $S zrem t:z b
+                $S lpop t:l
+            }
+            wait_for_condition 100 50 {[$R dbsize] == 0} else {fail "R has keys: [$R keys *]"}
+            $S hincrby t:h a 2
+            $S sadd t:s a
+            $S zincrby t:z 2 a
+            $S rpush t:l a
+            wait_for_ofs_sync $S $R
+            set want [lmap k $keys {list $k $at}]
+            assert_equal [list $how $want] [list $how [mme_ttls $S $keys]]
+            assert_equal [list $how $want] [list $how [mme_ttls $R $keys]]
+            $S del {*}$keys
+        }
+    }
+}
+}
+
+# P never had the keys: it takes them from S. Then S merges from P. The last TTL write is older than the GC cutoff of S,
+# the new partial write is not: S has the log of the key, and only the value has the TTL.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
+    replica-ignore-maxmemory no mvcc-tombstone-max-age 3}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM evict: a merge keeps the TTL of an evicted key that a partial write made again and whose element entry the GC removed} {
+        set S [srv -1 client]
+        set P [srv 0 client]
+        set at [expr {[clock milliseconds] + 600000}]
+        set keys {m:cnt m:str m:h m:z}
+        $S incr m:cnt
+        $S set m:str 1
+        $S hset m:h b 1
+        $S zadd m:z 1 b
+        foreach k $keys {$S pexpireat $k $at}
+        mme_remove $S eviction
+        after 4000
+        $S incr m:cnt
+        $S append m:str x
+        $S hincrby m:h a 2
+        $S zincrby m:z 2 a
+        wait_for_condition 100 20 {[status $S mvcc_key_elems_entries] == 0} else {fail "the GC did not remove the entries"}
+        $S debug mm-gc-pause 1
+        assert_equal 4 [status $S mm_ops_entries]
+        set want [lmap k $keys {list $k $at}]
+        assert_equal $want [mme_ttls $S $keys]
+        $P replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[$P dbsize] == 4 && [status $P mm_merge_in_progress] == 0} else {fail "P has [$P keys *]"}
+        assert_equal $want [mme_ttls $P $keys]
+        $P replicaof no one
+        $P set m:end 1
+        $S replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[$S exists m:end] && [status $S mm_merge_in_progress] == 0} else {fail "no merge"}
+        assert_equal $want [mme_ttls $S $keys]
+    }
+}
+}
+
 # The clocks of evicted keys use at most 5% of maxmemory. An older write of such a key that comes later does not make the
 # key again, neither with the old value nor with a part of it. P has a cut link during the writes, so A gets its older frames
 # after the clocks went. The state is the same after a restart of A and on a plain replica.

@@ -546,8 +546,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Because of dbUnshareStringValue, the val in de may change. */
         val = *ref;
         if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags, async);
-        if (server.active_replica && server.multi_master && objectGetExpire(val) != -1 && val->type != OBJ_STRING && !(flags & DB_FLAG_KEY_EXPIRED))
-            replicationMVCCKeyGoesWithTtl(db->id, key);
+        if (replicationMVCCHasKeyClocks() && objectGetExpire(val) != -1 && val->type != OBJ_STRING && !(flags & DB_FLAG_KEY_EXPIRED))
+            replicationMVCCKeyGoesWithTtl(db->id, key, objectGetExpire(val));
         if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL, (flags & DB_FLAG_KEY_EXPIRED) != 0);
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL, async);

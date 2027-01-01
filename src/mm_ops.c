@@ -6556,7 +6556,10 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
     int holds = mmoLogHolds(mk, sdslen(mk), k);
     size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), holds ? 1 : mmo.merge_floor));
     if (pos) mmoMarkRaiseGone(k, mk, pos);
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    long long when = dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1;
     mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
+    if (when != -1 && dbFind(db, objectGetVal(k->key)) == NULL) replicationMMUndoneKeyTtl(k->dbid, k->key, when);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
     mmoKey *m = dictGetVal(dictFind(mmo.merge, mk));

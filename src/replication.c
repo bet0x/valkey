@@ -4602,7 +4602,7 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
 static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi);
 static void mvccMergeNoteLoadedKey(int dbid, sds key, robj *val);
-static void mvccMergeNoteUndoneKey(int dbid, sds key);
+static void mvccMergeNoteUndoneKey(int dbid, sds key, long long expire, const rdbSaveInfo *rsi);
 static int mvccMergeUndone(sds mvcc_key);
 static void mvccMergeFreeLoadedKeys(void);
 static void mvccFreePeerKeyElems(void);
@@ -14725,8 +14725,9 @@ static void mmMergeHoldPeerOps(void) {
 static int mvccMergeLoadedKeySteps(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
     mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
     mvccMergeNoteLoadedKey(db->id, key, *valp);
+    long long peer_expire = *expire;
     if (!mvccMergePeerOps(db->id, key, valp, expire, rsi)) {
-        mvccMergeNoteUndoneKey(db->id, key);
+        mvccMergeNoteUndoneKey(db->id, key, peer_expire, rsi);
         return 0;
     }
     if (mvccMergeLoadedCollection(db, key, *valp, *expire, rsi)) return 0;
@@ -27038,14 +27039,26 @@ static void mvccMergeNoteLoadedKey(int dbid, sds key, robj *val) {
 /* Mark the loaded key (mvccMergeNoteLoadedKey()) whose peer value had only partial writes: the undo of the peer log left
  * no value (mvccMergePeerOps()), so the load compared nothing, and the peer has no base value of the key. Its element
  * entry still has the clocks and the TTL of the key. The step of the peer key clock merges them
- * (mvccMergePeerKeyClock()), and the runs of the log then make the value again. */
-static void mvccMergeNoteUndoneKey(int dbid, sds key) {
-    if (mvcc_merge_loaded == NULL) return;
+ * (mvccMergePeerKeyClock()), and the runs of the log then make the value again. If the GC of the peer removed the entry
+ * (the last TTL write is older than its cutoff), only the value had the TTL expire: make the entry with the key clock. */
+static void mvccMergeNoteUndoneKey(int dbid, sds key, long long expire, const rdbSaveInfo *rsi) {
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds mk = mvccComposeKey(dbid, &keyobj);
-    dictEntry *de = dictFind(mvcc_merge_loaded, mk);
+    dictEntry *de = mvcc_merge_loaded ? dictFind(mvcc_merge_loaded, mk) : NULL;
     if (de) dictSetVal(mvcc_merge_loaded, de, mvcc_merge_loaded);
+    mvccTieBuf buf;
+    uint64_t ts = expire != -1 ? rdbInfoMVCCKeyClock(rsi, mk) : 0;
+    const char *tb = ts ? rdbInfoMVCCKeyTieBreak(rsi, mk, &buf) : NULL;
+    mvccKeyElems *pe = ts ? mvccFindPeerKeyElems(rsi, mk) : NULL;
+    if (ts && !(pe && pe->key.ts == ts && mvccTieBreakEqual(pe->key.tie_break, tb))) {
+        if (mvcc_peer_elems == NULL) mvcc_peer_elems = dictCreate(&mvccKeyElemsDictType);
+        pe = mvccSyntheticKeyElems(ts, tb);
+        pe->expire = expire;
+        dictDelete(mvcc_peer_elems, mk);
+        dictAdd(mvcc_peer_elems, mk, pe);
+        return;
+    }
     sdsfree(mk);
 }
 
@@ -42265,10 +42278,21 @@ typedef struct mmExpirePending {
  * (mvccApplyKeyTTLRegister(), mvccKeyTTLRegisterMissing()). The GC removes the entry of an existing key when its key
  * clock is older than the cutoff; then make the entry again now, with the TTL of the key, so the TTL of the new key
  * does not depend on the time of the GC of each node. A write of the full key then changes the key clock, and the new
- * entry goes as before. */
-void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj) {
-    if (!server.active_replica || !server.multi_master || server.loading || dbid < 0) return;
+ * entry goes as before. A plain replica has the state of its primary, so it does the same when it applies the write or
+ * the DEL of an eviction. The DEL of an expire comes to it as a plain DEL too: when is the TTL of the key, and a key
+ * whose TTL ended gets no entry on a node with a primary. */
+void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj, long long when) {
+    if (server.loading || dbid < 0) return;
+    if (server.primary_host ? !replicationMVCCHasKeyClocks() || when <= commandTimeSnapshot() : !server.active_replica || !server.multi_master) return;
     if (mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
+}
+
+/* In a merge: the undo of the log of a key with the TTL when removed the key (mmoMergeTake()). If the GC removed its
+ * element entry, only the value had the TTL: make the entry again, so the run that makes the key gives it the TTL
+ * (replicationMMTtlWriteBefore()). A collection has it already (replicationMVCCKeyGoesWithTtl()). */
+void replicationMMUndoneKeyTtl(int dbid, robj *keyobj, long long when) {
+    if (mvccGetKeyElems(dbid, keyobj, 0) != NULL || mvccGetKeyClock(dbid, keyobj) == 0) return;
+    mvccGetKeyElems(dbid, keyobj, 1)->expire = when;
 }
 
 /* Return the TTL of the TTL register of a key that has no TTL (mvccApplyKeyTTLRegister()), or -1: a TTL write of another
