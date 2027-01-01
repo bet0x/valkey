@@ -6047,6 +6047,15 @@ int mmOpsHasOtherState(const char *mvcc_key, size_t len) {
     return k->npend != 0;
 }
 
+/* The same for the entries of the element elem. */
+int mmOpsHasOtherElemWrite(int dbid, robj *key, sds elem) {
+    mmoKey *k = mmoKeyGet(dbid, key, 0);
+    mmoEntry *newest = k ? mmoElemNewest(k, elem) : NULL;
+    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev)
+        if (!en->peer_had) return 1;
+    return 0;
+}
+
 /* The encoder of the log k: first it selects the entries whose target got no newer full write (e, n), then it encodes
  * them. pos: the next entry of the part. */
 typedef struct mmoEncoder {
@@ -6393,11 +6402,17 @@ int mmOpsMergeAll(sds mk, int local, int (*fn)(sds mk, uint64_t ts, const char *
     return 1;
 }
 
-/* The current merge found that the peer had each kept entry of the key mk and deleted the key: note it in the entries. They
- * go back into the log at the end of the merge, and the key goes later if no other entry came (mmOpsHasOtherState()). */
-void mmOpsMergePeerHad(sds mk) {
+/* The current merge found that the peer had each kept entry of the key mk, or of its element elem, and deleted the key or the
+ * element: note it in the entries. They go back into the log at the end of the merge, and the key goes later if no other entry
+ * came (mmOpsHasOtherState()). */
+void mmOpsMergePeerHad(sds mk, sds elem) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
     mmoKey *k = de ? dictGetVal(de) : NULL;
+    if (elem) {
+        mmoEntry *newest = k ? mmoElemNewest(k, elem) : NULL;
+        for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev) en->peer_had = 1;
+        return;
+    }
     for (size_t i = 0; k && i < k->n; i++) mmoAt(k, i)->peer_had = 1;
 }
 

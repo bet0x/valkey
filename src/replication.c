@@ -27590,7 +27590,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (lost) peer_wins = lost < 0;
         }
         if (!peer_wins && exact && le_de == NULL && lc->ts) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
-        if (!peer_wins && ages && peer_ages && (complete || mvccHasElement(local, name))) mvccAgesJoinSkip(pe, name, !complete && !mvccHasElement(peer, name));
+        if (!peer_wins && (ages || exact) && peer_ages && (complete || mvccHasElement(local, name))) mvccAgesJoinSkip(pe, name, !complete && !mvccHasElement(peer, name));
         if (!peer_wins) continue;
         if (partial_mk && !mvccElementEqual(peer, local, name)) taken = 1;
         if (complete) {
@@ -49935,18 +49935,22 @@ static int mmAwayOpsHad(const mmAwaySide *side, sds mk) {
 }
 
 /* Return 1 if a log of the key mk on the node that has it had a partial write of the element name that the side did not
- * have. */
-static int mmAwayOpOpen(const mmAwaySide *side, sds mk, sds name) {
+ * have. *newest gets the clock of the newest one in the log, if it is newer. */
+static int mmAwayOpOpen(const mmAwaySide *side, sds mk, sds name, uint64_t *newest) {
     const char *tie_break;
     uint64_t ts = mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break);
     if (ts && !mmAwayHad(side, mk, ts, tie_break, NULL)) return 1;
+    if (ts > *newest) *newest = ts;
     return mmAwayIsIn(side) && mmAwayOpNoted(mk, name);
 }
 
 /* Return 1 if the side had each write of the element name of the key mk, which the other node has with the entry e
  * (NULL: none) and the element clock own (NULL: none, then the clock of the element is reset or older). *clock gets the
- * clock that shows it. A partial write is in no element clock. With one that the side did not have, or can lack, *open is
- * 1 and the element stays. ops 0: the type of the key has no partial writes. */
+ * clock that shows it, or the clock of the newest partial write that the side had too: the removal keeps an element with a newer
+ * write (mmAwayElemsRemove()). A partial write is in no element clock. With one that the side did not have, or can lack, *open is
+ * 1 and the element stays. The slot of an element in the record of e has the clock of its last write. An older write is in the
+ * value only if that write is a partial write, so the side needs all writes only up to the last partial write of the key. ops 0:
+ * the type of the key has no partial writes. */
 static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *own, const mvccClock *reset, int ops, uint64_t *clock, int *open) {
     const mvccClock *c = own ? own : reset;
     char buf[CONFIG_RUN_ID_SIZE + 3];
@@ -49967,10 +49971,15 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
     uint64_t slot = mvccAgesSlotOf(e, name);
     had = mmAwayHadUpTo(side, mvccAgesValid(e) ? e->ages->ops : mmAwayOpsOf(side, mk));
     if (had && slot) {
-        had = mvccAgesSlotClock(e->ages, slot, &age, buf) && mmAwayAgeHad(side, mk, &age);
+        had = mvccAgesSlotClock(e->ages, slot, &age, buf);
+        if (had) {
+            uint64_t last = e->ages->optop > e->ages->ops ? e->ages->optop : e->ages->ops;
+            side = mmAwaySideAt(side, mk, age.ts);
+            had = mmAwayHadUpTo(side, age.ts < last ? age.ts : last) && mmAwayHad(side, mk, age.ts, age.tie_break, NULL);
+        }
         if (had && age.ts > *clock) *clock = age.ts;
     }
-    if (had) had = !mmAwayOpOpen(side, mk, name);
+    if (had) had = !mmAwayOpOpen(side, mk, name, clock);
     *open = !had;
     return had;
 }
@@ -50601,6 +50610,7 @@ static void mmAwayElemFound(mmAwayKey **kp, sds mk, sds name, uint64_t clock) {
     }
     k->names[k->n] = sdsdup(name);
     k->clocks[k->n++] = clock;
+    mmOpsMergePeerHad(mk, name);
 }
 
 static void mmAwayElemsFoundEnd(mmAwayKey *k) {
@@ -50653,11 +50663,13 @@ static robj *mmAwayValueOf(sds mk) {
     return o;
 }
 
-/* Return 1 if the element name of a local hash or sorted set has a partial write that is newer than ts, in the log of the
- * key or in the record of its entry e. */
-static int mmAwayOpAfter(int dbid, robj *keyobj, const mvccKeyElems *e, sds name, uint64_t ts) {
+/* Return 1 if the element name of the local hash or sorted set mk has a partial write that is newer than ts, in the log of the
+ * key or in the record of its entry e, or a late one in the log that came after the merge, of any clock. The record rounds the clock of a write up to the next ms. So a clock there that is less
+ * than 1 ms above ts is the write ts itself, if no write that came after the merge left the log (replicationMMAwayWritten()). */
+static int mmAwayOpAfter(int dbid, robj *keyobj, sds mk, const mvccKeyElems *e, sds name, uint64_t ts) {
     const char *tie_break;
-    return mmOpsNewestWrite(dbid, keyobj, name, &tie_break) > ts || mvccAgesNewer(e, name, ts);
+    int written = mm_away_job.written && dictFind(mm_away_job.written, mk);
+    return mmOpsNewestWrite(dbid, keyobj, name, &tie_break) > ts || mmOpsHasOtherElemWrite(dbid, keyobj, name) || mvccAgesNewer(e, name, written ? ts : ts + 999);
 }
 
 /* Note the elements of the local key k->mk that the peer deleted, in k: with side, those that the peer had
@@ -50700,7 +50712,7 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
                     gone = age.ts <= k->clock;
                     clock = age.ts;
                 }
-                if (gone && ops) gone = !mmAwayOpAfter(dbid, keyobj, e, dictGetKey(de), k->clock);
+                if (gone && ops) gone = !mmAwayOpAfter(dbid, keyobj, k->mk, e, dictGetKey(de), k->clock);
             }
             if (gone) mmAwayElemFound(&k, k->mk, dictGetKey(de), clock);
         }
@@ -50747,7 +50759,7 @@ static void mmAwayBareFound(const rdbSaveInfo *rsi, sds mk, robj *o, int skip, u
     k->clock = mm_away.out.limit;
     k->bare = 1;
     if (full) {
-        mmOpsMergePeerHad(mk);
+        mmOpsMergePeerHad(mk, NULL);
         (*found)++;
     } else {
         mmMergeHoldAdd(mk, sdslen(mk), MM_MERGE_HOLD_WRITES);
@@ -50920,7 +50932,7 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
             }
             parts++;
         } else {
-            mmOpsMergePeerHad(mk);
+            mmOpsMergePeerHad(mk, NULL);
             found++;
         }
         mmAwayFoundAdd(k);
@@ -51043,7 +51055,7 @@ static int mmAwayElemsRemove(mmAwayKey *k) {
             char buf[CONFIG_RUN_ID_SIZE + 3];
             uint64_t clock = ce ? ((mvccClock *)dictGetVal(ce))->ts : reset;
             if (clock > k->clocks[i] && ce == NULL && mvccAgesGet(e, k->names[i], &age, buf)) clock = age.ts;
-            if (unknown || clock > k->clocks[i] || (ops && mmAwayOpAfter(dbid, keyobj, e, k->names[i], k->clocks[i])) || !mvccHasElement(o, k->names[i])) continue;
+            if (unknown || clock > k->clocks[i] || (ops && mmAwayOpAfter(dbid, keyobj, k->mk, e, k->names[i], k->clocks[i])) || !mvccHasElement(o, k->names[i])) continue;
             if (type == OBJ_PATH_HASH)
                 paths[removed] = sdsdup(k->names[i]);
             else

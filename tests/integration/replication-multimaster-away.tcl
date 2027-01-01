@@ -4268,8 +4268,8 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
 
 # A lost own writes in a crash, and C is away, so A can lack own writes in the range from its last save to its start. A has each later
 # own write, so its own deletes after the start are proved as before: B, which was cut off until the GC removed the tombstones,
-# does not bring them back. In the first round A merges before B, in the second round B merges before A. Only the second round has
-# fields and members: in the first order they can come back (an open fault, older than this test). In the second
+# does not bring them back. In the first round A merges before B, in the second round B merges before A. The keys hash and zset have a
+# partial write, the keys plain and zplain have none: no write in the lost range can be in their elements. In the second
 # round A starts again cleanly between the writes and the deletes: the writes are not in the range also then, and a damaged line
 # in mm-node.local does not stop the start, as the save has the range too.
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
@@ -4295,13 +4295,13 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
             after 1200
             for {set i 0} {$i < 20} {incr i} {$A set own:$r:$i v}
             $A incrby own:$r:count 5
-            if {$r} {
-                $A hset hash:$r gone 1 stays 1
-                $A hincrby hash:$r gone 4
-                $A zadd zset:$r 1 gone 1 stays
-                $A zincrby zset:$r 4 gone
-            }
-            wait_for_condition 300 100 {[mma_equal [list $A $B]] && [mma_count $B own:$r:*] == 21 && [$B exists zset:1] == $r} else {fail "B did not get the keys of round $r"}
+            $A hset plain:$r gone 1 stays 1
+            $A zadd zplain:$r 1 gone 1 stays
+            $A hset hash:$r gone 1 stays 1
+            $A hincrby hash:$r gone 4
+            $A zadd zset:$r 1 gone 1 stays
+            $A zincrby zset:$r 4 gone
+            wait_for_condition 300 100 {[mma_equal [list $A $B]] && [mma_count $B own:$r:*] == 21 && [$B exists zset:$r]} else {fail "B did not get the keys of round $r"}
             if {$r} {
                 $A config rewrite
                 set file [lindex [$A config get dir] 1]/mm-node.local
@@ -4321,10 +4321,8 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
             after 1200
             mma_mark_link $net 0 1 cut
             $A del {*}[$A keys own:$r:*]
-            if {$r} {
-                $A hdel hash:1 gone
-                $A zrem zset:1 gone
-            }
+            foreach k {hash plain} {$A hdel $k:$r gone}
+            foreach k {zset zplain} {$A zrem $k:$r gone}
             mma_mark_pad [list $A $B]
             $B set last:$r v
             foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 2}
@@ -4341,8 +4339,65 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
             }
             after 3000
             foreach n [list $A $B] {
-                assert_equal [lindex {{0 {} {}} {0 {stays 1} {stays 1}}} $r] [list [mma_count $n own:$r:*] [$n hgetall hash:$r] [$n zrange zset:$r 0 -1 withscores]]
+                assert_equal {0 {stays 1} {stays 1} {stays 1} {stays 1}} [list [mma_count $n own:$r:*] {*}[lmap k {hash plain} {$n hgetall $k:$r}] {*}[lmap k {zset zplain} {$n zrange $k:$r 0 -1 withscores}]]
             }
+            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
+        }
+        foreach n [list $A $B] {$n debug mm-tombstone-check}
+    }
+}
+
+# No node crashed, and C is away. A deletes elements while B is cut off until the GC removed the tombstones, and A merges before B
+# (round 0) or B before A (round 1). C is away, so the logs of B still have the partial writes of the elements: these are not newer
+# writes, as A had them, and the element clocks of A in the merge are not writes of B. So the elements go. A partial write
+# that B got while it was cut off stays, without the value that A deleted.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: an element with partial writes that a node deleted while two nodes were away does not come back" {
+        lassign $nodes A B C
+        $A set first v
+        mma_wait_settled $nodes
+        foreach i {0 1} {mma_mark_link $net $i 2 cut}
+        $A replicaof remove {*}[mm_net_addr $net 2]
+        foreach r {0 1} {
+            after 1200
+            $A incrby full:$r 5
+            foreach k {gone kept} {
+                $A hset hash:$k:$r e 1 stays 1
+                $A hincrby hash:$k:$r e 4
+                $A zadd zset:$k:$r 1 e 1 stays
+                $A zincrby zset:$k:$r 4 e
+            }
+            wait_for_condition 300 100 {[mma_equal [list $A $B]] && [$B exists zset:kept:$r]} else {fail "B did not get the keys of round $r"}
+            after 1200
+            mma_mark_link $net 0 1 cut
+            $A del full:$r
+            foreach k {gone kept} {
+                $A hdel hash:$k:$r e
+                $A zrem zset:$k:$r e
+            }
+            mma_mark_pad [list $A $B]
+            $B hincrby hash:kept:$r e 1
+            $B zincrby zset:kept:$r 1 e
+            $B set last:$r v
+            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 2}
+            wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+            after 2500
+            set first [lindex {-2 -1} $r]
+            set before [count_log_message $first "MM merge: .*change"]
+            mm_net_control [lindex $net [expr {!$r}]] "heal [dict get [lindex $net $r] src]"
+            wait_for_condition 300 100 {[count_log_message $first "MM merge: .*change"] > $before} else {fail "no first merge in round $r"}
+            after 1000
+            mma_mark_link $net 0 1 heal
+            set want {0 {stays 1} {stays 1} {e 1 stays 1} {e 1 stays 1}}
+            for {set i 0} {$i < 300} {incr i} {
+                set got [lmap n [list $A $B] {
+                    list [$n exists full:$r] {*}[concat {*}[lmap k {gone kept} {list [lsort -stride 2 [$n hgetall hash:$k:$r]] [$n zrange zset:$k:$r 0 -1 withscores]}]]
+                }]
+                if {$got eq [list $want $want] && [mma_equal [list $A $B]] && [$A exists last:$r]} break
+                after 100
+            }
+            assert_equal [list $want $want] $got
+            assert {[mma_equal [list $A $B]]}
             foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
         }
         foreach n [list $A $B] {$n debug mm-tombstone-check}
