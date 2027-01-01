@@ -1631,6 +1631,46 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 }
 
+# A is on hold and has a plain replica. It merges from P after P merged from A: the key clocks are equal, but A keeps its own
+# value of the field, and P has the partial writes of C. The element clocks of P are not the clocks of the value of A. C merges
+# the data of A before it has the overwrites of A: it must take the field of A, and its own partial write applies on it.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    test "MM away: a hash field on hold does not hide the partial write of the node that merges it" {
+        lassign $nodes A P C
+        start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+            set R [srv 0 client]
+            $R replicaof [srv -3 host] [srv -3 port]
+            wait_for_condition 200 100 {[status $R master_link_status] eq {up}} else {fail "no sync of the plain replica"}
+            # A has few keys: without this its merge takes the key clocks of the peer as a whole.
+            $A debug mm-merge-per-key 1
+            mma_third_hold $nodes $net
+            # One more merge in each direction, P from A first.
+            mm_net_cut $net {1} {0} reject
+            foreach n [list $A $P] {
+                wait_for_condition 100 100 {[status $n master_link_status] eq {down}} else {fail "the link of A and P is up"}
+                $n debug change-repl-id
+            }
+            foreach {from to} {0 1 1 0} {
+                mm_net_control [lindex $net $from] "heal [dict get [lindex $net $to] src]"
+                wait_for_condition 300 100 {[status [lindex $nodes $to] master_link_status] eq {up}} else {fail "no merge of node $to from node $from"}
+            }
+            # The queue of A loses the frames of the overwrites, so C can get them only in a merge.
+            $A config set rreplay-pending-max-entries 10
+            for {set i 0} {$i < 60} {incr i} {$A set pada $i}
+            assert_equal {8 8} [list [$C get hs] [$C hget hh f]]
+            mm_net_control [lindex $net 0] "heal [dict get [lindex $net 2] src]"
+            wait_for_condition 300 100 {[status $C master_link_status] eq {up}} else {fail "C did not merge from A"}
+            assert_equal {105 105} [list [$C get hs] [$C hget hh f]]
+            mm_net_heal $net
+            wait_for_condition 600 100 {[lsort -unique [lmap n $nodes {list [$n get hs] [$n hget hh f]}]] eq {{105 105}} && [mma_equal $nodes]} else {
+                fail "a lost write: [lmap n $nodes {list [$n get hs] [$n hget hh f]}]"
+            }
+            wait_for_condition 100 100 {[$R get hs] == 105 && [$R hget hh f] == 105} else {fail "the plain replica has [$R get hs] [$R hget hh f]"}
+            foreach n $nodes {$n debug mm-tombstone-check}
+        }
+    }
+}
+
 # A evicted a key before, so a partial write that makes a key gives it a state with the clock of the write. That clock is a
 # write and no hold: it stays in the GC mark when the key gets another state (here from a second eviction).
 mma_mesh 2 {mm-divergence-repair no} {

@@ -15647,6 +15647,7 @@ typedef struct mvccKeyElems {
     uint64_t charged_at; /* The clock of these bytes (mvccKeyElemsSetKey()). */
     struct mvccAges *ages; /* Upper limits of the clocks of the elements whose clocks a forced GC removed (NULL: none). */
     int slim;              /* The entry is there only for ages: the GC cutoff passed its key clock (mvccAgesSlim()). */
+    int merged;            /* Entry of a peer in a merge: the key merged, and the node does not take the entry (mvccMergeEntryEnd()). */
     mvccElemsSent sent[3]; /* The elements that the AOF (MVCC_SENT_AOF), the target of a slot export (MVCC_SENT_EXPORT) and the plain replicas (MVCC_SENT_FEED) have. */
 } mvccKeyElems;
 
@@ -26337,7 +26338,9 @@ static mvccKeyElems *mvccMergeEntryStart(mvccMergeEntry *m, int dbid, robj *keyo
 }
 
 /* The merge of the key ends: note the key for the plain replicas if its element entry is not as before. An entry that the
- * merge made and did not change goes again, so this node has the same state as its plain replicas. */
+ * merge made and did not change goes again, so this node has the same state as its plain replicas. The entry of the peer
+ * then does not come in its place (mvccTakePeerKeyElems()): it tells about the value of the peer, and this node can have
+ * kept its own elements. */
 static void mvccMergeEntryEnd(mvccMergeEntry *m) {
     if (m->keyobj == NULL) return;
     sds mk = mvccLookupKey(m->dbid, m->keyobj);
@@ -26352,6 +26355,8 @@ static void mvccMergeEntryEnd(mvccMergeEntry *m) {
         mm_merged_notes = 0;
         mk = mvccComposeKey(m->dbid, m->keyobj);
         mvccKeyElemsDelete(mk, 1);
+        dictEntry *peer = mvcc_peer_elems ? dictFind(mvcc_peer_elems, mk) : NULL;
+        if (peer) ((mvccKeyElems *)dictGetVal(peer))->merged = 1;
         sdsfree(mk);
         mm_merged_notes = notes;
     }
@@ -26787,7 +26792,7 @@ static void mvccTakePeerKeyElems(const rdbSaveInfo *rsi) {
     dictIterator *di = dictGetSafeIterator(mvcc_peer_elems);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
-        if (!mvccRdbKeyElemsValid(dictGetKey(de), dictGetVal(de), 1)) continue;
+        if (((mvccKeyElems *)dictGetVal(de))->merged || !mvccRdbKeyElemsValid(dictGetKey(de), dictGetVal(de), 1)) continue;
         dictEntry *taken = dictUnlink(mvcc_peer_elems, dictGetKey(de));
         sds mvcc_key = dictGetKey(taken);
         mvccKeyElems *e = dictGetVal(taken);
