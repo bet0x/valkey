@@ -3098,6 +3098,14 @@ dict *mmListSnapTable(void) {
     return mml.states;
 }
 
+/* A number that changes with the list state of the composed key mk: 0 if it has none. */
+uint64_t mmListStateMark(const char *mk) {
+    dictEntry *de = mml.states ? dictFind(mml.states, mk) : NULL;
+    mmListState *st = de ? dictGetVal(de) : NULL;
+    if (st == NULL) return 0;
+    return ((st->dterm * 31 + st->eterm) * 31 + st->len) * 31 + (st->pending ? 2 : 0) + (st->evicted ? 1 : 0) + 4;
+}
+
 uint64_t mmListSnapTerm(void *state) {
     return ((mmListState *)state)->dterm;
 }

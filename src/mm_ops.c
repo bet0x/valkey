@@ -188,6 +188,8 @@ typedef struct mmoKey {
     uint8_t merge_peer;
     uint64_t local_base;
     uint8_t base_from; /* In a merge: local_base comes from mmOpsMergeBaseFrom(). */
+    uint8_t has_before; /* In a merge: before is mmoStateHash() before the merge. */
+    uint64_t before;
     hashtable *elems;
     mmoEntry **pend;
     size_t npend, cappend;
@@ -906,11 +908,26 @@ static mmoKey *mmoKeyNew(int dbid, const char *name, size_t len) {
     return k;
 }
 
+static sds mmo_merge_key = NULL; /* The merge undoes or applies the log of this key: mmoMergeNoteLog() decides about it. */
+
+/* Return 1 if the current change of the value of the key is the undo or the new run of its kept entries in a merge. */
+int mmOpsMergeRuns(int dbid, const char *name, size_t len) {
+    return mmo_merge_key && sdslen(mmo_merge_key) == len + sizeof(uint64_t) && mmoComposedDb(mmo_merge_key, sdslen(mmo_merge_key)) == dbid &&
+           memcmp(mmo_merge_key + sizeof(uint64_t), name, len) == 0;
+}
+
+/* mmSnapBefore() for the log of the composed key mk. A merge notes the key too, for the plain replicas, but not for the
+ * undo and the new run of the kept entries (mmo_merge_key): a log that is the same after them is no change. */
+static void mmoSnapLogBefore(const_sds mk) {
+    if (mm_merged_notes && !(mmo_merge_key && sdscmp(mmo_merge_key, mk) == 0)) replicationMMMergedNote(mk, sdslen(mk));
+    mmSnapBefore(MM_SNAP_OPS, mk);
+}
+
 /* Call this before each change of the log k: a forkless save needs its state of the start (mmSnapBefore()). */
 static void mmoSnapBefore(const mmoKey *k) {
     if (!mm_snap_active || k->key == NULL) return;
     sds mk = mmoComposeKeyObj(k->dbid, k->key);
-    mmSnapBefore(MM_SNAP_OPS, mk);
+    mmoSnapLogBefore(mk);
     sdsfree(mk);
 }
 
@@ -935,7 +952,7 @@ static mmoKey *mmoKeyGet(int dbid, robj *key, int create) {
 static void mmoKeyDrop(int dbid, robj *key, int lazy) {
     if (mmo.keys == NULL) return;
     sds mk = mmoComposeKeyObj(dbid, key);
-    mmSnapBefore(MM_SNAP_OPS, mk);
+    mmoSnapLogBefore(mk);
     dictEntry *de = dictFind(mmo.keys, mk);
     mmoKey *k = de ? dictGetVal(de) : NULL;
     if (k && k->busy) {
@@ -5761,7 +5778,7 @@ static void mmoDropLogs(list *victims, int lazy) {
     listRewind(victims, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mk = listNodeValue(ln);
-        mmSnapBefore(MM_SNAP_OPS, mk);
+        mmoSnapLogBefore(mk);
         dictEntry *de = dictUnlink(mmo.keys, mk);
         sdsfree(mk);
         if (de == NULL) continue;
@@ -6192,7 +6209,7 @@ int mmOpsRewindReplay(const char *mvcc_key, size_t len, const char *buf, size_t 
 void mmOpsDropState(const char *mvcc_key, size_t len) {
     if (mmo.keys == NULL) return;
     sds mk = sdsnewlen(mvcc_key, len);
-    mmSnapBefore(MM_SNAP_OPS, mk);
+    mmoSnapLogBefore(mk);
     dictDelete(mmo.keys, mk);
     sdsfree(mk);
 }
@@ -6499,6 +6516,30 @@ static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
     return noted;
 }
 
+/* A hash of all that the undo and the new run of the entries of the log k can change: the encoded log, the content and the
+ * TTL of the key (a value that has only kept entries goes with the undo, and its TTL too). Return 0 if it is not known: no
+ * content terms (mm_content.c), a type without them, or fields with a TTL, which the terms do not have. */
+static int mmoStateHash(const mmoKey *k, const_sds mk, uint64_t *h) {
+    if (!mmContentTermsValid() || mmContentInFrame()) return 0;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o && o->type != OBJ_STRING && o->type != OBJ_ZSET && (o->type != OBJ_HASH || hashTypeHasVolatileFields(o))) return 0;
+    sds enc = mmOpsEncodeState(mk, sdslen(mk));
+    uint64_t part[4] = {enc ? dictGenHashFunction(enc, sdslen(enc)) : 0, o ? (uint64_t)o->type + 1 : 0, o ? mmContentKeyTerm(k->dbid, objectGetVal(k->key), o) : 0,
+                        o ? (uint64_t)getExpire(db, k->key) : 0};
+    sdsfree(enc);
+    *h = dictGenHashFunction((char *)part, sizeof(part));
+    return 1;
+}
+
+/* The merge applied the kept entries m of the composed key mk: note the key for the plain replicas, but not if its log and its
+ * value are as before the merge. The other changes of the key have their own notes. */
+static void mmoMergeNoteLog(const mmoKey *m, const_sds mk) {
+    uint64_t now;
+    if (!mm_merged_notes || (m->has_before && mmoStateHash(m, mk, &now) && m->before == now)) return;
+    replicationMMMergedNote(mk, sdslen(mk));
+}
+
 /* Undo the entries of the log k (composed key mk) that are not older than the GC floor of the key at the start of the
  * merge (mmOpsKeyFloor()), so the value is its base value, and keep them for mmOpsMergeEnd(). The older entries are in
  * the value and leave the log: the GC mark of the key goes to the newest of them, as for the GC (the GC raises the
@@ -6506,17 +6547,27 @@ static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
  * than the floor of the key, so the floors of this merge do not change. The log is then empty. A forkless save gets the
  * log and the value of its start first. */
 static void mmoMergeTake(mmoKey *k, sds mk) {
+    int first = mm_merged_notes && (mmo.merge == NULL || dictFind(mmo.merge, mk) == NULL);
+    uint64_t before = 0;
+    first = first && mmoStateHash(k, mk, &before);
+    mmo_merge_key = mk;
     replicationMMMergeSaveKey(mk);
-    mmSnapBefore(MM_SNAP_OPS, mk);
+    mmoSnapLogBefore(mk);
     int holds = mmoLogHolds(mk, sdslen(mk), k);
     size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), holds ? 1 : mmo.merge_floor));
     if (pos) mmoMarkRaiseGone(k, mk, pos);
     mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
-    if (holds) ((mmoKey *)dictGetVal(dictFind(mmo.merge, mk)))->log_hold = k->log_hold;
+    mmoKey *m = dictGetVal(dictFind(mmo.merge, mk));
+    if (holds) m->log_hold = k->log_hold;
+    if (first) {
+        m->has_before = 1;
+        m->before = before;
+    }
     zfree(e);
     mmoKeyFreeEntriesInMerge(k);
+    mmo_merge_key = NULL;
 }
 
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor of the key (mmOpsKeyFloor()),
@@ -6988,7 +7039,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
     while ((de = dictNext(di)) != NULL) {
         mmoKey *m = dictGetVal(de);
         if (m->dbid < 0) continue;
-        replicationMMMergedNote(dictGetKey(de), sdslen(dictGetKey(de)));
+        mmo_merge_key = dictGetKey(de);
         mmoKey *k = mmoKeyGet(m->dbid, m->key, 1);
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
@@ -7059,6 +7110,8 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         if (mn) mmoSeqEnd(k, &seq, NULL, NULL);
         zfree(me);
         mmoKeyDropIfEmpty(k);
+        mmoMergeNoteLog(m, dictGetKey(de));
+        mmo_merge_key = NULL;
     }
     dictReleaseIterator(di);
     dictRelease(merge);
@@ -7713,7 +7766,7 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
     listNode *ln;
     listRewind(gc->victims, &li);
     while ((ln = listNext(&li)) != NULL) {
-        mmSnapBefore(MM_SNAP_OPS, listNodeValue(ln));
+        mmoSnapLogBefore(listNodeValue(ln));
         dictDelete(mmo.keys, listNodeValue(ln));
         sdsfree(listNodeValue(ln));
     }

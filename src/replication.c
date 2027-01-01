@@ -4543,6 +4543,9 @@ static void mvccMergeNoteChange(int dbid, robj *keyobj);
 static void mvccMergeNoteChangeOf(sds mvcc_key);
 static void mvccMergeNoteStateChange(int dbid, robj *keyobj, int removable);
 static void mmMergedNote(sds mvcc_key);
+static int mmMergedNoted(sds mvcc_key);
+static size_t mmMergedLimit(void);
+static void mvccMarkForFeeds(sds mvcc_key);
 static void mmMergedNoteName(int dbid, sds key);
 static client *replicationDualChannelOtherLink(client *replica);
 static sds mmFuncEncode(int with_code);
@@ -14126,7 +14129,7 @@ static void mvccMergeUnmarkKey(int dbid, robj *keyobj) {
 
 /* signalModifiedKey() in a merge (server.mm_merging > 0): the merge changed the value of the key. */
 void replicationMMMergeKeyChanged(serverDb *db, robj *keyobj) {
-    mmMergedNoteKey(db->id, keyobj);
+    if (!mmOpsMergeRuns(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)))) mmMergedNoteKey(db->id, keyobj);
     mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_VALUE);
 }
 
@@ -16958,9 +16961,10 @@ void replicationMMKeyExpiredHere(int dbid, robj *key) {
     if (dbid >= 0) mvccPartialDrop(dbid, key);
 }
 
-/* A PARTIAL item (mvccstateCommand()). own: from the AOF or the primary of this node, not from a slot import. The key can
- * exist here still (a replica gets the item before the DEL), not if the item is a part of the state of the key (after_key: it
- * is after a KEY item). Return 0 if the item is not valid. */
+/* A PARTIAL item (mvccstateCommand()). own: from the AOF or the primary of this node, not from a slot import, and not the
+ * item of a merged key: that record has the clock of the removed keys as its own item. The key can exist here still (a
+ * replica gets the item before the DEL), not if the item is a part of the state of the key (after_key: it is after a KEY
+ * item). Return 0 if the item is not valid. */
 static int mvccPartialApply(sds mvcc_key, uint64_t since, int own, int after_key) {
     if (own && since > mvcc_removed_clock) mvcc_removed_clock = since;
     if (sdslen(mvcc_key) == 0) return 1;
@@ -19938,7 +19942,6 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, in
 /* The GC mark of the key mk is now ts, and the record of the key does not have that partial write: it can be in each
  * element. */
 void replicationMMOpMark(sds mk, uint64_t ts) {
-    if (server.mm_merging > 0) mmMergedNote(mk);
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     mvccKeyElems *e = de ? dictGetVal(de) : NULL;
     if (!mvccAgesValid(e) || ts <= e->ages->ops) return;
@@ -21721,6 +21724,11 @@ static void mvccMarkIn(dict **set, sds mvcc_key) {
 static void mvccMarkComposed(sds mvcc_key) {
     if (mvcc_key == NULL) return;
     if (mm_merged_notes) mmMergedNote(mvcc_key);
+    mvccMarkForFeeds(mvcc_key);
+}
+
+/* mvccMarkComposed() for a key that the merge can leave as it is: the changes make the note for the plain replicas. */
+static void mvccMarkForFeeds(sds mvcc_key) {
     if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_dirty, mvcc_key);
     if (server.cluster_enabled && !server.loading && server.active_replica && server.multi_master &&
         clusterIsAnySlotExporting() && clusterIsSlotExporting(mvccComposedKeySlot(mvcc_key)))
@@ -22969,6 +22977,11 @@ static void mmMergedNote(sds mvcc_key) {
     if (mm_merged_set.bytes > mmMergedLimit()) mmMergedNoteOther("the merge changed too many keys");
 }
 
+/* Return 1 if the key is in the notes of the merge. */
+static int mmMergedNoted(sds mvcc_key) {
+    return mm_merged_set.keys && dictFind(mm_merged_set.keys, mvcc_key) != NULL;
+}
+
 static void mmMergedNoteName(int dbid, sds key) {
     if (!mm_merged_notes) return;
     robj keyobj;
@@ -23350,7 +23363,9 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
-            if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary, partial_at == j)) break;
+            sds mk = objectGetVal(c->argv[j + 1]);
+            int own = c->id == CLIENT_ID_AOF || (c->flag.primary && !(merged && sdslen(mk)));
+            if (!mvccPartialApply(mk, clk, own, partial_at == j)) break;
             j += 3;
         } else if (!strcasecmp(item, "HELD") && !server.debug_slot_migration_mm_no_applied && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 1) && getLongLongFromObject(c->argv[j + 3], &ts) == C_OK) {
@@ -25294,6 +25309,55 @@ static void mvccMergeWaitClock(mvccKeyElems *e, sds name, const mvccClock *c, ui
         mvccElemClockAdd(e, sdsdup(name), c->ts, c->tie_break);
 }
 
+/* The element entry of a key at the start of its merge, to find out if the merge changes it (mvccMergeEntryEnd()). */
+typedef struct mvccMergeEntry {
+    sds mk;     /* NULL: the merge notes no keys, or the key is already in the notes. */
+    sds before; /* The encoded entry. */
+    int made;   /* The key had no entry. */
+} mvccMergeEntry;
+
+/* The element entry of the key for its merge. A missing entry is made, and that is no change: a plain replica makes the
+ * same entry from the key clock. An entry that is too large for the stream makes a note at once, without the encoding. */
+static mvccKeyElems *mvccMergeEntryStart(mvccMergeEntry *m, int dbid, robj *keyobj) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    int notes = mm_merged_notes;
+    if (e == NULL) {
+        mm_merged_notes = 0;
+        e = mvccGetKeyElems(dbid, keyobj, 1);
+        mm_merged_notes = notes;
+        m->made = 1;
+    }
+    if (!notes) return e;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    if (e->charge > mmMergedLimit()) mmMergedNote(mk);
+    if (!mm_merged_notes || mmMergedNoted(mk)) {
+        sdsfree(mk);
+        return e;
+    }
+    m->mk = mk;
+    m->before = mvccEncodeKeyElems(mk, e);
+    return e;
+}
+
+/* The merge of the key ends: note the key for the plain replicas if its element entry is not as before. An entry that the
+ * merge made and did not change goes again, so this node has the same state as its plain replicas. */
+static void mvccMergeEntryEnd(mvccMergeEntry *m) {
+    if (m->mk == NULL) return;
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, m->mk) : NULL;
+    sds after = de ? mvccEncodeKeyElems(m->mk, dictGetVal(de)) : NULL;
+    int notes = mm_merged_notes;
+    if (after == NULL || m->before == NULL || sdscmp(after, m->before)) {
+        mmMergedNote(m->mk);
+    } else if (m->made && notes && !mmMergedNoted(m->mk)) {
+        mm_merged_notes = 0;
+        mvccKeyElemsDelete(m->mk, 1);
+        mm_merged_notes = notes;
+    }
+    sdsfree(after);
+    sdsfree(m->before);
+    sdsfree(m->mk);
+}
+
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
  * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
@@ -25337,7 +25401,8 @@ static void mvccMergeWaitClock(mvccKeyElems *e, sds name, const mvccClock *c, ui
  * of set members with add-wins leaves an element entry with the members that it saw.
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
-    mvccMarkKey(dbid, keyobj);
+    mvccMergeEntry entry = {0};
+    mvccMarkForFeeds(mvccLookupKey(dbid, keyobj));
     int both, floor = mvccMergeFloorCmp(dbid, keyobj, &both);
     if (both) mmOpsMergeBothLack();
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -25352,7 +25417,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     uint64_t base_ts = peer_ts == 0 && !valid && peer ? peer_flush : peer_ts;
     if (!valid && !(pe && pe->key.ts == base_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb))) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
     int local_deleted = local == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL;
-    mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+    mvccKeyElems *le = mvccMergeEntryStart(&entry, dbid, keyobj);
     uint64_t local_flush = mvccKeyFlushClock(dbid, keyobj), peer_deleted = peer == NULL && synthetic ? base_ts : 0;
     if (local_deleted && le->reset.ts > local_flush) local_flush = le->reset.ts;
     if (peer_deleted > peer_flush) peer_flush = peer_deleted;
@@ -25607,6 +25672,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, peer == NULL && (peer_since == 0 || pe->reset.ts > peer_since), pe, le, local != NULL, &local_last, &local_reset);
     zfree(local_reset.tie_break);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
+    mvccMergeEntryEnd(&entry);
 }
 
 /* At load time: keep a loaded hash, set or sorted set for an element merge, if the local node has the same type of key or element clocks for it,
@@ -25941,15 +26007,17 @@ int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *ti
  * If the peer key clock is older than the GC cutoff, and the merge changes only the list state of the key, not the
  * list and not its term in the digest, the change is state that the GC removes (mvccMergeNoteStateChange()). */
 static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_expire, const rdbSaveInfo *rsi) {
-    mvccMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
+    mvccMarkForFeeds(mvcc_key);
+    mvccMergeEntry entry = {0};
     sds peer_state = mvccFindPeerList(rsi, mvcc_key);
     uint64_t peer_ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
     mvccTieBuf peer_buf, local_buf;
     const char *peer_tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &peer_buf);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     robj *local = dbFind(db, objectGetVal(keyobj));
+    uint64_t list_before = mmListStateMark(mvcc_key);
     long long local_expire = local ? getExpire(db, keyobj) : -1;
     mvccClock lk = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, &local_buf)};
     mvccTtlSide ls, ps;
@@ -25971,12 +26039,14 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     }
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
-    mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+    mvccKeyElems *le = mvccMergeEntryStart(&entry, dbid, keyobj);
     le->type = OBJ_LIST;
     mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){peer_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
     mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb, &ls, &ps);
     mvccTtlSideFree(&ls);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
+    if (mmListStateMark(mvcc_key) != list_before) mmMergedNote(mvcc_key);
+    mvccMergeEntryEnd(&entry);
     sdsfree(mvcc_key);
 }
 

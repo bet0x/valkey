@@ -96,6 +96,7 @@ uint64_t mmListSetsGone(void);
 void mmListSetsGoneRaise(uint64_t ts);
 size_t mmListAwayElems(int dbid, struct serverObject *key, const mmListAway *away, char ***ids, uint64_t **clocks);
 size_t mmListAwayRemove(int dbid, struct serverObject *key, char **ids, uint64_t *clocks, size_t n);
+uint64_t mmListStateMark(const char *mk);
 int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break, const mmListAway *away);
 void mmListDropState(const char *mvcc_key, size_t len);
 unsigned long mmListStateCount(void);

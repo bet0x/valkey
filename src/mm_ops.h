@@ -126,6 +126,7 @@ int mmOpsMergeHasLog(sds mk);
 unsigned long mmOpsMergeEnd(uint64_t floor);
 void mmOpsMergeBaseFrom(sds mk, uint64_t floor);
 int mmOpsMergeHasBase(sds mk);
+int mmOpsMergeRuns(int dbid, const char *name, size_t len);
 void mmOpsMergeHeldMark(sds mk, uint64_t ts);
 void mmOpsDropHeldMark(sds mk, uint64_t ts);
 int mmOpsMergeGoneAfter(sds mk, uint64_t ts);

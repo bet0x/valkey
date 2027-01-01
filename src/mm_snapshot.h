@@ -101,9 +101,10 @@ extern int mm_merged_notes;
 void replicationMMMergedNote(const char *mvcc_key, size_t len);
 
 /* Call this before each change, insert or delete of the state of the composed key mk in a table, also if the change is in
- * place through a pointer. It saves the state of the start of the save. */
+ * place through a pointer. It saves the state of the start of the save. The logs of partial writes have their own rule for
+ * the notes of a merge (mmoSnapLogBefore() in mm_ops.c). */
 static inline void mmSnapBefore(int table, const_sds mk) {
-    if (mm_merged_notes) replicationMMMergedNote(mk, sdslen(mk));
+    if (mm_merged_notes && table != MM_SNAP_OPS) replicationMMMergedNote(mk, sdslen(mk));
     if (mm_snap_active) mmSnapTake(table, mk, sdslen(mk));
 }
 

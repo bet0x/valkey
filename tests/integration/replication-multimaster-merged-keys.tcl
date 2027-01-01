@@ -292,6 +292,54 @@ start_server {overrides {save {} appendonly yes appendfsync always repl-diskless
         assert_equal [expr {$feeds + 1}] [status $S mm_merged_feeds]
     }
 
+    # A merge undoes the partial writes of each key and applies them again, and it compares each list. Without a change, the plain
+    # replica does not get these keys again.
+    test "MM merged keys: a merge sends only the keys that it changed" {
+        after 1500
+        mk_merge $S $P $paddr {
+            $P incrby same:counter 2
+            $P append same:string x
+            $P rpush same:list a b
+            $P pfadd same:hll a b
+            $P hincrby same:hash f 1
+            $P zincrby same:zset 1 a
+        }
+        mk_equal $S $R
+        set full [mk_full]
+        # The GC takes the writes out of the logs, and the next merge gets that change. mk_merge writes one key itself.
+        foreach n [list $S $P] {
+            wait_for_condition 100 100 {[status $n mm_ops_entries] == 0} else {fail "[status $n mm_ops_entries] entries in the logs"}
+        }
+        mk_merge $S $P $paddr {}
+        mk_equal $S $R
+        after 1500
+        $S incrby own:counter 2
+        $S append own:string x
+        $S rpush own:list a b
+        $S pfadd own:hll a b
+        $S hincrby own:hash f 1
+        $S zincrby own:zset 1 a
+        set applied [status $R mm_merged_applied]
+        mk_merge $S $P $paddr {$P set one 1}
+        mk_equal $S $R
+        assert_equal $full [mk_full]
+        assert_equal [expr {$applied + 2}] [status $R mm_merged_applied]
+    }
+
+    # The undo of the only write of a key removes the key with its TTL, and the log and the value are the same after the merge.
+    test "MM merged keys: the replica has the TTL that a key has after the merge" {
+        after 1500
+        set full [mk_full]
+        $S zadd refilled 1 a
+        $S pexpire refilled 10000000
+        $S zrem refilled a
+        $S zincrby refilled 2 b
+        mk_merge $S $P $paddr {}
+        mk_equal $S $R
+        assert_equal [expr {[$S pttl refilled] > 0}] [expr {[$R pttl refilled] > 0}]
+        assert_equal $full [mk_full]
+    }
+
     test "MM merged keys: a merge above the limit, or a replica of an older version, gives a full sync" {
         after 1500
         set full [mk_full]
