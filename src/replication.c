@@ -308,6 +308,7 @@ static struct {
     unsigned long long merge_raises;
     unsigned long long link_raises;
     uint64_t run_floor;
+    uint64_t unlisted;
     unsigned long long relay_raises;
     unsigned long long relay_claims;
     unsigned long long relay_ignored;
@@ -678,7 +679,8 @@ static int mmProofOwnFrom(client *c, const char *value);
  * the key has each write that the other node has from other origins (up to mm_gaps.missed). peer_away: the mark +A of the peer.
  * marks, ends_all, ends, lacks, takes, peer_from: what the merge does to the mark of this node (mmAwayMarkPlan()).
  * known: the ranges do not count for a write without a known clock up to it (mm_unclocked). unclocked: a missing key
- * without a key clock, whose writes in the logs the side had, is a delete. peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
+ * without a key clock, whose writes in the logs the side had, is a delete. listed: the covers have the highest write of each
+ * origin (max), but the data up to unlisted can have a write that they do not show (mm_dcover.unlisted). peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
 typedef struct mmAwaySide {
     uint64_t limit;
     uint64_t all;
@@ -692,6 +694,8 @@ typedef struct mmAwaySide {
     int unclocked;
     int passed;
     int whole;
+    int listed;
+    uint64_t unlisted;
 } mmAwaySide;
 
 static struct {
@@ -4628,6 +4632,9 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
 static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name);
 static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *both);
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break);
+int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break);
+void mmOpsMergeOld(sds mk, int in, uint64_t floor, int *lacked, int *unsure);
+static uint64_t mvccMergeOpsFloor(sds mk);
 static int mmPartialMark(int in, sds mk, mmGcMarkOrigin *buf, const mmGcMarkOrigin **o);
 static void mvccBuildPeerMarks(const rdbSaveInfo *rsi);
 static void mvccLoadRdbGcMarks(const rdbSaveInfo *rsi);
@@ -9671,6 +9678,15 @@ typedef struct mmForgotten {
 
 static dict *mm_forgotten = NULL;
 
+/* The data of this node can have writes with a clock up to clock whose origin is not in the lists of this node (mmAwayNodeSelf()),
+ * or is there with a lower clock. So a merge takes no older write as one that this node never had
+ * (replicationMMOpNeverHad()). In the RDB and sent to the peers (mm-data-merged). Cluster mode: mmProof.base. */
+static void mmUnlistedRaise(uint64_t clock) {
+    if (clock > mm_dcover.unlisted) mm_dcover.unlisted = clock;
+}
+
+static uint64_t mmUnlistedOf(const rdbSaveInfo *rsi);
+
 static mmForgotten *mmForgottenGet(const char *origin, int create) {
     if (mm_forgotten == NULL) {
         if (!create) return NULL;
@@ -10005,6 +10021,7 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
 static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
     mmFrameClockMerged(rsi);
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
+    mmUnlistedRaise(mmUnlistedOf(rsi));
     if (skip && skip->mm_relay_boot == 0) skip->mm_relay_runs_left = 1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
     if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), 1, skip, 0, mmDataFirstRdb(rsi, rsi->mm_origin_id));
@@ -10074,6 +10091,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
 static void mmDataRunsMergeFailed(void) {
     if (server.active_replica && server.multi_master) mmFrameClockRaise(server.mvcc_clock);
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    mmUnlistedRaise(server.mvcc_clock);
     if (server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     mmDataRunsRaise(NULL, server.mvcc_clock, NULL);
     mmDataFirstEnd(NULL);
@@ -10938,11 +10956,11 @@ sds replicationMMDataClampedAux(void) {
     return out;
 }
 
-/* The mm-data-merged AUX value: "<run floor>|<origin>:<dmerged>,..." (mmDataRunsMerged()). NULL if not a standalone
- * multi-master node. */
+/* The mm-data-merged AUX value: "<run floor>+<unlisted>|<origin>:<dmerged>,..." (mmDataRunsMerged(), mmUnlistedRaise()).
+ * An older version reads the number before the +. NULL if not a standalone multi-master node. */
 sds replicationMMDataMergedAux(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_origin_progress == NULL) return NULL;
-    sds out = sdscatprintf(sdsempty(), "%llu|", (unsigned long long)mm_dcover.run_floor);
+    sds out = sdscatprintf(sdsempty(), "%llu+%llu|", (unsigned long long)mm_dcover.run_floor, (unsigned long long)mm_dcover.unlisted);
     size_t head = sdslen(out);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -10996,8 +11014,23 @@ static void mmDataMergedLoadList(const char *entries, int merged, int written) {
     if (parts) sdsfreesplitres(parts, count);
 }
 
-/* Take the merged clocks (mm-data-merged, mm-data-written) of the RDB of this node at startup. */
+/* The clock mm_dcover.unlisted of the node that made the RDB rsi: the clock of the RDB if it does not tell it (an older
+ * version), or if the number is not valid. */
+static uint64_t mmUnlistedOf(const rdbSaveInfo *rsi) {
+    sds value = rsi->mm_data_merged_aux;
+    const char *plus = value ? strpbrk(value, "+|") : NULL;
+    if (plus == NULL || *plus != '+') return rsi->mvcc_clock;
+    char *end;
+    errno = 0;
+    uint64_t clock = mmClockStrtoull(plus + 1, &end);
+    return *end == '|' && end > plus + 1 && errno == 0 ? clock : rsi->mvcc_clock;
+}
+
+/* Take the merged clocks (mm-data-merged, mm-data-written) of the RDB of this node at startup. An RDB of another origin ID (a
+ * copy) does not have the own writes of that node in the lists that this node takes. */
 static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
+    mm_dcover.unlisted = mmUnlistedOf(rsi);
+    if (rsi->mm_origin_id[0] != '\0' && strcasecmp(rsi->mm_origin_id, server.mm_origin_id)) mmUnlistedRaise(rsi->mvcc_clock);
     mm_dcover.run_floor = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -11183,8 +11216,11 @@ static void mmDataFromFloorResolve(void) {
  * runs start above each clock of the data (mm_dcover.run_floor). It can also lack frames of other origins that the
  * last process ACKed: the forward links move the data covers only with a fresh data-from clock (mm_dcover.lost_start).
  * A first start of a new origin ID (no data, no mm-node.local, no configured ID) has no earlier process, but a process
- * with another origin ID can have run at its address: lost_start is also set. */
+ * with another origin ID can have run at its address: lost_start is also set.
+ * The writes of an AOF after its base, and data without the ranges of a multi-master node, are not all in the lists
+ * (mmUnlistedRaise()). */
 static void mmDataFromStartup(void) {
+    if ((server.aof_enabled || !mm_gaps.loaded) && dbTotalServerKeyCount()) mmUnlistedRaise(server.mvcc_clock);
     if (!server.mm_loaded_shutdown_save && server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
@@ -11253,7 +11289,9 @@ static void mmOriginSetAtEnable(const char *id) {
  * (CONFIG SET dir), another ID in the mm-node.local of the new dir is retired as by CONFIG SET dir with multi-master
  * (mmOriginRetireMoved()). A later CONFIG SET multi-master yes only retires the old ID of the file. */
 void replicationMMEnableAtRuntime(void) {
-    mmGapsAddUpTo(server.mvcc_clock > (uint64_t)ustime() ? server.mvcc_clock : (uint64_t)ustime());
+    uint64_t now = server.mvcc_clock > (uint64_t)ustime() ? server.mvcc_clock : (uint64_t)ustime();
+    mmGapsAddUpTo(now);
+    if (dbTotalServerKeyCount()) mmUnlistedRaise(now);
     if (mm_origin_chosen) {
         mmOriginRetireOld();
         mmLinkStateRetire();
@@ -25451,13 +25489,16 @@ static void mvccMergeKeyFloors(sds mk, uint64_t *local, uint64_t *peer) {
  *   other side, no value has both: the floors decide, and *both is 1. The caller counts the loss (mmOpsMergeBothLack())
  *   if the floors give the value: a newer write of the full key loses nothing. The clock of a hold (mvccIsHoldEntry())
  *   is no write.
+ * - The old writes of the two sides: the GC marks, and the log entries below the floor of the merge (mmOpsMergeOld()). If it is
+ *   proved that one side had each old write of the other side, and that the other side lacks one of its writes, its value has
+ *   all of them, and it gives the value. Not for a key that can lack older writes on a side (mvccPartialGet()).
  * - The GC floors of the logs (mvccMergeKeyFloors()), if a side has a log of the key, or a GC mark that is newer than the
  *   floor of the other side. The side with the higher floor got all writes that are older than its floor, so its values
  *   hold the partial writes that the other side can miss (mmOpsMergeEnd()). A key without a log and such a mark (data
  *   from before multi-master was on) keeps the rules of the merge without clocks. */
 static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *both) {
     sds mk = mvccComposeKey(dbid, keyobj);
-    int log = mmOpsMergeHasLog(mk), cmp = 0, lacks[2] = {0, 0};
+    int log = mmOpsMergeHasLog(mk), cmp = 0, lacks[2] = {0, 0}, old[2], unsure[2];
     uint64_t own = mmOpsGcMark(mk, sdslen(mk));
     dictEntry *de = mvcc_peer_marks ? dictFind(mvcc_peer_marks, mk) : NULL;
     uint64_t mark = de ? *(uint64_t *)dictGetVal(de) : 0;
@@ -25467,14 +25508,19 @@ static int mvccMergeFloorCmp(int dbid, robj *keyobj, int *both) {
         cmp = (peer > local) - (peer < local);
     }
     for (int in = 0; in < 2; in++) {
+        mmOpsMergeOld(mk, in, mvccMergeOpsFloor(mk), &old[in], &unsure[in]);
         if ((in ? mark : own) == 0) continue;
         mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
         const mmGcMarkOrigin *o;
         int n = mmPartialMark(in, mk, buf, &o);
         for (int i = 0; i < n && !lacks[in]; i++) lacks[in] = !mvccIsHoldEntry(in, mk, &o[i]) && replicationMMOpNeverHad(mk, in, o[i].ts, o[i].origin) > 0;
+        for (int i = 0; i < n && !unsure[in]; i++) unsure[in] = !mvccIsHoldEntry(in, mk, &o[i]) && !replicationMMOpHad(mk, in, o[i].ts, o[i].origin);
     }
+    int partial = mvccPartialGet(mk) != 0 || mvccPeerPartialGet(mm_merge_rsi, mk) != 0;
     sdsfree(mk);
     *both = lacks[0] && lacks[1];
+    if (!partial && (lacks[1] || old[1]) && !unsure[0]) return 1;
+    if (!partial && (lacks[0] || old[0]) && !unsure[1]) return -1;
     return lacks[0] == lacks[1] ? cmp : (lacks[1] ? 1 : -1);
 }
 
@@ -46159,6 +46205,7 @@ static void mmSwitchPointFill(mmSwitchPoint *pt) {
             int aged = mmForgottenAged(f);
             if ((aged && (f->cover == 0 || (mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)) && !mmLinkOriginIsDead(dictGetKey(de))))) ||
                 (p && p->max_clock >= f->max_clock && p->dcover >= f->cover)) {
+                if (aged) mmUnlistedRaise(f->max_clock);
                 dictDelete(mm_forgotten, dictGetKey(de));
                 continue;
             }
@@ -46170,7 +46217,10 @@ static void mmSwitchPointFill(mmSwitchPoint *pt) {
             mmSwitchPointAdd(pt, &cap, dictGetKey(de), f->max_clock);
         }
         dictReleaseIterator(di);
-        if (naged > MM_FORGOTTEN_AGED_MAX) dictDelete(mm_forgotten, oldest);
+        if (naged > MM_FORGOTTEN_AGED_MAX) {
+            mmUnlistedRaise(((mmForgotten *)dictFetchValue(mm_forgotten, oldest))->max_clock);
+            dictDelete(mm_forgotten, oldest);
+        }
     }
 }
 
@@ -46569,6 +46619,7 @@ int replicationMMRdbAuxNeeded(void) {
 typedef struct mmRdbFilterCover {
     char origin[CONFIG_RUN_ID_SIZE];
     uint64_t cover;
+    uint64_t max;
 } mmRdbFilterCover;
 
 static struct mmRdbFilter {
@@ -47090,6 +47141,7 @@ typedef struct mmAwayNode {
     } *o;
     int n;
     uint64_t gc;
+    uint64_t unlisted;
     const char *own;
 } mmAwayNode;
 
@@ -47115,6 +47167,7 @@ static uint64_t mmAwayCover(const mmAwayNode *node, const char *origin) {
 
 static void mmAwayNodeSelf(mmAwayNode *node) {
     node->gc = mm_away.gc_own;
+    node->unlisted = mm_dcover.unlisted;
     node->own = server.mm_origin_id;
     mmAwayNote(node, server.mm_origin_id, mmDataCoverOwn(), server.mm_frame_clock);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
@@ -47204,6 +47257,7 @@ static int mmAwayNodePeer(mmAwayNode *node, const rdbSaveInfo *rsi) {
     if (rsi->mm_origin_id[0] == '\0' || rsi->mm_data_cover_aux == NULL || rsi->mm_cover_aux == NULL || rsi->mm_data_merged_aux == NULL)
         return 0;
     node->gc = mm_away.gc_peer;
+    node->unlisted = mmUnlistedOf(rsi);
     node->own = rsi->mm_origin_id;
     mmAwayNote(node, rsi->mm_origin_id, 0, mmRdbFrameClock(rsi));
     const sds values[] = {rsi->mm_data_cover_aux, rsi->mm_cover_aux, rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
@@ -47350,7 +47404,10 @@ static void mmAwaySideCovers(mmAwaySide *side, const mmAwayNode *lacks, const mm
     for (int i = 0; i < lacks->n; i++) {
         memcpy(side->covers[i].origin, lacks->o[i].id, CONFIG_RUN_ID_SIZE);
         side->covers[i].cover = lacks->o[i].cover;
+        side->covers[i].max = lacks->o[i].max;
     }
+    side->listed = 1;
+    side->unlisted = lacks->unlisted;
 }
 
 /* The load of a peer RDB for a merge starts: the GC cutoff of this node, before the cutoff of the RDB raises it. */
@@ -47803,17 +47860,36 @@ static int mmAwayMarkOpen(const mmAwaySide *side, sds mk, uint64_t after) {
     return 0;
 }
 
+/* The highest clock of a write of origin that the data of a side without a cover of the origin can have, for the key mk:
+ * the clock in the lists of the side, and the clock up to which the lists are not complete. UINT64_MAX if it is not known. */
+static uint64_t mmAwayOriginTop(const mmAwaySide *side, sds mk, const char *origin) {
+    if (!side->proof) {
+        uint64_t top = side->listed ? side->unlisted : UINT64_MAX;
+        for (int i = 0; i < side->n; i++)
+            if (!strncasecmp(side->covers[i].origin, origin, CONFIG_RUN_ID_SIZE) && side->covers[i].max > top) top = side->covers[i].max;
+        return top;
+    }
+    const mmProofOrigin *o = mmProofFind(side->proof, origin);
+    uint64_t top = side->proof->base, since = side->proof->since ? side->proof->since[mvccComposedKeySlot(mk)] : 0;
+    if (since > top) top = since;
+    if (o && o->max > top) top = o->max;
+    for (int i = 0; i < side->proof->n; i++)
+        if (side->proof->o[i].peer_base > top) top = side->proof->o[i].peer_base;
+    return top;
+}
+
 /* Did a side of the merge (in: this node, else the peer) have the partial write of the key mk with the clock (ts, tie_break)?
  * Return -1 if it had it, 1 if it is proved that its data does not have it: the write is newer than the known data cover of
- * its origin on that side, and the GC mark of the key there has no write of the origin that is as new. The mark shows a frame
- * that came after a lost one, which the cover does not. Return 0 if it is not known: no cover, or a fold. */
+ * its origin on that side, or without a cover than each write of the origin that the side can have (mmAwayOriginTop()), and the
+ * GC mark of the key there has no write of the origin that is as new. The mark shows a frame
+ * that came after a lost one, which the cover does not. Return 0 if it is not known, or a fold. */
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) {
     const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
     if (ts == 0 || tie_break == NULL || *tie_break == '~' || strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
     uint64_t cover = side->proof ? mmProofTop(mmProofFind(side->proof, tie_break)) : 0;
     for (int i = 0; i < side->n && !side->proof; i++)
         if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) cover = side->covers[i].cover;
-    if (cover == 0) return 0;
+    if (cover == 0 && ts <= mmAwayOriginTop(side, mk, tie_break)) return 0;
     if (ts <= cover) return -1;
     mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
     const mmGcMarkOrigin *o;
@@ -47821,6 +47897,24 @@ int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) 
     for (int i = 0; i < n; i++)
         if (o[i].ts >= ts && o[i].origin && !strncasecmp(o[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) return -1;
     return 1;
+}
+
+/* Return 1 if it is proved that a side of the merge (in: this node, else the peer) had the partial write of the key mk with the
+ * clock (ts, tie_break) and each older one of its origin: the data cover of the origin there reaches it, and it is not in a
+ * gap (a gap that starts at 0 is only the time before the data was complete). Cluster mode: the origin has one range. */
+int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break) {
+    const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
+    if (ts == 0 || tie_break == NULL || *tie_break == '~' || strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
+    if (side->proof) {
+        const mmProofOrigin *o = mmProofFind(side->proof, tie_break);
+        uint64_t since = side->proof->since ? side->proof->since[mvccComposedKeySlot(mk)] : 0;
+        return o && o->n == 1 && ts > o->r[0].lo && ts <= o->r[0].hi && ts > side->proof->floor && ts > since;
+    }
+    for (int i = 0; i < side->gaps.n; i++)
+        if (side->gaps.r[i].lo && ts >= side->gaps.r[i].lo && ts <= side->gaps.r[i].hi) return 0;
+    for (int i = 0; i < side->n; i++)
+        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) return ts <= side->covers[i].cover;
+    return 0;
 }
 
 /* The clock of the fold (MMFOLD, tie-break "~<origin>") that is the last write of the full value of a key, 0 if it is no fold. */

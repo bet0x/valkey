@@ -90,6 +90,7 @@ void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 int replicationMMAwayOpKept(sds mk, sds name);
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break);
+int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break);
 uint64_t replicationMMMergeOpsFloor(sds mk);
 uint64_t replicationMMFoldClock(int dbid, robj *keyobj);
 int replicationMMOpInOrder(int dbid, robj *keyobj, sds mk, int in, uint64_t ts);
@@ -186,6 +187,8 @@ typedef struct mmoKey {
     uint64_t abs_sum;
     uint8_t bar_stale;
     uint8_t merge_peer;
+    uint8_t peer_lacked; /* In a merge: this node never had an entry of the peer log below the merge floor. */
+    uint8_t peer_unsure; /* In a merge: it is not proved that this node had each such entry. */
     uint64_t local_base;
     uint8_t base_from; /* In a merge: local_base comes from mmOpsMergeBaseFrom(). */
     uint8_t has_before; /* In a merge: before is mmoStateHash() before the merge. */
@@ -6845,7 +6848,8 @@ void mmOpsMergeLate(void) {
  * GC mark of the key to the newest of them (mmo.merge_marks). Not at once: that mark can be newer than the local floor,
  * and the floors of the key for this merge (mmOpsKeyFloor()) must not change. The newest of the older entries that this node
  * never had are undone and kept too (mmOpsMergeLate()). A run of counter writes of one target
- * (at most MMO_MERGE_RUN_MAX) is undone as one sum. Return C_ERR if the log is not valid. */
+ * (at most MMO_MERGE_RUN_MAX) is undone as one sum. The older entries also tell if the value of the peer has writes that this
+ * node never had (mmOpsMergeOld()). Return C_ERR if the log is not valid. */
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len, uint64_t floor) {
     size_t n;
     mmoEntry **e = mmoDecodeEntries(state, state_len, &n, 1);
@@ -6853,6 +6857,12 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     size_t first = 0;
     while (first < n && e[first]->ts < floor) first++;
     sds mk = mmoComposeKey(dbid, name, len);
+    int lacked = 0, unsure = 0;
+    for (size_t i = 0; i < first; i++) {
+        if (replicationMMOpHad(mk, 1, e[i]->ts, e[i]->tb)) continue;
+        unsure = 1;
+        if (!lacked) lacked = replicationMMOpNeverHad(mk, 1, e[i]->ts, e[i]->tb) > 0;
+    }
     while (first && replicationMMOpNeverHad(mk, 1, e[first - 1]->ts, e[first - 1]->tb) > 0) first--;
     for (size_t i = 0; i < first; i++) {
         mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[i]->tb, e[i]->ts);
@@ -6878,9 +6888,32 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     decrRefCount(key);
     mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
     mmoMergeNotePeer(mk);
+    mmoKey *m = dictGetVal(dictFind(mmo.merge, mk));
+    m->peer_lacked = lacked;
+    m->peer_unsure = unsure;
     sdsfree(mk);
     zfree(e);
     return C_OK;
+}
+
+/* In a merge: the log entries of the key mk below floor, on the peer (in) or on this node. *lacked: the other side never had
+ * one of them, *unsure: it is not proved that it had each of them. */
+void mmOpsMergeOld(sds mk, int in, uint64_t floor, int *lacked, int *unsure) {
+    *lacked = *unsure = 0;
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    if (de == NULL) return;
+    mmoKey *m = dictGetVal(de);
+    if (in) {
+        *lacked = m->peer_lacked;
+        *unsure = m->peer_unsure;
+        return;
+    }
+    for (size_t i = 0; i < m->n && mmoAt(m, i)->ts < floor; i++) {
+        const mmoEntry *en = mmoAt(m, i);
+        if (!(en->flags & MMO_LOCAL_KEPT) || replicationMMOpHad(mk, 0, en->ts, en->tb)) continue;
+        *unsure = 1;
+        if (!*lacked) *lacked = replicationMMOpNeverHad(mk, 0, en->ts, en->tb) > 0;
+    }
 }
 
 /* In a merge: the peer RDB has a value, a key clock, a log or a GC mark of the key. Only then the peer floor applies to
