@@ -1248,6 +1248,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         assert_equal [expr {$marks + 1}] [count_log_message 0 [string trim $mark *]]
         assert_equal 1 [count_log_message 0 "The shutdown waits for the end of the AOF rewrite"]
         assert_lessthan $ms 9000
+        assert_equal 0 [count_log_message 0 "this node stops before an AOF rewrite"]
         exec kill -CONT [srv -1 pid]
     }
 
@@ -1258,8 +1259,12 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
             $B config set rdb-key-save-delay 5000000 shutdown-timeout $timeout
             mm_aof_stop_merge $A $B st:limit$opts
             wait_for_condition 50 20 {[status $B aof_rewrite_in_progress] == 1} else {fail "no AOF rewrite after the merge"}
+            set marks [count_log_message 0 [string trim $mark *]]
+            set warned [count_log_message 0 "this node stops before an AOF rewrite put the changes of the last merge on disk"]
             set ms [mm_aof_stop_start {*}$opts]
             assert_range $ms $low $high
+            assert_equal [expr {$warned + 1}] [count_log_message 0 "this node stops before an AOF rewrite put the changes of the last merge on disk"]
+            assert_equal $marks [count_log_message 0 [string trim $mark *]]
             assert_equal 0 [[srv 0 client] exists st:limit$opts]
             exec kill -CONT [srv -1 pid]
             wait_for_condition 400 50 {[[srv 0 client] exists st:limit$opts] == 1} else {fail "B did not get the key from its peer after the start"}

@@ -39900,13 +39900,21 @@ int replicationMMShutdownAofWaits(void) {
     if (mm_shutdown_aof_wait != 1) return 0;
     if (server.aof_state == AOF_ON && mm_merge_aof_wait) mmShutdownAofRewrite();
     if (mm_shutdown_aof_wait == 2) {
-        serverLog(LL_WARNING, "Multi-master: the AOF rewrite failed. The shutdown does not wait for the changes of the last merge: "
-                              "after the next start, this node gets them from its peers.");
+        serverLog(LL_WARNING, "Multi-master: the AOF rewrite failed. The shutdown does not wait for the changes of the last merge.");
         return 0;
     }
     if (server.aof_state == AOF_ON && mm_merge_aof_wait) return 1;
     mm_shutdown_aof_wait = 0;
     return 0;
+}
+
+/* The node stops now (finishShutdown()): warn if the changes of a merge are not in the AOF, because the grace period ended before
+ * the AOF rewrite, the rewrite failed, or the shutdown did not wait. The AOF then gets no mark of a clean shutdown
+ * (replicationMMAofShutdownMark()). */
+void replicationMMShutdownAofLog(void) {
+    if (server.aof_state != AOF_ON || mm_merge_aof_wait == 0) return;
+    serverLog(LL_WARNING, "Multi-master: this node stops before an AOF rewrite put the changes of the last merge on disk. "
+                          "They are not in the AOF: after the next start, this node gets them from its peers. If this occurs again, set a longer shutdown-timeout.");
 }
 
 /* The connections of a full sync from the primary whose read handler a merge session load holds

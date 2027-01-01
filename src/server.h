@@ -4279,6 +4279,7 @@ void replicationMMAofStopped(void);
 long long replicationMMMergeNotInAofSec(void);
 int replicationMMShutdownAofBegin(void);
 int replicationMMShutdownAofWaits(void);
+void replicationMMShutdownAofLog(void);
 void replicationMMQueueHeldLinks(void);
 int replicationMMLinkSlices(client *c);
 int replicationMMRelayHoldsInput(client *c);

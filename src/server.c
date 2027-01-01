@@ -5751,6 +5751,7 @@ int finishShutdown(void) {
                   num_replicas);
     }
     replicationMMClusterWriterShutdownLog();
+    replicationMMShutdownAofLog();
 
     if (safe && server.cluster_enabled && clusterNodeIsVotingPrimary(getMyClusterNode())) {
         if (force) {
