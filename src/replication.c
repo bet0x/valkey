@@ -50866,9 +50866,18 @@ static int mmProofLacks(const mmProof *f, uint64_t ts, const char *origin, int b
     return newer || o == NULL || o->n == 0;
 }
 
+/* The group of the nodes of a peer cluster (mmProofOrigin), never 0. */
+static uint64_t mmProofGroupOf(const mmPeerCluster *pc) {
+    uint64_t group = crc64(pc->seed_port, (unsigned char *)pc->seed_host, sdslen(pc->seed_host));
+    return group ? group : 1;
+}
+
 /* Bring the state of this node up to now before it is used: the own writes, the highest clock of each origin, the slots
  * and the keys that wait for their removal. After a change of the origin ID of this node, the writes with the old ID
- * count as writes of an unknown origin. */
+ * count as writes of an unknown origin.
+ * The group of a peer node comes from its link. A new primary of a peer cluster can send its first frames before the link of
+ * this node to it is up: its merge request in the queue then has its origin ID and its address. Without the group, its
+ * writes stop the proof of the deletes of the other nodes of its cluster (mmProofSideSet()). */
 static void mmProofSync(void) {
     if (strcasecmp(mm_proof.own, server.mm_origin_id)) {
         if (mm_proof.own[0] != '\0') {
@@ -50898,8 +50907,16 @@ static void mmProofSync(void) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         mmPeerCluster *pc = runtime->mm_cluster;
         if (pc == NULL || runtime->mm_writer || runtime->peer_origin_id == NULL) continue;
-        uint64_t group = crc64(pc->seed_port, (unsigned char *)pc->seed_host, sdslen(pc->seed_host));
-        mmProofGet(&mm_proof, runtime->peer_origin_id)->group = group ? group : 1;
+        mmProofGet(&mm_proof, runtime->peer_origin_id)->group = mmProofGroupOf(pc);
+    }
+    if (mm_repair_queue) {
+        listRewind(mm_repair_queue, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmRepairRequest *r = listNodeValue(ln);
+            valkeyUpstreamRuntime *runtime = mmClusterRuntimeAt(r->host, r->port);
+            if (r->origin == NULL || runtime == NULL || runtime->mm_writer || strlen(r->origin) != CONFIG_RUN_ID_SIZE) continue;
+            mmProofGet(&mm_proof, r->origin)->group = mmProofGroupOf(runtime->mm_cluster);
+        }
     }
     mmClusterOwnSlots(mm_proof.slots);
     mm_proof.away = mm_gaps.away;

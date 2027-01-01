@@ -1087,7 +1087,8 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
 
 # Cluster A: R0 R1 R2, R3 replicates R2. Cluster B: R4. Each slot of cluster A moves in another way while cluster B is away. Only the
 # table of a slot that moved one time proves the deletes. With a second move, a return to the first owner and a promotion
-# of the replica of the new owner, the keys stay. No write of a node is lost.
+# of the replica of the new owner, the keys stay. No write of a node is lost. After the outage, the new primary R3 first has only its
+# own link to R4: R4 gets its writes, and must know its cluster before the link of R4 to it is up.
 mm_start_clusters {{3 1} {1 0}} {tags {"repl external:skip cluster"}} {
     test "MM cluster away: after a second move, a return of the slot or a failover of the new owner no write is lost" {
         set all {0 1 2 3 4}
@@ -1127,7 +1128,12 @@ mm_start_clusters {{3 1} {1 0}} {tags {"repl external:skip cluster"}} {
         mmca_pad {0 1 3 4}
         mmca_gc {0 1 3}
         R 4 CONFIG SET mvcc-tombstone-max-age 2
-        mmca_heal {0 1 2 3} 4
+        mmca_heal {0 1} 4
+        foreach {name value} {primaryauth "" rreplay-pending-max-entries 0 mvcc-tombstone-max-age 86400} {R 3 CONFIG SET $name $value}
+        wait_for_condition 200 100 {[mmca_count {0 1} "{$once}old:*"] == 1 && [mmca_count 4 "{$once}old:*"] == 1} else {
+            fail "the deleted keys came back before R4 had a link to R3: [mmca_count {0 1} "{$once}old:*"] [mmca_count 4 "{$once}old:*"]"
+        }
+        mmca_heal {2 3} 4
         mmca_converged {0 1 3} 4
         foreach {tag -> ->} $paths writes {12 12 12 13} old {1 20 20 20} {
             foreach c {{0 1 3} 4} {
