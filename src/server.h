@@ -2160,6 +2160,7 @@ typedef struct rdbSaveInfo {
     sds mm_funcs_aux;                              /* mm-funcs AUX value: the clocks of the function libraries (T-117). */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
     sds mm_slot_proof_aux;                         /* mm-slot-proof AUX value (replicationMMSlotProofAux()). */
+    sds mm_slot_proof_moved_aux;                   /* mm-slot-proof-moved AUX value (replicationMMSlotProofMovedAux()). */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     sds mm_mesh_left_aux;                          /* mm-mesh-left AUX value: "*" or "<origin>:<drop-time>,...". */
     sds mm_dead_nodes_aux;                         /* mm-dead-nodes AUX value: "<node-id>:<clock>:<gc>,..." (cluster mode). */
@@ -4370,6 +4371,10 @@ sds replicationMMDataCoverInfo(sds info);
 sds replicationMMCoverAux(void);
 sds replicationMMClusterSyncedAux(void);
 sds replicationMMSlotProofAux(void);
+sds replicationMMSlotProofMovedAux(void);
+sds replicationMMSlotProofExport(list *slot_ranges);
+uint64_t replicationMMSlotProofLost(void);
+void replicationMMSlotProofTake(sds value, uint64_t lost);
 void replicationMMSlotGained(int slot);
 sds replicationMMMeshLeftAux(void);
 sds replicationMMDeadNodesAux(void);

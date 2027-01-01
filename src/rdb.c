@@ -1533,6 +1533,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_cluster_synced_aux = NULL;
     sdsfree(rsi->mm_slot_proof_aux);
     rsi->mm_slot_proof_aux = NULL;
+    sdsfree(rsi->mm_slot_proof_moved_aux);
+    rsi->mm_slot_proof_moved_aux = NULL;
     sdsfree(rsi->mm_mesh_left_aux);
     rsi->mm_mesh_left_aux = NULL;
     sdsfree(rsi->mm_dead_nodes_aux);
@@ -2025,6 +2027,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         if (proof) {
             int ret = rdbSaveAuxField(rdb, "mm-slot-proof", 13, proof, sdslen(proof));
             sdsfree(proof);
+            if (ret == -1) return -1;
+        }
+        sds moved = replicationMMSlotProofMovedAux();
+        if (moved) {
+            int ret = rdbSaveAuxField(rdb, "mm-slot-proof-moved", 19, moved, sdslen(moved));
+            sdsfree(moved);
             if (ret == -1) return -1;
         }
         sds left = replicationMMMeshLeftAux();
@@ -4764,6 +4772,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_slot_proof_aux);
             rsi->mm_slot_proof_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-slot-proof-moved")) {
+        if (rsi) {
+            sdsfree(rsi->mm_slot_proof_moved_aux);
+            rsi->mm_slot_proof_moved_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-mesh-left")) {
         if (rsi) {

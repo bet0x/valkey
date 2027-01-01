@@ -572,7 +572,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 2} {R $i CONFIG SET mm-remove-deleted-keys yes}
     }
 
-    test "MM cluster away: the keys of a slot that moved while a cluster was away stay, the other deleted keys go" {
+    test "MM cluster away: the keys of a slot that moved in the cluster that was away stay, the other deleted keys go" {
         lassign [mmca_tags 0 3] stay ta tb
         set three [list $stay $ta $tb]
         mmca_fill m $three $A $B {0 0 0} {3 3 3}
@@ -592,9 +592,9 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         mmca_heal {0 1 2} {3 4 5}
         mmca_converged $A $B
         foreach c [list $A $B] {
-            assert_equal {0 50 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
+            assert_equal {0 0 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
         }
-        assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+        assert_equal 100 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
     }
 
     test "MM cluster away: after a failover while a cluster was away no key is removed, and later deletes stay deleted" {
@@ -937,6 +937,85 @@ mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
         }
         assert_equal 0 [mmca_count $all *old:*]
         assert_equal 3 [mmca_count $all "{$moved}k"]
+    }
+}
+
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    set A {0 1}
+    set B {2 3}
+    lassign [mmca_tags 0 3] pad tag1 tag2
+    foreach i {0 1 2 3} {
+        R $i CONFIG SET repl-ping-replica-period 1
+        R $i CONFIG SET mm-hold-tombstones no
+        R $i CONFIG SET mm-divergence-repair no
+    }
+
+    # The own table of node 1 proves nothing for the slot that it got. The table of node 0 came with the slot, and a restart
+    # keeps it. The writes that only cluster B made are not in it.
+    test "MM cluster away: deleted keys stay deleted when their slot moved before the other cluster came back" {
+        for {set i 0} {$i < 20} {incr i} {R 0 SET "{$tag1}old:$i" v}
+        R 0 HSET "{$tag1}hash" a 1 b 1
+        R 0 RPUSH "{$tag1}list" a b
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed $A $B
+        mmca_cut $A $B
+        foreach k [R 0 KEYS *old:*] {R 0 DEL $k}
+        R 0 HDEL "{$tag1}hash" a
+        R 0 LREM "{$tag1}list" 0 a
+        R 2 SET "{$tag1}old:0" new
+        R 2 SET "{$tag1}own" v
+        R 2 HSET "{$tag1}hash" c 1
+        R 2 RPUSH "{$tag1}list" c
+        mmca_pad {0 1 2 3}
+        mmca_gc $A
+        foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        set slot [R 0 CLUSTER KEYSLOT "{$tag1}"]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {[R 1 CLUSTER COUNTKEYSINSLOT $slot] == 2 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {fail "the slot did not move"}
+        R 1 CONFIG SET primaryauth wrong
+        R 1 CONFIG SET requirepass ""
+        R 1 CONFIG REWRITE
+        restart_server -1 true false 1 save
+        R 1 CONFIG SET requirepass passa
+        wait_for_condition 100 100 {[string match "*cluster_state:ok*" [R 1 CLUSTER INFO]]} else {fail "cluster A is down"}
+        mmca_heal $A $B
+        mmca_converged $A $B
+        foreach i {1 2} {
+            assert_equal [list "{$tag1}old:0"] [R $i KEYS *old:*]
+            assert_equal new [R $i GET "{$tag1}old:0"]
+            assert_equal v [R $i GET "{$tag1}own"]
+            assert_equal {b c} [lsort [R $i HKEYS "{$tag1}hash"]]
+            assert_equal {b c} [lsort [R $i LRANGE "{$tag1}list" 0 -1]]
+        }
+    }
+
+    # Node 0 lost frames of node 2 and got later ones, and its merge from node 2 does not end before the slot moves. So node 0
+    # sends no table.
+    # Node 1 lost no frame, so it merges only after the digests are different.
+    test "MM cluster away: keys that the last owner of a slot never got stay" {
+        mmca_wait_claimed $A $B
+        mmca_cut $A $B
+        R 2 CONFIG SET rdb-key-save-delay 10000000
+        for {set i 0} {$i < 20} {incr i} {R 2 SET "{$tag2}lost:$i" v}
+        mmca_heal $A $B
+        wait_for_condition 200 100 {[R 2 SET "{$tag2}later" v] eq {OK} && [R 0 GET "{$tag2}later"] eq {v}} else {fail "no later frame reached node 0"}
+        set got [mmca_count 0 *lost:*]
+        assert_lessthan $got 20
+        mmca_cut $A $B
+        R 2 CONFIG SET rdb-key-save-delay 0
+        R 0 DEL "{$tag2}later"
+        mmca_pad {0 1 2 3}
+        mmca_gc $A
+        foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        set moves [s -1 mm_cluster_known_moves]
+        set slot [R 0 CLUSTER KEYSLOT "{$tag2}"]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {![catch {R 1 EXISTS "{$tag2}lost:0"}]} else {fail "the slot did not move"}
+        assert_equal $moves [s -1 mm_cluster_known_moves]
+        foreach i {0 1 2 3} {R $i CONFIG SET mm-divergence-repair yes}
+        mmca_heal $A $B
+        mmca_converged $A $B
+        assert_equal {20 20} [list [mmca_count $A *lost:*] [mmca_count $B *lost:*]]
     }
 }
 

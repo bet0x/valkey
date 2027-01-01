@@ -602,7 +602,9 @@ static void mmGapsRaised(const char *origin, uint64_t from, uint64_t to, const m
  * floor: a missing key with a clock up to it proves nothing (an eviction). base: the data up to it can have writes of an
  * origin that is not in the list. gc: the GC removed the tombstones below it in each slot. own_from: the own writes from
  * it on are all in the data, own_known: it is set. away: this node can have keys that a peer deleted (mmAwayMark()). off: mm-remove-deleted-keys no.
- * bases: the node has all_peer, all_from and all_own. */
+ * bases: the node has all_peer, all_from and all_own. moved: the node uses the tables of slots that moved (mm_proof_moved).
+ * at: only in such a table, the clock at which the last owner stopped its writes. done: only in such a table, the peer node
+ * and this node merged from each other after the move, so the table has no more use between them. */
 #define MM_PROOF_RANGES 8
 #define MM_PROOF_ORIGINS 64
 typedef struct mmProofOrigin {
@@ -622,6 +624,7 @@ typedef struct mmProofOrigin {
     uint64_t all_peer;
     uint64_t all_from;
     uint64_t all_own;
+    int done;
     int n;
     struct {
         uint64_t lo, hi;
@@ -639,6 +642,8 @@ typedef struct mmProof {
     int away;
     int off;
     int bases;
+    int moved;
+    uint64_t at;
     mmProofOrigin *o;
     int n;
     unsigned char slots[CLUSTER_SLOTS / 8];
@@ -646,16 +651,27 @@ typedef struct mmProof {
 } mmProof;
 
 static mmProof mm_proof;
+
+/* The proof tables that came with the slots of an atomic slot migration (replicationMMSlotProofExport()), one for each
+ * migration, at most MM_PROOF_MOVED_MAX. The own table of this node proves no write that is older than its slot (since). The data of the
+ * slot is the data of the last owner at the clock at of the table, so a key that is missing here and that the last owner had
+ * is a delete. slots: the slots that the table still counts for. mm_proof_lost: the last clock up to which this node lost
+ * keys (mmMissingUpTo()). */
+#define MM_PROOF_MOVED_MAX 16
+static mmProof **mm_proof_moved = NULL;
+static int mm_proof_moved_n = 0;
+static uint64_t mm_proof_lost = 0;
 static uint64_t mm_proof_start = 0;       /* The clock at the start of this process, or at the last mmProofReset(). */
 static uint64_t mm_proof_frames_from = 0; /* Each own write with a higher clock got a frame for each peer cluster, and no such frame was lost. */
 static uint64_t mmProofNow(void);
 static void mmProofOwnFramesLost(void);
 static void mmProofReset(void);
 static void mmProofGc(const uint64_t *slot_cutoffs, uint64_t age_cutoff, uint64_t cutoff);
-static void mmProofStartup(sds loaded, int clean);
+static void mmProofStartup(sds loaded, sds moved, int clean);
 static void mmProofCron(void);
 static void mmProofAwayStart(const rdbSaveInfo *rsi);
 static void mmProofFree(mmProof *f);
+static void mmProofMovedPrune(void);
 static sds mmProofInfo(sds info);
 static void mmProofMerged(const rdbSaveInfo *rsi, uint64_t clock);
 static void mmProofNoteMax(const char *origin, uint64_t max, uint64_t frame_at, uint64_t live);
@@ -683,7 +699,9 @@ static int mmProofOwnFrom(client *c, const char *value);
  * marks, ends_all, ends, lacks, takes, peer_from: what the merge does to the mark of this node (mmAwayMarkPlan()).
  * known: the ranges do not count for a write without a known clock up to it (mm_unclocked). unclocked: a missing key
  * without a key clock, whose writes in the logs the side had, is a delete. listed: the covers have the highest write of each
- * origin (max), but the data up to unlisted can have a write that they do not show (mm_dcover.unlisted). peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
+ * origin (max), but the data up to unlisted can have a write that they do not show (mm_dcover.unlisted). moved: the side of a
+ * table of moved slots (mm_proof_moved), 1 for this node and -1 for the peer, 0 for the sides in and out. missed: the other
+ * node missed deletes of the side (mmProofSideSet()). peer_unshown, peer_compared, peer_known: mmUnshownClock() and mm_unclocked of the peer. */
 typedef struct mmAwaySide {
     uint64_t limit;
     uint64_t all;
@@ -697,14 +715,18 @@ typedef struct mmAwaySide {
     int unclocked;
     int passed;
     int whole;
+    int missed;
     int listed;
     uint64_t unlisted;
+    int moved;
 } mmAwaySide;
 
 static struct {
     int started;
     int filtered;
     int peer_away;
+    mmAwaySide *moved;
+    int moved_n;
     int marks;
     int ends_all;
     mmAwayFrom ends;
@@ -14658,6 +14680,7 @@ static void mmAwayElemsFoundEnd(struct mmAwayKey *k);
 static void mmAwayElemsRefused(unsigned long n);
 static void mmAwayFeed(int dbid, robj **argv, int argc);
 static int mmAwayListHad(void *mk, int in, uint64_t ts, const char *origin);
+static uint64_t mmAwayLimit(int in);
 static void mmAwayListFound(void *mk, sds *ids, uint64_t *clocks, size_t n);
 static void mmAwayListRefused(void *mk, size_t n);
 static int mm_away_feed = 0;
@@ -22524,6 +22547,8 @@ static dictType mvccNameSetDictType = {
  *   APPLIED <value>: the progress values of the convergence check of slots that this node imports, in the format of
  *     the AUX field mm-slot-applied (only from the import stream of an atomic slot migration that this node announced
  *     with CAPA mm-applied, 008 C12)
+ *   PROOF <value>: which writes the data of the slots had on the source of an atomic slot migration
+ *     (replicationMMSlotProofExport()), only from the import stream of a source that got CAPA mm-proof
  *   PARTIAL <mvcc-key> <ts>: the key can lack the writes that are older than ts (mvccPartialGet()), after its KEY item.
  *     An empty key: the clock of the last remove without a delete on the node
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
@@ -24365,6 +24390,10 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "APPLIED") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    !server.debug_slot_migration_mm_no_applied) {
             if (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)) mmSlotAppliedImport(objectGetVal(c->argv[j + 1]));
+            j += 2;
+        } else if (!strcasecmp(item, "PROOF") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   !server.debug_slot_migration_mm_no_applied) {
+            clusterSlotImportNoteProof(c, objectGetVal(c->argv[j + 1]));
             j += 2;
         } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
             sds ranges = objectGetVal(c->argv[j + 1]);
@@ -27334,8 +27363,8 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     int old = mvccGcRemoves(peer_ts);
     uint64_t hash = old && local ? mmListValueHash(local) : 0;
     uint64_t term = old ? mmListKeyTerm(mvcc_key) : 0;
-    mmListAway away = {mm_away.elems && mm_away.in.limit && !mvccPartialLocal(dbid, keyobj),
-                       mm_away.elems && mm_away.out.limit && !mvccPeerPartialGet(rsi, mvcc_key),
+    mmListAway away = {mm_away.elems && mmAwayLimit(1) && !mvccPartialLocal(dbid, keyobj),
+                       mm_away.elems && mmAwayLimit(0) && !mvccPeerPartialGet(rsi, mvcc_key),
                        mm_away.list_sets_gone, mvcc_key, mmAwayListHad, mmAwayListFound, mmAwayListRefused};
     if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb, &away)) {
         robj *merged = dbFind(db, objectGetVal(keyobj));
@@ -33101,6 +33130,7 @@ static dictType mmClusterSyncedDictType = {
 static dict *mm_cluster_synced = NULL;
 static sds mm_cluster_synced_loaded = NULL;
 static sds mm_proof_loaded = NULL;
+static sds mm_proof_moved_loaded = NULL;
 static int mm_cluster_started = 0;
 
 /* The startup is done. A later promotion of a replica to a primary starts the repair of the protocol of peer clusters. */
@@ -33377,6 +33407,8 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     if (mmClusterProto() && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
     sdsfree(mm_proof_loaded);
     mm_proof_loaded = mmClusterProto() && rsi && rsi->mm_slot_proof_aux && !mmRdbIsForeign(rsi) ? sdsdup(rsi->mm_slot_proof_aux) : NULL;
+    sdsfree(mm_proof_moved_loaded);
+    mm_proof_moved_loaded = mm_proof_loaded && rsi->mm_slot_proof_moved_aux ? sdsdup(rsi->mm_slot_proof_moved_aux) : NULL;
     mmSlotAppliedMerge(rsi, 1);
     mmMeshLeftLoad(rsi);
     mmClusterDeadLoad(rsi);
@@ -33394,9 +33426,10 @@ static void mmClusterStartupRepair(void) {
     sds loaded = mm_cluster_synced_loaded;
     mm_cluster_synced_loaded = NULL;
     mmClusterSyncedClear();
-    mmProofStartup(mm_proof_loaded, server.mm_loaded_shutdown_save);
+    mmProofStartup(mm_proof_loaded, mm_proof_moved_loaded, server.mm_loaded_shutdown_save);
     sdsfree(mm_proof_loaded);
-    mm_proof_loaded = NULL;
+    sdsfree(mm_proof_moved_loaded);
+    mm_proof_loaded = mm_proof_moved_loaded = NULL;
     if (server.multi_master_config && server.active_replica && server.mm_loaded_shutdown_save) {
         int count = 0;
         sds *parts = loaded ? sdssplitlen(loaded, sdslen(loaded), ",", 1, &count) : NULL;
@@ -48609,6 +48642,13 @@ static void mmAwayEnd(void) {
     zfree(mm_away.in.covers);
     zfree(mm_away.out.covers);
     if (mm_away.seen) freeDictAsync(mm_away.seen);
+    for (int i = 0; i < mm_away.moved_n; i++) {
+        if (mm_away.moved[i].moved > 0) continue;
+        mmProof *f = (mmProof *)mm_away.moved[i].proof;
+        mmProofFree(f);
+        zfree(f);
+    }
+    zfree(mm_away.moved);
     mmProofFree(&mm_away.peer);
     memset(&mm_away, 0, sizeof(mm_away));
 }
@@ -48736,7 +48776,7 @@ static void mmAwayStart(const rdbSaveInfo *rsi) {
 /* Before the merge steps after the load: the keys that the peer RDB has only an element entry of are not missing on the
  * peer. */
 static void mmAwayNoteElems(const rdbSaveInfo *rsi) {
-    if (mm_away.out.limit == 0 || rsi == NULL) return;
+    if (mmAwayLimit(0) == 0 || rsi == NULL) return;
     mvccBuildPeerKeyElems(rsi);
     if (mvcc_peer_elems == NULL) return;
     if (mm_away.seen == NULL) mm_away.seen = dictCreate(&mvccNameSetDictType);
@@ -48750,8 +48790,32 @@ static void mmAwayNoteElems(const rdbSaveInfo *rsi) {
     dictReleaseIterator(di);
 }
 
+/* The highest limit of the sides of this node (in) or of the peer. 0: no key is a delete there. */
+static uint64_t mmAwayLimit(int in) {
+    uint64_t limit = in ? mm_away.in.limit : mm_away.out.limit;
+    for (int i = 0; i < mm_away.moved_n; i++)
+        if ((mm_away.moved[i].moved > 0) == in && mm_away.moved[i].limit > limit) limit = mm_away.moved[i].limit;
+    return limit;
+}
+
 static int mmAwayActive(void) {
-    return mm_away.in.limit != 0 || mm_away.out.limit != 0;
+    return mmAwayLimit(1) != 0 || mmAwayLimit(0) != 0;
+}
+
+static int mmAwayIsIn(const mmAwaySide *side) {
+    return side == &mm_away.in || side->moved > 0;
+}
+
+/* The side that tells if the node without the key mk had a write with the clock ts: in a slot that moved to the node, the
+ * table of the last owner tells it for the writes up to the move, and the table of the node for the later ones. */
+static const mmAwaySide *mmAwaySideAt(const mmAwaySide *side, sds mk, uint64_t ts) {
+    if (mm_away.moved_n == 0 || ts == 0 || side->moved) return side;
+    int slot = mvccComposedKeySlot(mk), bit = 1 << (slot % 8);
+    for (int i = 0; i < mm_away.moved_n; i++) {
+        const mmAwaySide *m = &mm_away.moved[i];
+        if ((m->moved > 0) == mmAwayIsIn(side) && (m->slots[slot / 8] & m->proof->slots[slot / 8] & bit) && ts <= m->proof->at) return m;
+    }
+    return side;
 }
 
 /* Return 1 if the side without the key mk (composed key) had the write with the clock (ts, tie_break) and, with elems, each
@@ -48778,6 +48842,7 @@ static int mmAwayHadTo(const mmAwaySide *side, uint64_t limit, sds mk, uint64_t 
 
 /* mmAwayHadTo() for a delete: up to the limit of the side. */
 static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *tie_break, const mvccKeyElems *elems) {
+    side = mmAwaySideAt(side, mk, ts);
     return mmAwayHadTo(side, side->limit, mk, ts, tie_break, elems);
 }
 
@@ -48798,12 +48863,13 @@ static int mmAwayUnclocked(const mmAwaySide *side, sds mk) {
 
 /* Return 1 if an element whose last write is not newer than c (mvccAges) had that write on the side. */
 static int mmAwayAgeHad(const mmAwaySide *side, sds mk, const mvccClock *c) {
+    side = mmAwaySideAt(side, mk, c->ts);
     return mmAwayHadUpTo(side, c->ts) && mmAwayHad(side, mk, c->ts, c->tie_break, NULL);
 }
 
 /* The newest partial write that can be in the value of the key mk on the node that has it, and that no log has there. */
 static uint64_t mmAwayOpsOf(const mmAwaySide *side, sds mk) {
-    if (side != &mm_away.in) return mvccAgesOpsOf(mk);
+    if (!mmAwayIsIn(side)) return mvccAgesOpsOf(mk);
     dictEntry *de = mvcc_peer_marks ? dictFind(mvcc_peer_marks, mk) : NULL;
     uint64_t mark = de ? *(uint64_t *)dictGetVal(de) : 0;
     return mark > mm_away.ops_gone ? mark : mm_away.ops_gone;
@@ -48827,7 +48893,7 @@ static int mmAwayOpNoted(sds mk, sds name) {
 /* A partial write of the element name (NULL: of a string) in the peer log of the key mk that the merge does not keep as
  * an entry. */
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break) {
-    if (!mm_away.ages || mm_away.in.limit == 0 || mmAwayHad(&mm_away.in, mk, ts, tie_break, NULL)) return;
+    if (!mm_away.ages || mmAwayLimit(1) == 0 || mmAwayHad(&mm_away.in, mk, ts, tie_break, NULL)) return;
     if (mm_away.ops == NULL) mm_away.ops = dictCreate(&mvccNameSetDictType);
     for (int i = 0; i < (name ? 2 : 1); i++) {
         sds k = mmAwayOpName(mk, i ? name : NULL);
@@ -48846,7 +48912,7 @@ static int mmAwayOpHadOut(sds mk, uint64_t ts, const char *tie_break) {
 /* Return 1 if the side had each partial write of the key mk that the other node has, in its log or without a log. The
  * peer log of a key goes from mvcc_peer_ops to the kept entries of the merge only after mmAwayRefuses(). */
 static int mmAwayOpsHad(const mmAwaySide *side, sds mk) {
-    int in = side == &mm_away.in;
+    int in = mmAwayIsIn(side);
     dictEntry *de = in && mvcc_peer_ops ? dictFind(mvcc_peer_ops, mk) : NULL;
     if (!mm_away.ages) return de == NULL;
     if (de && !mmOpsLogAll(mk, dictGetVal(de), sdslen(dictGetVal(de)), mmAwayOpHadIn)) return 0;
@@ -48857,9 +48923,9 @@ static int mmAwayOpsHad(const mmAwaySide *side, sds mk) {
  * have. */
 static int mmAwayOpOpen(const mmAwaySide *side, sds mk, sds name) {
     const char *tie_break;
-    uint64_t ts = mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break);
+    uint64_t ts = mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break);
     if (ts && !mmAwayHad(side, mk, ts, tie_break, NULL)) return 1;
-    return side == &mm_away.in && mmAwayOpNoted(mk, name);
+    return mmAwayIsIn(side) && mmAwayOpNoted(mk, name);
 }
 
 /* Return 1 if the side had each write of the element name of the key mk, which the other node has with the entry e
@@ -48872,6 +48938,7 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
     mvccClock age;
     *open = 0;
     *clock = c->ts;
+    side = mmAwaySideAt(side, mk, c->ts);
     int bare = own == NULL && c->ts == 0 && ops && mmAwayUnclocked(side, mk);
     int had = bare || mmAwayHad(side, mk, c->ts, c->tie_break, NULL);
     if (bare) *clock = side->limit;
@@ -48879,6 +48946,7 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
     if (!had && own == NULL && mvccAgesGet(e, name, &age, buf) && mmAwayAgeHad(side, mk, &age)) {
         had = 1;
         *clock = age.ts;
+        side = mmAwaySideAt(side, mk, age.ts);
     }
     if (!had || !ops) return had;
     uint64_t slot = mvccAgesSlotOf(e, name);
@@ -48894,11 +48962,13 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
 
 /* Return 1 if the data of the side did not have the write with the clock (ts, tie_break): the clock is newer than each
  * write of its origin that the side is known to have, or it is in a range that the side lost (a gap; the gap that starts at
- * 0 is only the time before the data was complete). The origin is known also for a fold and a mark. */
+ * 0 is only the time before the data was complete). The origin is known also for a fold and a mark. In a slot that moved to
+ * the node, also the node itself did not have it. */
 static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_break) {
     if (ts == 0 || tie_break == NULL) return 0;
     if (*tie_break == '~') tie_break++;
     if (strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
+    if (side->moved && ts <= mmProofTop(mmProofFind((side->moved > 0 ? &mm_away.in : &mm_away.out)->proof, tie_break))) return 0;
     if (side->proof) return ts > mmProofTop(mmProofFind(side->proof, tie_break));
     for (int i = 0; i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && ts >= side->gaps.r[i].lo && ts <= side->gaps.r[i].hi) return 1;
@@ -48913,6 +48983,7 @@ static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_b
  * is in doubt, so the key stays. Also a key with a partial write that the side can lack: the write has no key clock. */
 static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, const mvccKeyElems *elems) {
     mvccTieBuf tie_buf;
+    side = mmAwaySideAt(side, e->de.key, e->clock);
     return e->has_clock && mmAwayHad(side, e->de.key, e->clock, mvccTieStr(e->tie, &tie_buf), elems) &&
            mmAwayOpsHad(side, e->de.key);
 }
@@ -48952,7 +49023,7 @@ static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const mvccKeyElems
     for (int i = 0; i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && side->gaps.r[i].lo <= top) return 0;
     const char *tie_break;
-    uint64_t ts = mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break);
+    uint64_t ts = mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break);
     if (ts && !mmAwayHadTo(side, side->all, mk, ts, tie_break, NULL)) return 0;
     return !(side == &mm_away.in && mmAwayOpNoted(mk, name));
 }
@@ -49028,9 +49099,9 @@ static int mmPartialMark(int in, sds mk, mmGcMarkOrigin *buf, const mmGcMarkOrig
 static int mmAwayMarkOpen(const mmAwaySide *side, sds mk, uint64_t after) {
     mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
     const mmGcMarkOrigin *o;
-    int n = mmPartialMark(side == &mm_away.in, mk, buf, &o);
+    int n = mmPartialMark(mmAwayIsIn(side), mk, buf, &o);
     for (int i = 0; i < n; i++)
-        if (o[i].ts > after && !mvccIsHoldEntry(side == &mm_away.in, mk, &o[i]) && mmAwayNeverHad(side, o[i].ts, o[i].origin)) return 1;
+        if (o[i].ts > after && !mvccIsHoldEntry(mmAwayIsIn(side), mk, &o[i]) && mmAwayNeverHad(side, o[i].ts, o[i].origin)) return 1;
     return 0;
 }
 
@@ -49259,6 +49330,7 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
     char buf[CONFIG_RUN_ID_SIZE + 3];
     mvccClock age;
     int open;
+    side = mmAwaySideAt(side, mk, c->ts);
     if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open)) return 1;
     if (mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) {
         if (own == NULL)
@@ -49269,7 +49341,7 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
     if (ops && mm_away.ages && !mvccAgesValid(e) && mmAwayMarkOpen(side, mk, own ? own->ts : 0)) open = 1;
     if (reset->ts >= side->gc || (c->ts <= flush && !(c->ts == 0 && open))) return 0;
     const char *tie_break;
-    uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break) : 0;
+    uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break) : 0;
     if (op && mmAwayNeverHad(side, op, tie_break)) open = 1;
     if (!open && (mvccClockIsNewer(c->ts, c->tie_break, reset) || !mmAwayNeverHad(side, c->ts, c->tie_break))) return 0;
     if (op) mmAwayOpKeep(mk, name);
@@ -49291,7 +49363,7 @@ static int mmAwayRefuses(int dbid, sds key, long long expire, const rdbSaveInfo 
     } else if (e == NULL) {
         if (mm_away.seen == NULL) mm_away.seen = dictCreate(&mvccNameSetDictType);
         if (dictAdd(mm_away.seen, mk, NULL) == DICT_OK) return 0;
-    } else if (mm_away.in.limit && mmAwayTest(&mm_away.in, e, mvccFindPeerKeyElems(rsi, mk)) &&
+    } else if (mmAwayLimit(1) && mmAwayTest(&mm_away.in, e, mvccFindPeerKeyElems(rsi, mk)) &&
                mvccMergeNoLocalState(server.db[dbid], &keyobj, mk, e->clock)) {
         e->clock = 0;
         refused = 1;
@@ -49345,7 +49417,7 @@ static int mmAwayBareHas(const mmAwaySide *side, const mvccKeyClockEntry *e, con
  * uses the clocks of the entry, without a walk of the value: a tombstone can give the result too, and the merge is then
  * only slower. A key without a valid entry: mmAwayBareHas(). */
 static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi) {
-    if (!mm_away.elems || mm_away.in.limit == 0 || !mvccIsCollection(val) || rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
+    if (!mm_away.elems || mmAwayLimit(1) == 0 || !mvccIsCollection(val) || rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds mk = mvccComposeKey(db->id, &keyobj);
@@ -49483,7 +49555,7 @@ static void mmAwayElemsFoundEnd(mmAwayKey *k) {
 
 /* The callbacks of a list merge (mmListAway). */
 static int mmAwayListHad(void *mk, int in, uint64_t ts, const char *origin) {
-    const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
+    const mmAwaySide *side = mmAwaySideAt(in ? &mm_away.in : &mm_away.out, mk, ts);
     if (origin == NULL) return ts <= side->limit;
     char tie_break[CONFIG_RUN_ID_SIZE + 3];
     snprintf(tie_break, sizeof(tie_break), "%s:0", origin);
@@ -49759,7 +49831,8 @@ static void mmAwayMissedNote(void) {
  * tombstone (replicationMMRdbFilterBegin()). The keys go later, after a save (mmAwayCron()). */
 static void mmAwayCollect(const rdbSaveInfo *rsi) {
     mmAwayMissedNote();
-    if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) {
+    uint64_t limit = mmAwayLimit(0);
+    if (limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) {
         mmAwayMark();
         return;
     }
@@ -49772,7 +49845,7 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
         mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
         sds mk = dictGetKey(de);
         clocks += e->has_clock;
-        if (!e->has_clock || (e->clock > mm_away.out.limit && !mm_away.elems) || !mvccComposedKeyExists(mk)) continue;
+        if (!e->has_clock || (e->clock > limit && !mm_away.elems) || !mvccComposedKeyExists(mk)) continue;
         if ((rsi->mvcc_key_clock && mvccKcFind(rsi->mvcc_key_clock, mk)) || (mm_away.seen && dictFind(mm_away.seen, mk)))
             continue;
         mvccElemsView view;
@@ -50247,6 +50320,10 @@ static void mmProofSync(void) {
     mmClusterOwnSlots(mm_proof.slots);
     mm_proof.away = mm_gaps.away;
     mm_proof.bases = 1;
+    mm_proof.moved = 1;
+    for (int i = 0; i < mm_proof_moved_n; i++)
+        for (int j = 0; j < CLUSTER_SLOTS / 8; j++) mm_proof_moved[i]->slots[j] &= mm_proof.slots[j];
+    mmProofMovedPrune();
 }
 
 /* The data of this node can have writes of origin with a clock up to max. The last frame of it came at the clock frame_at
@@ -50259,21 +50336,92 @@ static void mmProofNoteMax(const char *origin, uint64_t max, uint64_t frame_at, 
     if (live < o->live) o->live = live;
 }
 
+/* Return 1 if the table f still counts for a slot. */
+static int mmProofMovedUsed(const mmProof *f) {
+    for (int i = 0; i < CLUSTER_SLOTS / 8; i++)
+        if (f->slots[i]) return 1;
+    return 0;
+}
+
+/* Free the tables of moved slots that count for no slot. A merge that runs uses the tables: it frees none. */
+static void mmProofMovedPrune(void) {
+    if (mm_away.started) return;
+    int n = 0;
+    for (int i = 0; i < mm_proof_moved_n; i++) {
+        mmProof *f = mm_proof_moved[i];
+        if (mmProofMovedUsed(f)) {
+            mm_proof_moved[n++] = f;
+            continue;
+        }
+        mmProofFree(f);
+        zfree(f);
+    }
+    mm_proof_moved_n = n;
+}
+
+/* Keep the table f (its content is taken). With more than MM_PROOF_MOVED_MAX tables the oldest one goes: the keys of its
+ * slots then stay. */
+static void mmProofMovedAdd(mmProof *f) {
+    mmProofMovedPrune();
+    int used = 0, old = -1;
+    for (int i = 0; i < mm_proof_moved_n; i++) {
+        if (!mmProofMovedUsed(mm_proof_moved[i])) continue;
+        used++;
+        if (old < 0 || mm_proof_moved[i]->at < mm_proof_moved[old]->at) old = i;
+    }
+    if (used >= MM_PROOF_MOVED_MAX) memset(mm_proof_moved[old]->slots, 0, sizeof(f->slots));
+    mm_proof_moved = zrealloc(mm_proof_moved, sizeof(*mm_proof_moved) * (mm_proof_moved_n + 1));
+    mmProof *t = zmalloc(sizeof(*t));
+    *t = *f;
+    mm_proof_moved[mm_proof_moved_n++] = t;
+    memset(f, 0, sizeof(*f));
+}
+
+/* This node lost keys with a clock up to clock: the tables of moved slots prove nothing for them. */
+static void mmProofMovedFloor(uint64_t clock) {
+    if (clock > mm_proof_lost) mm_proof_lost = clock;
+    for (int i = 0; i < mm_proof_moved_n; i++) {
+        mmProof *f = mm_proof_moved[i];
+        if (clock > f->floor) f->floor = clock;
+        if (f->floor >= f->at) memset(f->slots, 0, sizeof(f->slots));
+    }
+}
+
+/* This node merged a full RDB of origin, with the table f. If origin also merged this node after the move, and has no key
+ * left that waits for its removal, the table of the moved slots has no more use between the two. A table goes when this is so
+ * for each peer node that the last owner merged from. After a restart the node starts to note this again. */
+static void mmProofMovedMerged(const char *origin, const mmProof *f) {
+    const mmProofOrigin *me = mmProofFind(f, mm_proof.own);
+    if (me == NULL || f->away) return;
+    for (int i = 0; i < mm_proof_moved_n; i++) {
+        mmProof *t = mm_proof_moved[i];
+        mmProofOrigin *o = mmProofFind(t, origin);
+        if (o == NULL || me->merged_peer <= t->at) continue;
+        o->done = 1;
+        int left = 0;
+        for (int j = 0; j < t->n; j++) left += t->o[j].merged_peer && !t->o[j].done;
+        if (left == 0) memset(t->slots, 0, sizeof(t->slots));
+    }
+}
+
 /* This node becomes a primary with the protocol of peer clusters, or stops to be one: it does not know which writes its
  * data had. */
 static void mmProofReset(void) {
+    for (int i = 0; i < mm_proof_moved_n; i++) memset(mm_proof_moved[i]->slots, 0, sizeof(mm_proof.slots));
     mmProofFree(&mm_proof);
     mm_proof.floor = mm_proof.base = mm_proof_start = mmProofNow();
     mm_proof_frames_from = 0;
 }
 
 static int mmProofParse(sds value, mmProof *f);
+static int mmProofMovedParse(sds value, mmProof *f);
+static sds mmProofEncode(sds s, const mmProof *f);
 
-/* At startup: take the state of the loaded data (value, NULL: none). clean: the data is the last save before a shutdown, so
+/* At startup: take the state of the loaded data (value, and moved for the slots that moved to this node, NULL: none). clean: the data is the last save before a shutdown, so
  * no own write is lost, else the own writes are known from the end of the restart repair (mmProofCron()). A slot that the
  * node did not own at the save counts as a slot that it gets now. The clock goes up to the wall clock, so each write of
  * this process has a higher clock than mm_proof_start. */
-static void mmProofStartup(sds value, int clean) {
+static void mmProofStartup(sds value, sds moved, int clean) {
     uint64_t now = mmProofNow();
     mmProof f;
     int found = value && mmProofParse(value, &f);
@@ -50281,6 +50429,7 @@ static void mmProofStartup(sds value, int clean) {
     for (int j = 0; j < server.dbnum; j++)
         if (server.db[j]) keys += kvstoreSize(server.db[j]->keys);
     mmProofFree(&mm_proof);
+    for (int i = 0; i < mm_proof_moved_n; i++) memset(mm_proof_moved[i]->slots, 0, sizeof(f.slots));
     if (server.active_replica && server.multi_master_config) server.mvcc_clock = now;
     mm_proof_start = now;
     mm_proof_frames_from = 0;
@@ -50306,6 +50455,15 @@ static void mmProofStartup(sds value, int clean) {
         if (mm_proof.since == NULL) mm_proof.since = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
         mm_proof.since[slot] = now + MM_PROOF_GAIN_SLACK_MS * 1000;
     }
+    int n = 0;
+    sds *v = moved ? sdssplitlen(moved, sdslen(moved), ";", 1, &n) : NULL;
+    for (int i = 0; i < n && i < MM_PROOF_MOVED_MAX; i++) {
+        mmProof t;
+        if (!mmProofMovedParse(v[i], &t)) continue;
+        for (int j = 0; j < CLUSTER_SLOTS / 8; j++) t.slots[j] &= mm_proof.slots[j] & saved[j];
+        mmProofMovedAdd(&t);
+    }
+    if (v) sdsfreesplitres(v, n);
 }
 
 /* This node owns slot from now on (clusterAddSlot()). Its data has not each earlier write of the slot, or this node does
@@ -50313,6 +50471,7 @@ static void mmProofStartup(sds value, int clean) {
  * from a later clock if there are peer clusters. If this node has no range yet (a promotion, a new node), each range
  * starts after a merge or a write that comes later than the slot, so floor and base are enough. */
 void replicationMMSlotGained(int slot) {
+    for (int i = 0; i < mm_proof_moved_n; i++) mm_proof_moved[i]->slots[slot / 8] &= ~(1 << (slot % 8));
     if (!mmClusterActive() || !mm_cluster_started) return;
     int known = mm_proof.own_known;
     for (int i = 0; i < mm_proof.n && !known; i++) known = mm_proof.o[i].n || mm_proof.o[i].synced;
@@ -50407,33 +50566,40 @@ static void mmProofGc(const uint64_t *slot_cutoffs, uint64_t age_cutoff, uint64_
     if (gc < age_cutoff) gc = age_cutoff;
     if (gc > cutoff) gc = cutoff;
     if (gc > mm_proof.gc) mm_proof.gc = gc;
+    for (int i = 0; i < mm_proof_moved_n; i++)
+        if (gc > mm_proof_moved[i]->gc) mm_proof_moved[i]->gc = gc;
 }
 
 /* The AUX value mm-slot-proof: "2|<own origin>|<floor>|<base>|<gc>|<away>|<slots>|<origins>". slots:
  * "<first>-<last>:<since>,...", origins: "<id>:<max>+<live>:<synced>:<start>:<merged_peer>+<all_peer>+<all_from>:<merged_own>+<all_own>:<group>:<peer_base>:<peer_bases>:<peer_bases_at>:<merged_at>:<frame_at>[:<lo>-<hi>]...,...".
  * away: 1 if this node can have keys that a peer deleted, plus 2 with mm-remove-deleted-keys no: no node then takes a missing
- * key as a delete in a merge with this node, plus 4: the node has all_peer, all_from and all_own. An older version reads the numbers
- * before each + and ignores the 4. NULL if this node is not an active node with the protocol of peer clusters. */
+ * key as a delete in a merge with this node, plus 4: the node has all_peer, all_from and all_own, plus 8: it uses the tables of
+ * moved slots (replicationMMSlotProofMovedAux()). An older version reads the numbers before each + and ignores the 4 and the 8. NULL if this node is not an active node with the protocol of peer clusters. */
 sds replicationMMSlotProofAux(void) {
     if (!mmClusterProto() || !server.active_replica || !server.multi_master || server.mm_writer_exec || !mm_cluster_started) return NULL;
     mmProofSync();
-    sds s = sdscatprintf(sdsempty(), "2|%s|%llu|%llu|%llu|%d|", mm_proof.own, (unsigned long long)mm_proof.floor,
-                         (unsigned long long)mm_proof.base, (unsigned long long)mm_proof.gc,
-                         (mm_proof.away ? 1 : 0) | (server.mm_remove_deleted_keys ? 0 : 2) | 4);
+    return mmProofEncode(sdsempty(), &mm_proof);
+}
+
+/* Add the value of the table f to s, in the format of replicationMMSlotProofAux(). */
+static sds mmProofEncode(sds s, const mmProof *f) {
+    s = sdscatprintf(s, "2|%s|%llu|%llu|%llu|%d|", f->own, (unsigned long long)f->floor,
+                     (unsigned long long)f->base, (unsigned long long)f->gc,
+                     (f->away ? 1 : 0) | (server.mm_remove_deleted_keys ? 0 : 2) | 4 | 8);
     for (int slot = 0, first = 1; slot < CLUSTER_SLOTS; slot++) {
-        if (!(mm_proof.slots[slot / 8] & (1 << (slot % 8)))) continue;
-        uint64_t since = mm_proof.since ? mm_proof.since[slot] : 0;
+        if (!(f->slots[slot / 8] & (1 << (slot % 8)))) continue;
+        uint64_t since = f->since ? f->since[slot] : 0;
         int last = slot;
-        while (last + 1 < CLUSTER_SLOTS && (mm_proof.slots[(last + 1) / 8] & (1 << ((last + 1) % 8))) &&
-               (mm_proof.since ? mm_proof.since[last + 1] : 0) == since)
+        while (last + 1 < CLUSTER_SLOTS && (f->slots[(last + 1) / 8] & (1 << ((last + 1) % 8))) &&
+               (f->since ? f->since[last + 1] : 0) == since)
             last++;
         s = sdscatprintf(s, "%s%d-%d:%llu", first ? "" : ",", slot, last, (unsigned long long)since);
         first = 0;
         slot = last;
     }
     s = sdscatlen(s, "|", 1);
-    for (int i = 0; i < mm_proof.n; i++) {
-        mmProofOrigin *o = &mm_proof.o[i];
+    for (int i = 0; i < f->n; i++) {
+        const mmProofOrigin *o = &f->o[i];
         s = sdscatprintf(s, "%s%s:%llu+%llu:%llu:%llu:%llu+%llu+%llu:%llu+%llu:%llu:%llu:%llu:%llu:%llu:%llu", i ? "," : "", o->id, (unsigned long long)o->max, (unsigned long long)o->live, (unsigned long long)o->synced,
                          (unsigned long long)o->start, (unsigned long long)o->merged_peer, (unsigned long long)o->all_peer, (unsigned long long)o->all_from,
                          (unsigned long long)o->merged_own, (unsigned long long)o->all_own,
@@ -50443,6 +50609,84 @@ sds replicationMMSlotProofAux(void) {
             s = sdscatprintf(s, ":%llu-%llu", (unsigned long long)o->r[j].lo, (unsigned long long)o->r[j].hi);
     }
     return s;
+}
+
+/* The AUX value mm-slot-proof-moved: "<at>/<table>;...", the tables of moved slots (mm_proof_moved), each in the format of
+ * mm-slot-proof. NULL if there is none. */
+sds replicationMMSlotProofMovedAux(void) {
+    if (mm_proof_moved_n == 0 || !mmClusterProto() || !server.active_replica || !server.multi_master || server.mm_writer_exec || !mm_cluster_started) return NULL;
+    mmProofSync();
+    sds s = NULL;
+    for (int i = 0; i < mm_proof_moved_n; i++) {
+        const mmProof *f = mm_proof_moved[i];
+        if (!mmProofMovedUsed(f)) continue;
+        s = sdscatprintf(s ? s : sdsempty(), "%s%llu/", s ? ";" : "", (unsigned long long)f->at);
+        s = mmProofEncode(s, f);
+    }
+    return s;
+}
+
+/* Return 1 if this node knows that it lacks frames of an origin. */
+static int mmProofFramesLost(void) {
+    int lost = 0;
+    dictIterator *di = server.mm_origin_progress ? dictGetIterator(server.mm_origin_progress) : NULL;
+    dictEntry *de;
+    while (di && !lost && (de = dictNext(di)) != NULL) lost = ((mmOriginProgress *)dictGetVal(de))->gap;
+    if (di) dictReleaseIterator(di);
+    return lost;
+}
+
+/* The source of an atomic slot migration paused its writes: its table for the slots of the job, in the format of one
+ * table of replicationMMSlotProofMovedAux(). Its ranges end at the last write that this node is known to have, its floor at the last key
+ * that it lost. NULL if this node does not know its own data: before the end of the restart repair, during a merge, and while it
+ * lacks frames of an origin or waits for a repair merge. A table that this node got with the slots does not go on: it ends with the
+ * second move. */
+sds replicationMMSlotProofExport(list *slot_ranges) {
+    if (!mmClusterActive() || !mm_cluster_started || !server.mm_remove_deleted_keys) return NULL;
+    mmProofSync();
+    const char *why = NULL;
+    if (server.loading || server.mm_merging || (mm_repair_queue && listLength(mm_repair_queue)))
+        why = "a merge runs or waits";
+    else if (server.mm_restart_repair || !mm_proof.own_known)
+        why = "the repair after the start did not end";
+    else if (mmProofFramesLost())
+        why = "frames of an origin were lost";
+    mmProof f = mm_proof;
+    unsigned char slots[CLUSTER_SLOTS / 8];
+    mmSlotRangesBits(slot_ranges, slots);
+    for (int i = 0; i < CLUSTER_SLOTS / 8; i++) f.slots[i] &= slots[i];
+    f.at = mmProofNow();
+    if (!why && f.floor >= f.at) why = "this node lost keys";
+    if (why) {
+        serverLog(LL_VERBOSE, "The new owner of the moved slots gets no table of the writes that this node had: %s.", why);
+        return NULL;
+    }
+    return mmProofEncode(sdscatprintf(sdsempty(), "%llu/", (unsigned long long)f.at), &f);
+}
+
+/* The clock that the import of slots keeps from its start to replicationMMSlotProofTake(). */
+uint64_t replicationMMSlotProofLost(void) {
+    return mm_proof_lost;
+}
+
+/* This node took over the slots of an import (performSlotImportJobFailover()) and has all data of the source: keep the table
+ * that came at the end of the stream (value, NULL: none). lost: replicationMMSlotProofLost() at the start of the import. If
+ * this node lost keys since then, they can be keys of these slots. Each later own write gets a clock above the clock of the table. */
+void replicationMMSlotProofTake(sds value, uint64_t lost) {
+    mmProof f;
+    if (value == NULL || !mmClusterActive() || !mm_cluster_started || !mmProofMovedParse(value, &f)) return;
+    mvccClockRaise(f.at);
+    if (mm_proof_lost > lost && mm_proof_lost > f.floor) f.floor = mm_proof_lost;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int i = 0; i < CLUSTER_SLOTS / 8; i++) f.slots[i] &= own[i];
+    int taken = f.floor < f.at && !f.off;
+    serverLog(LL_VERBOSE, "The table of node %s for the slots that moved here is %s: writes up to clock %llu, lost keys up to clock %llu.", f.own,
+              taken ? "taken" : "of no use", (unsigned long long)f.at, (unsigned long long)f.floor);
+    if (taken)
+        mmProofMovedAdd(&f);
+    else
+        mmProofFree(&f);
 }
 
 static int mmProofParseSlots(sds value, mmProof *f) {
@@ -50519,10 +50763,24 @@ static int mmProofParse(sds value, mmProof *f) {
         f->away = flags & 1;
         f->off = (flags & 2) != 0;
         f->bases = (flags & 4) != 0;
+        f->moved = (flags & 8) != 0;
         ok = mmProofParseSlots(v[6], f) && mmProofParseOrigins(v[7], f);
     }
     sdsfreesplitres(v, n);
     if (!ok) mmProofFree(f);
+    return ok;
+}
+
+/* Decode one table of replicationMMSlotProofMovedAux(). Return 0, with nothing in f, if it is not valid. */
+static int mmProofMovedParse(sds value, mmProof *f) {
+    char *end;
+    memset(f, 0, sizeof(*f));
+    uint64_t at = strtoull(value, &end, 10);
+    if (*end != '/' || at == 0 || at > MVCC_CLOCK_MAX) return 0;
+    sds table = sdsnew(end + 1);
+    int ok = mmProofParse(table, f);
+    sdsfree(table);
+    f->at = ok ? at : 0;
     return ok;
 }
 
@@ -50538,6 +50796,16 @@ static int mmProofHas(const mmProof *lacks, int slot, uint64_t ts, const char *t
     for (int i = 0; o && i < o->n; i++)
         if (ts > o->r[i].lo && ts <= o->r[i].hi) return 1;
     return 0;
+}
+
+/* Return 1 if has did not get each write of the origin of o, which the table lacks of moved slots knows, up to the clock need. A merge
+ * from the last owner after the move does not show the deletes of the moved slots, so the highest clock of has is not enough: one
+ * range must start before the merge of the last owner from has (own). */
+static int mmProofMovedMissed(const mmProof *has, const mmProofOrigin *o, uint64_t own, uint64_t need) {
+    const mmProofOrigin *h = mmProofFind(has, o->id);
+    for (int i = 0; h && i < h->n; i++)
+        if (h->r[i].lo <= own && h->r[i].hi >= need) return 0;
+    return 1;
 }
 
 /* Return 1 if lacks knows each write of an unlisted origin that came to has with the RDB of another node: for each node
@@ -50578,21 +50846,25 @@ static uint64_t mmProofLastWrite(const mmProofOrigin *o) {
  * of the GC.
  * A key without a key clock (mmAwayBareTest()): unshown is the mmUnshownClock() of has. The keys at the time of that merge
  * were on lacks, and lacks must have each write between it and unshown: one range of each origin starts before the
- * merge. No node lost or got a key without a frame after it (floor). */
+ * merge. No node lost or got a key without a frame after it (floor).
+ * lacks can be the table of moved slots (mm_proof_moved): the limit is then at most the clock of the table, and a key without a key
+ * clock stays. What has got from the node that has the slots now, that node had. */
 static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof *has, uint64_t unshown) {
     const mmProofOrigin *merged = mmProofFind(lacks, has->own);
     const mmProofOrigin *me = mmProofFind(has, lacks->own);
-    int passed = has->away;
+    int passed = has->away || side->missed;
     side->passed = has->away;
     for (int i = 0; i < lacks->n; i++) {
         const mmProofOrigin *o = &lacks->o[i];
         int own = !strcasecmp(o->id, lacks->own);
         uint64_t need = mmProofLastWrite(o) < lacks->gc ? mmProofLastWrite(o) : lacks->gc;
         uint64_t top = mmProofTop(mmProofFind(has, o->id));
-        if (top >= need || (top == 0 && !own)) continue;
+        if (top == 0 && !own) continue;
+        if (top >= need && !(lacks->at && merged && mmProofMovedMissed(has, o, merged->merged_own, need))) continue;
         passed = 1;
         if (!own) side->passed = 1;
     }
+    side->missed = passed;
     if (merged == NULL || merged->merged_peer == 0 || merged->merged_peer < has->base) {
         serverLog(LL_VERBOSE, "MM merge: a key that only node %s has is not a delete: node %s merged no full RDB of it after clock %llu.",
                   has->own, lacks->own, (unsigned long long)has->base);
@@ -50612,7 +50884,7 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         return;
     }
     const char *limited = "";
-    side->all = UINT64_MAX;
+    side->all = lacks->at ? lacks->at : UINT64_MAX;
     for (int i = 0; i < has->n; i++) {
         if (me && me != &has->o[i] && me->group && me->group == has->o[i].group) continue;
         if (same && strcasecmp(has->o[i].id, has->own) && has->o[i].frame_at < merged->merged_peer) continue;
@@ -50640,7 +50912,7 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         side->limit = lacks->gc - 1;
         limited = "";
     }
-    side->unclocked = mm_away.ages && unshown <= side->limit && lacks->floor <= merged->merged_own && has->floor <= merged->merged_peer;
+    side->unclocked = mm_away.ages && lacks->at == 0 && unshown <= side->limit && lacks->floor <= merged->merged_own && has->floor <= merged->merged_peer;
     for (int i = 0; i < has->n && side->unclocked; i++) {
         const mmProofOrigin *o = mmProofFind(lacks, has->o[i].id);
         if (mmProofLastWrite(&has->o[i]) <= merged->merged_peer || !strcasecmp(has->o[i].id, lacks->own)) continue;
@@ -50650,6 +50922,35 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
     }
     serverLog(LL_VERBOSE, "MM merge: a key that only node %s has can be a delete of node %s up to clock %llu%s%s.", has->own, lacks->own,
               (unsigned long long)side->limit, limited[0] ? ", the last known clock of origin " : "", limited);
+}
+
+/* Set the side of the table f. The node that has the slots now can also have deleted keys that the last owner had, so the
+ * deletes of both count (missed). */
+static void mmProofMovedSide(const mmProof *f, int in) {
+    mmAwaySide *side = &mm_away.moved[mm_away.moved_n++], *main = in ? &mm_away.in : &mm_away.out;
+    side->moved = in ? 1 : -1;
+    side->proof = f;
+    side->gc = f->gc > main->gc ? f->gc : main->gc;
+    side->missed = main->missed;
+    mmProofSideSet(side, f, in ? &mm_away.peer : &mm_proof, UINT64_MAX);
+}
+
+/* The sides of the tables of moved slots, of this node and of the peer. Both nodes use them, so they decide the same: not with
+ * a node of an older version. */
+static void mmProofMovedStart(const rdbSaveInfo *rsi) {
+    int n = 0;
+    sds *v = rsi->mm_slot_proof_moved_aux ? sdssplitlen(rsi->mm_slot_proof_moved_aux, sdslen(rsi->mm_slot_proof_moved_aux), ";", 1, &n) : NULL;
+    if (n > MM_PROOF_MOVED_MAX) n = 0;
+    if (mm_proof_moved_n + n) mm_away.moved = zcalloc(sizeof(mmAwaySide) * (mm_proof_moved_n + n));
+    for (int i = 0; i < mm_proof_moved_n; i++) mmProofMovedSide(mm_proof_moved[i], 1);
+    for (int i = 0; i < n; i++) {
+        mmProof *f = zmalloc(sizeof(*f));
+        if (mmProofMovedParse(v[i], f))
+            mmProofMovedSide(f, 0);
+        else
+            zfree(f);
+    }
+    if (v) sdsfreesplitres(v, n);
 }
 
 /* mmAwayStart() in cluster mode. */
@@ -50670,6 +50971,7 @@ static void mmProofAwayStart(const rdbSaveInfo *rsi) {
     uint64_t unknown = rsi->mm_away_unshown_set ? 0 : UINT64_MAX;
     mmProofSideSet(&mm_away.in, &mm_proof, &mm_away.peer, unknown ? unknown : mm_away.peer_unshown);
     mmProofSideSet(&mm_away.out, &mm_away.peer, &mm_proof, unknown ? unknown : mmUnshownClock());
+    if (mm_away.peer.moved) mmProofMovedStart(rsi);
 }
 
 /* The merge of an RDB of a peer node is complete. clock: the clock of this node at its start. Each write in the RDB is in
@@ -50705,6 +51007,7 @@ static void mmProofMerged(const rdbSaveInfo *rsi, uint64_t clock) {
         mmProofOrigin *o = mmProofGet(&mm_proof, f.o[i].id);
         for (int j = 0; j < f.o[i].n; j++) mmProofAdd(o, f.o[i].r[j].lo > from ? f.o[i].r[j].lo : from, f.o[i].r[j].hi);
     }
+    mmProofMovedMerged(rsi->mm_origin_id, &f);
     mmProofGet(&f, rsi->mm_origin_id)->peer_base = f.base > gained ? f.base : gained;
     uint64_t bases = 0;
     for (int i = 0; i < f.n; i++) {
@@ -50736,11 +51039,13 @@ static sds mmProofInfo(sds info) {
     int moved = 0, ranges = 0;
     for (int slot = 0; mm_proof.since && slot < CLUSTER_SLOTS; slot++) moved += mm_proof.since[slot] != 0;
     for (int i = 0; i < mm_proof.n; i++) ranges += mm_proof.o[i].n;
+    int tables = 0;
+    for (int i = 0; i < mm_proof_moved_n; i++) tables += mmProofMovedUsed(mm_proof_moved[i]);
     return sdscatprintf(info,
                         "mm_cluster_known_origins:%d\r\nmm_cluster_known_ranges:%d\r\nmm_cluster_known_floor:%llu\r\n"
-                        "mm_cluster_known_base:%llu\r\nmm_cluster_known_slots_gained:%d\r\n"
+                        "mm_cluster_known_base:%llu\r\nmm_cluster_known_slots_gained:%d\r\nmm_cluster_known_moves:%d\r\n"
                         "mm_away_missed:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n",
-                        mm_proof.n, ranges, (unsigned long long)mm_proof.floor, (unsigned long long)mm_proof.base, moved, mm_gaps.missed != 0,
+                        mm_proof.n, ranges, (unsigned long long)mm_proof.floor, (unsigned long long)mm_proof.base, moved, tables, mm_gaps.missed != 0,
                         mm_away_job.refused, mm_away_job.removed,
                         (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0),
                         mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed);
@@ -50760,6 +51065,7 @@ void replicationMMRemoveDeletedKeysChanged(void) {
     memset(&mm_gaps.from, 0, sizeof(mm_gaps.from));
     mm_away.marks = 0;
     mm_away.in.limit = mm_away.out.limit = 0;
+    for (int i = 0; i < mm_away.moved_n; i++) mm_away.moved[i].limit = 0;
 }
 
 /* The missing keys of this node with a clock up to clock, and those without a clock, prove no delete. */
@@ -50769,6 +51075,7 @@ static void mmMissingUpTo(uint64_t clock) {
         return;
     }
     if (clock > mm_proof.floor) mm_proof.floor = clock;
+    mmProofMovedFloor(clock);
     mmUnshownRaise(clock);
 }
 

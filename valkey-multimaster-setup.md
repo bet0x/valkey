@@ -1526,6 +1526,9 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   clock ranges that this node had completely), `mm_cluster_known_floor` (missing keys with a clock up to it prove nothing),
   `mm_cluster_known_base` (the data up to it can have writes of an unknown origin) and `mm_cluster_known_slots_gained`
   (slots that this node got after its start).
+  `mm_cluster_known_moves`: the number of slot migrations to this node for which the last owner also sent which writes it
+  had. With it, the deleted keys of a moved slot stay deleted too (see the list below for the limits). A node keeps the last
+  16. One goes earlier when each peer node of the last owner merged with this node in both directions after the move.
 
 In doubt, the key stays on all nodes:
 
@@ -1599,8 +1602,11 @@ In doubt, the key stays on all nodes:
   clusters divide the slots in different ways), or if one of the two nodes has a version without this check.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
-- Cluster mode: the keys of a slot that moved to another node, and of a node that became a primary (a failover), in one of
-  the clusters during the outage. The same for writes that came through a writer replica or through another cluster.
+- Cluster mode: the keys of a node that became a primary (a failover), and the keys of a slot that moved, in one of the
+  clusters during the outage. A slot that moved with `CLUSTER MIGRATESLOTS` in the cluster that deleted the keys has no such
+  limit. But its keys stay if the slot moved a second time, if it moved in the cluster that was away, if the last owner had lost
+  frames that were not repaired yet, if one of the nodes has an older version, or if a key has only partial writes
+  (`INCR`, `HINCRBY`). The same for writes that came through a writer replica or through another cluster.
   After the merges that follow, later deletes are found again. After a failover with three or more clusters, this needs a
   merge between each pair of clusters.
 
@@ -3144,6 +3150,8 @@ Rules and limits:
    - The progress values of the convergence check of the moved slots also move (item 6). They move when the target
      announces them (`CLUSTER SYNCSLOTS CAPA mm-applied`). A target of an older version does not announce them and gets
      no values. So the upgrade order of the nodes does not matter.
+   - The source also sends which writes it had in the moved slots (`CAPA mm-proof`), for the deleted keys of a cluster that
+     was away. A target of an older version does not get this.
 4. The clusters can be a full mesh or a chain. In a full mesh, each cluster lists all other clusters. In a chain
    (A - B - C), A and C do not list each other. In a chain, the middle cluster relays the writes of each end to the other end. This needs no config.
    See section 10.2. In a full mesh, no node relays a write.

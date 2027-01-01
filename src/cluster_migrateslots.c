@@ -90,6 +90,12 @@ typedef struct slotMigrationJob {
                                                * (e.g. primary, or previous snapshot). */
     bool mm_applied;                          /* Export: the target announced CAPA
                                                * mm-applied (multi-master). */
+    bool mm_proof;                            /* Export: the target announced CAPA
+                                               * mm-proof (multi-master). */
+    sds mm_proof_value;                       /* Import: the MVCCSTATE PROOF value of
+                                               * the source (multi-master). */
+    uint64_t mm_proof_lost;                   /* Import: replicationMMSlotProofLost()
+                                               * at the start (multi-master). */
     bool mm_elems;                            /* Export: the target applies MVCCSTATE
                                                * ELEMS (multi-master). */
     bool mm_held;                             /* Export: the target applies MVCCSTATE
@@ -1047,6 +1053,7 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->slot_ranges = slot_ranges;
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
     job->description = generateSlotMigrationJobDescription(job, source_node);
+    job->mm_proof_lost = replicationMMSlotProofLost();
 
     /* Mark all the slots as importing in the kvstore. During a swapdb load,
      * dbarray is the temporary db, not server.db, which still holds the old
@@ -1123,6 +1130,7 @@ void performSlotImportJobFailover(slotMigrationJob *job) {
             clusterAddSlot(server.cluster->myself, i);
         }
     }
+    replicationMMSlotProofTake(job->mm_proof_value, job->mm_proof_lost);
 
     /* 3) Update state and save config. */
     clearCachedClusterSlotsResponse();
@@ -2544,6 +2552,8 @@ void resetSlotMigrationJob(slotMigrationJob *job) {
 
     sdsfree(job->response_buf);
     job->response_buf = NULL;
+    sdsfree(job->mm_proof_value);
+    job->mm_proof_value = NULL;
     freeSlotMigrationJobAuth(job);
 }
 
@@ -2847,27 +2857,44 @@ void sendSyncSlotsCapa(slotMigrationJob *job) {
     ClientFlags old_flags = job->client->flag;
     job->client->flag.pushing = 1;
     int add_wins = replicationMMAddWins();
-    addReplyArrayLen(job->client, 4 + add_wins);
+    addReplyArrayLen(job->client, 5 + add_wins);
     addReplyBulkCString(job->client, "CLUSTER");
     addReplyBulkCString(job->client, "SYNCSLOTS");
     addReplyBulkCString(job->client, "CAPA");
     addReplyBulkCString(job->client, field);
+    addReplyBulkCString(job->client, "mm-proof");
     if (add_wins) addReplyBulkCString(job->client, "mm-add-wins");
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
-/* Multi-master: the source sends the progress values of the convergence check
- * of the slots of the job (MVCCSTATE APPLIED) when it pauses its writes for
- * the end of the migration, before the PAUSED message. Only when the target
- * announced CAPA mm-applied: a target of an older version refuses the item. */
-void slotExportSendMMApplied(slotMigrationJob *job) {
-    if (!job->mm_applied) return;
-    sds value = replicationMMSlotAppliedExport(job->slot_ranges);
-    if (!value) return;
+static void slotExportSendMMState(slotMigrationJob *job, const char *item, sds value) {
     addReplyArrayLen(job->client, 3);
     addReplyBulkCString(job->client, "MVCCSTATE");
-    addReplyBulkCString(job->client, "APPLIED");
+    addReplyBulkCString(job->client, item);
     addReplyBulkSds(job->client, value);
+}
+
+/* Multi-master: the MVCCSTATE PROOF item of the source of an import. The
+ * target takes it with the slots (performSlotImportJobFailover()), so the
+ * value of an import that fails is lost with the job. */
+void clusterSlotImportNoteProof(client *c, sds value) {
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!job || job->type != SLOT_MIGRATION_IMPORT || job->is_tracking_only) return;
+    sdsfree(job->mm_proof_value);
+    job->mm_proof_value = sdsdup(value);
+}
+
+/* Multi-master: when the source pauses its writes for the end of the
+ * migration, before the PAUSED message, it sends the progress values of the
+ * convergence check of the slots of the job (MVCCSTATE APPLIED), and which
+ * writes its data had (MVCCSTATE PROOF). Only when the target announced CAPA
+ * mm-applied or mm-proof: a target of an older version refuses the items. */
+void slotExportSendMMApplied(slotMigrationJob *job) {
+    sds proof = job->mm_proof ? replicationMMSlotProofExport(job->slot_ranges) : NULL;
+    if (proof) slotExportSendMMState(job, "PROOF", proof);
+    if (!job->mm_applied) return;
+    sds value = replicationMMSlotAppliedExport(job->slot_ranges);
+    if (value) slotExportSendMMState(job, "APPLIED", value);
 }
 
 /* Cleanup any finished slot migrations when we are over the max log length. */
@@ -2993,6 +3020,8 @@ void clusterCommandSyncSlotsAck(client *c) {
  * source after the first ACK (sendSyncSlotsCapa()). The fields:
  * - mm-applied (multi-master): the source sends the progress values of the
  *   convergence check of the slots (slotExportSendMMApplied()).
+ * - mm-proof (multi-master): the source sends which writes its data of the
+ *   slots had (slotExportSendMMApplied()).
  * - mm-add-wins: the target has mm-set-conflict add-wins. The migration fails
  *   if the source has another value.
  * Unknown fields are ignored. */
@@ -3003,6 +3032,7 @@ void clusterCommandSyncSlotsCapa(client *c) {
     int add_wins = 0;
     for (int i = 3; i < c->argc; i++) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-applied")) job->mm_applied = true;
+        if (!strcasecmp(objectGetVal(c->argv[i]), "mm-proof")) job->mm_proof = true;
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-add-wins")) add_wins = 1;
     }
     if (add_wins != replicationMMAddWins())
