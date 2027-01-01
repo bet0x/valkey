@@ -3003,6 +3003,77 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The TTL of keys whose values have only partial writes at the merge: the undo of the log leaves no value, and the runs of
+# the log make the key again. P merges from S first, then S merges from P, so each side is one time the side without the
+# writes.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    proc mmo_merge_from {r host port peer id} {
+        $peer set g:nk:end $id
+        $r replicaof add $host $port
+        wait_for_condition 100 100 {[$r get g:nk:end] eq $id && [status $r mm_merge_in_progress] == 0} else {fail "no merge"}
+        $r replicaof remove $host $port
+    }
+
+    test {MM ops: a merge keeps the TTL of a key that became empty or that an eviction removed, and that a partial write made again} {
+        set S [srv -1 client]
+        set P [srv 0 client]
+        set at [expr {[clock milliseconds] + 600000}]
+        $S zadd g:nk:z 1 b
+        $S hset g:nk:h b 1
+        $S zadd g:nk:del 1 b
+        $S zadd g:nk:persist 1 b
+        $S incr g:nk:s
+        $S hincrby g:nk:e a 1
+        foreach k {z h del persist s e} {$S pexpireat g:nk:$k $at}
+        $S persist g:nk:persist
+        $S zrem g:nk:z b
+        $S hdel g:nk:h b
+        $S zrem g:nk:persist b
+        $S del g:nk:del
+        foreach k {s e} {$S eval {server.set_repl(server.REPL_NONE); return server.call('del', KEYS[1])} 1 g:nk:$k}
+        $S zincrby g:nk:z 2 a
+        $S hincrby g:nk:h a 2
+        $S zincrby g:nk:del 2 a
+        $S zincrby g:nk:persist 2 a
+        $S incrby g:nk:s 2
+        $S hincrby g:nk:e a 2
+        set want [list z $at h $at del -1 persist -1 s $at e $at]
+        set ttls {{r} {set o {}; foreach k {z h del persist s e} {lappend o $k [$r pexpiretime g:nk:$k]}; set o}}
+        assert_equal $want [apply $ttls $S]
+        mmo_merge_from $P [srv -1 host] [srv -1 port] $S empty-p
+        assert_equal $want [apply $ttls $P]
+        mmo_merge_from $S [srv 0 host] [srv 0 port] $P empty-s
+        assert_equal $want [apply $ttls $S]
+        assert_equal {{a 2} {a 2} 2 {a 2}} [list [$S zrange g:nk:z 0 -1 withscores] [$S hgetall g:nk:h] [$S get g:nk:s] [$S hgetall g:nk:e]]
+    }
+
+    test {MM ops: a merge takes the TTL of a peer key that has only partial writes when this node has a newer element} {
+        set S [srv -1 client]
+        set P [srv 0 client]
+        set at [expr {[clock milliseconds] + 600000}]
+        $S zincrby g:nk:pz 2 a
+        $S hincrby g:nk:ph a 2
+        $S hincrby g:nk:pe a 1
+        foreach k {pz ph pe} {$S pexpireat g:nk:$k $at}
+        $S eval {server.set_repl(server.REPL_NONE); return server.call('del', KEYS[1])} 1 g:nk:pe
+        $S hincrby g:nk:pe a 2
+        $P zadd g:nk:pz 3 c
+        $P hset g:nk:ph c 3
+        $P hset g:nk:pe c 3
+        mmo_merge_from $P [srv -1 host] [srv -1 port] $S only-p
+        foreach k {pz ph pe} {assert_equal [list $k $at] [list $k [$P pexpiretime g:nk:$k]]}
+        mmo_merge_from $S [srv 0 host] [srv 0 port] $P only-s
+        foreach k {pz ph pe} {
+            assert_equal [list $k $at] [list $k [$S pexpiretime g:nk:$k]]
+            assert_equal [mmo_state $S g:nk:$k] [mmo_state $P g:nk:$k]
+        }
+        assert_equal {a 2 c 3} [$P zrange g:nk:pz 0 -1 withscores]
+        assert_equal {a 2 c 3} [lsort -stride 2 [$P hgetall g:nk:ph]]
+    }
+}
+}
+
 # A gets frames with C as its primary (a node with a primary sets a TTL that is before the clock of the write, and does
 # not delete the key; the link to C does not come up, C needs a password), B gets other frames, then a full sync with
 # merge between A and B.

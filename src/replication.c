@@ -4602,6 +4602,8 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
 static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi);
 static void mvccMergeNoteLoadedKey(int dbid, sds key, robj *val);
+static void mvccMergeNoteUndoneKey(int dbid, sds key);
+static int mvccMergeUndone(sds mvcc_key);
 static void mvccMergeFreeLoadedKeys(void);
 static void mvccFreePeerKeyElems(void);
 static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, const rdbSaveInfo *rsi);
@@ -14723,7 +14725,10 @@ static void mmMergeHoldPeerOps(void) {
 static int mvccMergeLoadedKeySteps(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
     mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
     mvccMergeNoteLoadedKey(db->id, key, *valp);
-    if (!mvccMergePeerOps(db->id, key, valp, expire, rsi)) return 0;
+    if (!mvccMergePeerOps(db->id, key, valp, expire, rsi)) {
+        mvccMergeNoteUndoneKey(db->id, key);
+        return 0;
+    }
     if (mvccMergeLoadedCollection(db, key, *valp, *expire, rsi)) return 0;
     return mvccMergeLoadedKey(db, key, *valp, expire, rsi);
 }
@@ -14864,7 +14869,7 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
         mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
     } else if (mvccMergeOldPeerTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
         mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
-        mvcc_merge_old_deletes++;
+        mvcc_merge_old_deletes += !mvccMergeUndone(mvcc_key);
     } else if (mvccMergeOldPeerValueTombstone((int)dbid, keyobj, rsi, mvcc_key)) {
         sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
         mvcc_merge_tomb_deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
@@ -27030,6 +27035,26 @@ static void mvccMergeNoteLoadedKey(int dbid, sds key, robj *val) {
     if (dictAdd(mvcc_merge_loaded, mk, NULL) != DICT_OK) sdsfree(mk);
 }
 
+/* Mark the loaded key (mvccMergeNoteLoadedKey()) whose peer value had only partial writes: the undo of the peer log left
+ * no value (mvccMergePeerOps()), so the load compared nothing, and the peer has no base value of the key. Its element
+ * entry still has the clocks and the TTL of the key. The step of the peer key clock merges them
+ * (mvccMergePeerKeyClock()), and the runs of the log then make the value again. */
+static void mvccMergeNoteUndoneKey(int dbid, sds key) {
+    if (mvcc_merge_loaded == NULL) return;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mk = mvccComposeKey(dbid, &keyobj);
+    dictEntry *de = dictFind(mvcc_merge_loaded, mk);
+    if (de) dictSetVal(mvcc_merge_loaded, de, mvcc_merge_loaded);
+    sdsfree(mk);
+}
+
+/* Return 1 if the undo of the peer log removed the loaded peer value of the key (mvccMergeNoteUndoneKey()). */
+static int mvccMergeUndone(sds mvcc_key) {
+    dictEntry *de = mvcc_merge_loaded ? dictFind(mvcc_merge_loaded, mvcc_key) : NULL;
+    return de != NULL && dictGetVal(de) != NULL;
+}
+
 /* The value of this node has each write that the GC mark of the peer shows for the key mk, in the value or in its log: the
  * mark does not come to this node, because it would take these entries out of the log (mvccMergeGcMarksEnd()). */
 static void mvccMergeNoteOwnMark(sds mk) {
@@ -27069,14 +27094,15 @@ static int mvccMergePartialMissing(int dbid, robj *keyobj, sds mvcc_key, uint64_
 }
 
 /* Return 1 if the peer key clock ts of a key is no delete: the peer removed the key without a delete (mvccPartialGet()),
- * or made it again after that, and the load compared its value. The element clocks that the peer still has are deletes of
- * elements: a local collection then merges with them as with an empty peer collection. A key with a list state on the peer
- * keeps the rules of the list merge. Without that state the peer knows nothing of the list. A key that is missing on both
- * nodes merges its clocks as a deleted key, so both nodes have the same clocks (mvccMergePartialMissing()). */
+ * or made it again after that, and the load compared its value (not if the undo of its log removed that value,
+ * mvccMergeUndone()). The element clocks that the peer still has are deletes of elements: a local collection then merges
+ * with them as with an empty peer collection. A key with a list state on the peer keeps the rules of the list merge.
+ * Without that state the peer knows nothing of the list. A key that is missing on both nodes merges its clocks as a
+ * deleted key, so both nodes have the same clocks (mvccMergePartialMissing()). */
 static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
     if (since == 0 || ts > since || mvccFindPeerList(rsi, mvcc_key) != NULL) return 0;
-    if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 1;
+    if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key) && !mvccMergeUndone(mvcc_key)) return 1;
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (local == NULL) return 0;
     if (mvccIsCollection(local) && mvccFindPeerKeyElems(rsi, mvcc_key) != NULL) mvccMergeCollectionAtTombstone(dbid, keyobj, rsi, mvcc_key, ts);
@@ -27136,10 +27162,13 @@ static int mvccListBaseOlder(uint64_t ts, const char *tie_break, uint64_t base, 
  * (mvccMergeCollectionAtTombstone()) can change the key: a collection with an element entry, if the peer has an
  * element entry with the clock ts or ts is newer than the local reset clock; a list with a list state, if the peer has a
  * list state or ts is newer than the local base clock. The merge then removes only the elements that are older than the
- * delete of the peer, as the replay of the delete does (mvccApplyOldKeyDelete()). */
+ * delete of the peer, as the replay of the delete does (mvccApplyOldKeyDelete()). A peer key whose value the undo of its
+ * log removed (mvccMergeUndone()) has no delete at ts: only its element entry merges (element clocks, reset clock, TTL). */
 static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
-    if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 0;
+    int undone = mvccMergeUndone(mvcc_key);
+    if (!undone && mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 0;
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (undone && (local == NULL || local->type == OBJ_LIST)) return 0;
     if (local == NULL) return mvccMergeSeenTombstones(dbid, keyobj, rsi, mvcc_key, local);
     if (local->type == OBJ_LIST) {
         uint64_t base;
@@ -27154,7 +27183,7 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
     const char *tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &tie_buf);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     if (pe && pe->key.ts == ts && mvccTieBreakEqual(pe->key.tie_break, tb)) return 1;
-    return mvccClockIsNewer(ts, tb, &le->reset);
+    return !undone && mvccClockIsNewer(ts, tb, &le->reset);
 }
 
 /* A peer key clock that is not newer than the local key clock, of a key that is not a collection or a list here, with

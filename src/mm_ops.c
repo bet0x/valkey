@@ -6939,6 +6939,29 @@ int mmOpsMergeGoneAfter(sds mk, uint64_t ts) {
     return 0;
 }
 
+/* Run the entry en of the key k in a merge (mmOpsMergeEnd()). The merge undid the partial writes of both sides. If that
+ * removed the key, the run makes it again. The key then gets the TTL that was in force at the clock of en: the TTL of the
+ * last TTL write before en, if it did not end and no full write or delete came after it. Each node that applied the writes
+ * in the stream gave it that TTL too (mvccApplyOpTTLRegister()). A TTL write that is newer than en comes later in the
+ * sequence s. */
+static void mmoMergeRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
+    int existed = dbFind(createDatabaseIfNeeded(k->dbid), objectGetVal(k->key)) != NULL;
+    mmoRun(k, en, s);
+    if (existed && !(en->flags & MMO_EXPIRED)) return;
+    robj *o = dbFind(createDatabaseIfNeeded(k->dbid), objectGetVal(k->key));
+    if (o == NULL || objectGetExpire(o) != -1) return;
+    long long ttl;
+    if (s->pending && s->w[s->iw].has_before) {
+        ttl = s->w[s->iw].before;
+    } else {
+        uint64_t wts;
+        sds wtb = NULL;
+        if (!replicationMMTtlWriteBefore(k->dbid, k->key, en->ts, en->tb, &wts, &wtb, &ttl)) return;
+        sdsfree(wtb);
+    }
+    if (ttl > (long long)(en->ts / 1000) && mmoSetTtl(k, ttl)) s->changed = 1;
+}
+
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
  * the target exists with an integer value, no TTL of the key ends before their clocks, no one expired the key in its last
  * run, no TTL write of the runs s is between them (mmoRun() gives the key its TTL there, mmoSeqCross()), and no partial
@@ -7077,7 +7100,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             if (!mmoMergeBelow(en, kfloor) && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
                 if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
                 late += en->ts < kfloor;
-                mmoRun(k, en, &seq);
+                mmoMergeRun(k, en, &seq);
                 if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb, 1))
                     mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 else
@@ -7102,7 +7125,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             en->flags &= ~MMO_LOCAL_KEPT;
             late += en->ts < kfloor;
             en->late = 0;
-            mmoRun(k, en, &seq);
+            mmoMergeRun(k, en, &seq);
             mmoInsertSorted(k, en);
             applied++;
             replicationMMMergeYield(1);
