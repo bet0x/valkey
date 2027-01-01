@@ -8778,7 +8778,7 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
 
 /* Function called at startup to load RDB or AOF file in memory.
  * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
- * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCSTATE records), the
+ * After an AOF load, the MVCC state comes from the AOF (replicationMMFileLoaded() and MVCCSTATE records), the
  * upstreams from their state file, and the other multi-master state from the mark of a clean shutdown at the end of
  * the AOF, if it has one (replicationMMAofShutdownLoad()).
  * A plain node (replicationMMLoadKeepsState() is 0) keeps only the data: it drops the multi-master state of the file. */

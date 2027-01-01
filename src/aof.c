@@ -2994,7 +2994,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
             ret = AOF_FAILED;
             goto cleanup;
         }
-        if (rdb_ret == RDB_OK) replicationMMAofBaseLoaded(&rsi);
+        if (rdb_ret == RDB_OK) replicationMMFileLoaded(&rsi);
         rdbFreeSaveInfo(&rsi);
         if (rdb_ret != RDB_OK) {
             if (old_style)

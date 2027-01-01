@@ -467,6 +467,25 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
     }
 
+    test "MM cluster away: a node that loads an old RDB with DEBUG RELOAD NOSAVE deletes nothing in the peer cluster" {
+        R 1 SET "{$tag1}changed" old
+        waitForBgsave [srv -1 client]
+        R 1 SAVE
+        R 1 SET "{$tag1}changed" new
+        mmca_fill reload [list $tag1] $A $B {1} {4}
+        set before [mmca_sum $B mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        R 1 DEBUG RELOAD NOSAVE
+        assert_equal {0 old} [list [mmca_count {1} *reload:*] [R 1 GET "{$tag1}changed"]]
+        mmca_pad [concat $A $B]
+        mmca_gc $A
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {assert_equal 60 [mmca_count $c *reload:*]}
+        foreach n {1 4} {assert_equal new [R $n GET "{$tag1}changed"]}
+        assert_equal $before [mmca_sum $B mm_away_keys_removed]
+    }
+
     test "MM cluster away: a key that a node lost and that got a write of the peer cluster is not a delete" {
         mmca_fill zz [list $tag0] $A $B {0} {3}
         for {set i 0} {$i < 10} {incr i} {

@@ -24721,12 +24721,12 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held, int floors)
     return ret;
 }
 
-/* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup, on a multi-master node
+/* The base of an AOF (RDB preamble), or the RDB of DEBUG RELOAD NOSAVE, is loaded: take its MVCC state, as from an RDB at startup, on a multi-master node
  * and from the base of a node with the multi-master rules (AUX mm-rules: a replica of a multi-master node). The origin
  * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup); with
- * multi-master off it is only noted (replicationMMNoteLoadedOrigin()). A later load (DEBUG LOADAOF) takes only the
- * frame clock of the base. */
-void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
+ * multi-master off it is only noted (replicationMMNoteLoadedOrigin()). A later load (DEBUG LOADAOF, DEBUG RELOAD) takes
+ * only the frame clock of the base. */
+void replicationMMFileLoaded(const rdbSaveInfo *rsi) {
     int mm = server.active_replica && server.multi_master;
     replicationMMNoteLoadedOrigin(rsi);
     if (rsi == NULL || (!mm && !rsi->mm_rules)) return;
@@ -50767,7 +50767,8 @@ static void mmMissingUpTo(uint64_t clock) {
 }
 
 /* This node removes a key without a clock (an eviction, a write of a script or a module that does not go to the
- * replicas), or a merge does not take a key of the peer RDB (a database that this node does not have): from now on its missing keys with an older clock prove no delete. */
+ * replicas), a merge does not take a key of the peer RDB (a database that this node does not have), or a debug command
+ * loads a file that can be older than the data: from now on its missing keys with an older clock prove no delete. */
 void replicationMMKeyMissingNote(void) {
     if (!server.active_replica || !server.multi_master) return;
     uint64_t now = (uint64_t)ustime();

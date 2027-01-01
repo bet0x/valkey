@@ -738,7 +738,12 @@ void debugCommand(client *c) {
         if (flush) flags |= RDBFLAGS_EMPTY_DATA;
 
         protectClient(c);
-        int ret = rdbLoad(server.rdb_filename, NULL, flags);
+        int from_file = !save && flush;
+        rdbSaveInfo file_rsi = RDB_SAVE_INFO_INIT;
+        int ret = rdbLoad(server.rdb_filename, from_file ? &file_rsi : NULL, flags);
+        if (from_file && ret == RDB_OK) replicationMMFileLoaded(&file_rsi);
+        rdbFreeSaveInfo(&file_rsi);
+        if (!save) replicationMMKeyMissingNote();
         if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(0);
         unprotectClient(c);
         if (ret != RDB_OK) {
@@ -761,6 +766,7 @@ void debugCommand(client *c) {
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
         int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
+        if (server.aof_state == AOF_OFF) replicationMMKeyMissingNote();
         if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(1);
         replicationMMFrameClockFloor();
         unprotectClient(c);

@@ -4383,7 +4383,7 @@ void replicationMMAofFed(robj **argv, int argc);
 void replicationMMAofNewFile(void);
 void replicationMMAofAnnotation(const char *line);
 int replicationMMRewriteAof(rio *aof);
-void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi);
+void replicationMMFileLoaded(const rdbSaveInfo *rsi);
 void replicationMMFrameClockFloor(void);
 void replicationMMAofLoadStart(void);
 void replicationMMAofCommandLoaded(client *c);
