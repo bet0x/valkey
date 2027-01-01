@@ -842,9 +842,14 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_morethan [status r mm_ops_keys] 0
     }
 
-    test {MM ops: multi-master no removes the logs of partial writes} {
-        assert_morethan [status r mm_ops_keys] 0
+    test {MM ops: multi-master no keeps the logs of partial writes until MULTIMASTER CLEARSTATE, and makes no new ones} {
+        set keys [status r mm_ops_keys]
+        assert_morethan $keys 0
         r config set multi-master no
+        assert_equal $keys [status r mm_ops_keys]
+        r append o:plain x
+        assert_equal $keys [status r mm_ops_keys]
+        r multimaster clearstate
         assert_equal 0 [status r mm_ops_keys]
         assert_equal 0 [status r mm_ops_entries]
         r append o:plain x

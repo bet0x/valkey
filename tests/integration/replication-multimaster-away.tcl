@@ -1575,6 +1575,8 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
             set full [count_log_message 0 "Full resync from primary"]
             set state {{n} {list [status $n mm_partial_held] [status $n mm_digest] [lsort [split [$n debug mm-gc-mark hs] ,]] [lsort [split [$n debug mm-gc-mark hh] ,]] [$n get hs] [$n hget hh f]}}
             mma_third_hold $nodes $net
+            # Each node removes its marks by its own age limit: with another limit than A, R can keep a mark that A removed.
+            $A config set mvcc-tombstone-max-age [lindex [$R config get mvcc-tombstone-max-age] 1]
             foreach load {0 1} {
                 if {$load} {$R debug loadaof}
                 wait_for_condition 100 100 {[apply $state $R] eq [apply $state $A]} else {fail "hold (load $load): [apply $state $A], [apply $state $R]"}
