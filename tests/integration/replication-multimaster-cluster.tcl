@@ -458,6 +458,9 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
             fail "the node did not drop the MVCC state of the slot after the pause"
         }
         verify_log_message -3 "*dropping the MVCC state of 1 slots that another node owns*" 0
+        wait_for_condition 100 100 {[mm_cluster_merges_done 3 1]} else {
+            fail "the merge after the pause does not end: [s -3 mm_cluster_merge]"
+        }
         mm_take_slot 3 $slot {1}
     }
 

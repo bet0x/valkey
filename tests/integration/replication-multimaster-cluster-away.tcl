@@ -110,6 +110,16 @@ proc mmca_wait_claimed {as bs} {
     }
 }
 
+# Wait until the GC of the nodes removed all element clocks. It does that when a heartbeat tells that the peers have the writes. After a
+# cut that comes before this heartbeat, a partial write (HINCRBY) in the log of a key holds the clocks of its other fields.
+proc mmca_wait_clocks_gone {idxs} {
+    foreach i $idxs {
+        wait_for_condition 100 100 {[s -$i mvcc_element_clocks] == 0} else {
+            fail "node $i has [s -$i mvcc_element_clocks] element clocks before the cut"
+        }
+    }
+}
+
 # The lowest clock of the heartbeats that node i got from the origins ids (mm_origin_<n>, clock), 0 without one. A node has only
 # links to the nodes that own its slots.
 proc mmca_claim {i ids} {
@@ -217,6 +227,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         }
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
         mmca_wait_claimed $A $B
+        if {$gc} {mmca_wait_clocks_gone $B}
         mmca_cut {0 1 2} {3 4 5}
         foreach tag $tags n $B {
             R $n HSET "{$tag}h:rem$gc" n1 v
