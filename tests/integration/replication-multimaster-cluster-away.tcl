@@ -1057,3 +1057,89 @@ mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1}} {tags {"repl external:skip cl
         foreach i {0 1 2} {assert_equal {115 7} [R $i MGET "{x}cnt" "{x}own"]}
     }
 }
+
+# Move the slot of tag between two nodes of a cluster, and wait until the new owner has all keys of it.
+proc mmca_move {tag from to} {
+    set slot [R $from CLUSTER KEYSLOT "{$tag}"]
+    set keys [R $from CLUSTER COUNTKEYSINSLOT $slot]
+    R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
+    wait_for_condition 200 50 {
+        [R $to CLUSTER COUNTKEYSINSLOT $slot] == $keys && [R $from CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+        [lsearch -exact [mmca_slot_owners $to $slot] [srv -$to port]] >= 0 && [lsearch -exact [mmca_slot_owners $from $slot] [srv -$to port]] >= 0
+    } else {
+        fail "slot $slot did not move"
+    }
+}
+
+# The port of the owner of a slot in the view of node i.
+proc mmca_slot_owners {i slot} {
+    foreach r [R $i CLUSTER SLOTS] {
+        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} {return [lindex $r 2 1]}
+    }
+    return {}
+}
+
+# Wait until each node read the map of the other cluster two times more: the first read can be older than now.
+proc mmca_maps_read {idxs} {
+    foreach i $idxs {set from($i) [s -$i mm_cluster_map_refreshes]}
+    foreach i $idxs {
+        wait_for_condition 400 100 {[s -$i mm_cluster_map_refreshes] >= $from($i) + 2} else {fail "node $i reads no map"}
+    }
+}
+
+# The number of merges that the nodes asked for because slots moved while frames could be lost.
+proc mmca_move_merges {idxs} {
+    set n 0
+    foreach i $idxs {incr n [count_log_message -$i "moved to node .* while frames could be lost"]}
+    return $n
+}
+
+# The same layout as the first pair. Before the cut, the nodes that get the slots have links or merges with the nodes of the
+# other cluster, so the new owners are no first contact. The repair after a divergence is off: it would hide a lost write.
+mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: the frames that the old owner of a slot lost come from the new owner, also if the nodes merged before" {
+        set A {0 1}
+        set B {3 4}
+        foreach i {0 1 2 3 4 5} {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        lassign [mmca_tags 0 5] stay ta tb tc td
+        # The slot of tc stays on R4, so R0 and R4 have a link. The slot of ta goes to R1 and back: R1 and R3 merged, without a link now.
+        mmca_move $tc 3 4
+        mmca_move $ta 0 1
+        wait_for_condition 200 100 {[mmca_sum $A mm_cluster_synced_origins] == 4 && [mmca_sum $B mm_cluster_synced_origins] == 4} else {
+            fail "the new links did not merge"
+        }
+        mmca_move $ta 1 0
+        wait_for_condition 200 100 {[mmca_sum {0 1 3 4} active_upstream_runtime_links] == 6} else {fail "the links do not fit the slots"}
+        mmca_fill m [list $stay $ta $tb] $A $B {0 0 0} {3 3 3}
+        # A move while no frame is lost asks for no merge.
+        mmca_maps_read {0 1 3 4}
+        set merges [mmca_move_merges {0 1 3 4}]
+        mmca_move $td 3 4
+        mmca_maps_read {0 1 3 4}
+        assert_equal $merges [mmca_move_merges {0 1 3 4}]
+
+        mmca_cut {0 1 2} {3 4 5}
+        foreach tag [list $ta $tb] {
+            for {set i 0} {$i < 10} {incr i} {
+                R 0 SET "{$tag}a:$i" a
+                R 3 SET "{$tag}b:$i" b
+            }
+        }
+        mmca_move $ta 0 1
+        mmca_move $tb 3 4
+        mmca_delete m [list $stay $ta $tb] {0 1 0}
+        mmca_pad [concat $A $B]
+        mmca_gc $A
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {20 20} [list [mmca_count $c "{$ta}\[ab\]:*"] [mmca_count $c "{$tb}\[ab\]:*"]]
+            assert_equal {0 50 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
+        }
+        assert {[mmca_move_merges {0 1 3 4}] > $merges}
+    }
+}

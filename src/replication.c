@@ -6115,6 +6115,7 @@ typedef struct mmOriginProgress {
     uint64_t peer_members;
     int peer_closed;
     int gap;
+    time_t gap_time; /* The time of the last request of a merge from the origin. */
     int direct;
     int heartbeat;
     time_t updated;
@@ -12196,6 +12197,7 @@ static mmRepairRequest *mmRepairRequestAdd(const char *host, int port, sds origi
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->gap = 1;
+    p->gap_time = server.unixtime;
     p->updated = server.unixtime;
     int own = reason == MM_ASK_HOLE && !full;
     int session = own || (full && !mmClusterProto());
@@ -32159,6 +32161,22 @@ typedef struct mmGoneNode {
     char id[CLUSTER_NAMELEN + 1];
 } mmGoneNode;
 
+/* Slots of this node went from the node from to the node to in the map of a peer cluster (mmPeerClusterMoveNote()), or this
+ * node got slots that the node to owns there (from is empty). The frames between this node and the old owner can be lost,
+ * and the repair of the old owner does not bring them: the new owner has the data of the slots. time: the clock of this node
+ * at the change. For each direction, lost tells that a merge with the new owner is necessary, and done that it is not or
+ * that it is asked. out: the new owner merges from this node. in: this node merges from the new owner. */
+typedef struct mmSlotMove {
+    char from[CLUSTER_NAMELEN + 1];
+    char to[CLUSTER_NAMELEN + 1];
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t time;
+    int out_lost;
+    int out_done;
+    int in_lost;
+    int in_done;
+} mmSlotMove;
+
 /* A peer cluster (multi-master-peers, 008): its slot map from CLUSTER SLOTS, and the frames of this node that wait for
  * a new map (after -MMMOVED, or for a slot without a known owner). A standalone seed (no cluster support) is a peer
  * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). For a standalone
@@ -32206,6 +32224,7 @@ typedef struct mmPeerCluster {
     long long relay_progress_ms;
     mmFlowSource mm_flow;
     list *gone;
+    list *moves;         /* mmSlotMove */
     long long dead_read; /* Monotonic ms of the last read of CLUSTER NODES for mm-dead-node-timeout, 0: none. */
     int nodes_sent;
     sds nodes_reply;
@@ -37036,6 +37055,7 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     zfree(pc->owner);
     listRelease(pc->moved);
     listRelease(pc->gone);
+    listRelease(pc->moves);
     sdsfree(pc->rbuf);
     sdsfree(pc->seed_host);
     sdsfree(pc->conn_host);
@@ -37465,6 +37485,178 @@ static int mmPeerClusterNodeOfId(mmPeerNode *nodes, int count, const char *id) {
 
 static void mmClusterSyncTargets(void);
 
+/* Return the note of a move of slots between two nodes of a peer cluster, a new one if there is none. The note counts from now.
+ * A direction that is done starts again. */
+static mmSlotMove *mmPeerClusterMoveAdd(mmPeerCluster *pc, const char *from, const char *to, const char *origin) {
+    listIter li;
+    listNode *ln;
+    mmSlotMove *m = NULL;
+    listRewind(pc->moves, &li);
+    while (m == NULL && (ln = listNext(&li)) != NULL) {
+        m = listNodeValue(ln);
+        if (strcmp(m->from, from) || strcmp(m->to, to)) m = NULL;
+    }
+    if (m == NULL) {
+        m = zcalloc(sizeof(*m));
+        valkey_strlcpy(m->from, from, sizeof(m->from));
+        valkey_strlcpy(m->to, to, sizeof(m->to));
+        listAddNodeTail(pc->moves, m);
+    }
+    if (origin) valkey_strlcpy(m->origin, origin, sizeof(m->origin));
+    m->time = (uint64_t)ustime();
+    if (m->time < server.mvcc_clock) m->time = server.mvcc_clock;
+    if (m->out_done) m->out_lost = m->out_done = 0;
+    if (m->in_done) m->in_lost = m->in_done = 0;
+    return m;
+}
+
+/* The link to the node with this ID in a peer cluster, or NULL. */
+static valkeyUpstreamRuntime *mmPeerClusterRuntimeOfId(mmPeerCluster *pc, const char *id) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster == pc && runtime->mm_node_id && !strcmp(runtime->mm_node_id, id)) return runtime;
+    }
+    return NULL;
+}
+
+/* Return 1 if frames of this node for the link were lost since the time since, and no merge brought them yet or it came
+ * after that time. */
+static int mmClusterLinkLost(const valkeyUpstreamRuntime *runtime, time_t since) {
+    return runtime && (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending ||
+                       (since && runtime->repair_requested_at >= since));
+}
+
+/* A new map of a peer cluster (nodes, owner) takes the place of the map of pc: note each pair of an old and a new owner of
+ * slots of this node. Frames were lost if the old owner lost them since the last map, or if it has no link to this node now
+ * (it cannot tell). If they are lost later, mmPeerClusterMoveCheck() sees it. A note that still waits for the old owner goes on
+ * to the new one. */
+static void mmPeerClusterMoveNote(mmPeerCluster *pc, mmPeerNode *nodes, int count, const int16_t *owner) {
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    unsigned char *seen = zcalloc((size_t)pc->nodes_count * count + 1);
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        int a = pc->owner[slot], b = owner[slot];
+        if (!(own[slot / 8] & (1 << (slot % 8))) || a < 0 || b < 0 || seen[a * count + b]) continue;
+        seen[a * count + b] = 1;
+        if (!strcmp(pc->nodes[a].id, nodes[b].id)) continue;
+        valkeyUpstreamRuntime *runtime = pc->nodes[a].runtime;
+        sds origin = runtime ? (runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id) : NULL;
+        mmOriginProgress *p = origin ? mmOriginProgressLookup(origin, 0) : NULL;
+        int out = mmClusterLinkLost(runtime, pc->map_time);
+        int in = origin == NULL || mmPeerLinkOf(origin) == NULL || (p && (p->gap || p->gap_time >= pc->map_time));
+        listIter li;
+        listNode *ln;
+        listRewind(pc->moves, &li);
+        unsigned long left = listLength(pc->moves);
+        while (left-- && (ln = listNext(&li)) != NULL) {
+            mmSlotMove *o = listNodeValue(ln);
+            if (strcmp(o->to, pc->nodes[a].id) || !strcmp(o->from, nodes[b].id)) continue;
+            mmSlotMove *m = mmPeerClusterMoveAdd(pc, o->from, nodes[b].id, o->origin);
+            m->out_lost |= o->out_lost;
+            m->in_lost |= o->in_lost;
+        }
+        mmSlotMove *m = mmPeerClusterMoveAdd(pc, pc->nodes[a].id, nodes[b].id, origin);
+        m->out_lost |= out;
+        m->in_lost |= in;
+    }
+    zfree(seen);
+}
+
+/* The slots of this node at the last check of mmClusterMoveGained(). */
+static unsigned char mm_cluster_own_last[CLUSTER_SLOTS / 8];
+static int mm_cluster_own_last_known = 0;
+
+/* This node got slots from another node of its cluster. The last owner can have lost frames for the owners of the slots in
+ * the peer clusters, and this node does not know it: see mmPeerClusterMoveCheck(). A promotion has its own repair
+ * (mm_restart_repair). */
+static void mmClusterMoveGained(const unsigned char *own) {
+    if (mm_cluster_own_last_known && memcmp(own, mm_cluster_own_last, sizeof(mm_cluster_own_last))) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerCluster *pc = listNodeValue(ln);
+            if (pc->owner == NULL || pc->standalone_map) continue;
+            unsigned char *seen = zcalloc(pc->nodes_count + 1);
+            for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+                int bit = 1 << (slot % 8), b = pc->owner[slot];
+                if (!(own[slot / 8] & bit) || (mm_cluster_own_last[slot / 8] & bit) || b < 0 || seen[b]) continue;
+                seen[b] = 1;
+                mmPeerClusterMoveAdd(pc, "", pc->nodes[b].id, NULL);
+            }
+            zfree(seen);
+        }
+    }
+    memcpy(mm_cluster_own_last, own, sizeof(mm_cluster_own_last));
+    mm_cluster_own_last_known = 1;
+}
+
+/* The state of the frames of a note that is not lost yet:
+ * - out: no frame is lost when the claim of this node passes the time of the note
+ * - in: the same with the claim of the old owner, or the old owner left with all its frames sent (mm-unlink)
+ * - slots that this node got: the link to the owner is up and has no loss, so there was no cut. A map that cannot be read
+ *   shows a cut. */
+static void mmSlotMoveState(mmPeerCluster *pc, mmSlotMove *m, valkeyUpstreamRuntime *to) {
+    if (m->from[0] == '\0') {
+        if (pc->error) m->out_lost = m->in_lost = 1;
+        if (pc->error || !upstreamRuntimeLinkIsUp(to)) return;
+        if (!m->out_lost) m->out_done = 1;
+        if (!m->in_lost) m->in_done = 1;
+        return;
+    }
+    valkeyUpstreamRuntime *from = mmPeerClusterRuntimeOfId(pc, m->from);
+    if (!m->out_lost) {
+        m->out_lost = mmClusterLinkLost(from, 0);
+        if (!m->out_lost && (from == NULL || mm_cluster_claim >= m->time)) m->out_done = 1;
+    }
+    if (!m->in_lost) {
+        sds origin = sdsnew(m->origin);
+        mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+        sdsfree(origin);
+        m->in_lost = p && p->gap;
+        if (!m->in_lost && (p == NULL || p->clock >= m->time)) m->in_done = 1;
+    }
+}
+
+/* Ask for the merges with the new owners of moved slots (mmSlotMove), one time for each note and direction. The notes of a
+ * node that owns no slot of this node now are not necessary: a later move has its own notes. */
+static void mmPeerClusterMoveCheck(mmPeerCluster *pc, const unsigned char *own) {
+    if (pc->owner == NULL || listLength(pc->moves) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(pc->moves, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmSlotMove *m = listNodeValue(ln);
+        int idx = mmPeerClusterNodeOfId(pc->nodes, pc->nodes_count, m->to), owner = 0;
+        for (int slot = 0; idx >= 0 && !owner && slot < CLUSTER_SLOTS; slot++)
+            owner = pc->owner[slot] == idx && (own[slot / 8] & (1 << (slot % 8)));
+        valkeyUpstreamRuntime *to = owner ? pc->nodes[idx].runtime : NULL;
+        if (!owner) {
+            listDelNode(pc->moves, ln);
+            continue;
+        }
+        if (to == NULL) continue;
+        mmSlotMoveState(pc, m, to);
+        if (m->out_lost && !m->out_done) {
+            serverLog(LL_NOTICE, "Slots of this node moved to node %s:%d while frames could be lost: it merges from this node.", to->host, to->port);
+            to->repair_requested_at = server.unixtime;
+            to->repair_pending = 1;
+            if (upstreamRuntimeLinkIsUp(to)) upstreamRuntimeRequestPeerFullResync(to);
+            m->out_done = 1;
+        }
+        if (m->in_lost && !m->in_done && to->peer_origin_id && upstreamRuntimeLinkIsUp(to)) {
+            serverLog(LL_NOTICE, "Slots of this node moved to node %s:%d while frames could be lost: a merge from it is queued.", to->host, to->port);
+            mmClusterSyncedRemove(to->peer_origin_id);
+            mmRepairQueueAdd(to->host, to->port, to->peer_origin_id, 0, 0, MM_ASK_LOST_FRAMES, 0);
+            m->in_done = 1;
+        }
+        if (m->out_done && m->in_done) listDelNode(pc->moves, ln);
+    }
+}
+
 /* Read the extra fields of a node entry of a CLUSTER SLOTS reply (RESP2: the map is an array of name and value pairs)
  * and keep the values of "ip" and "hostname". The other fields are skipped. */
 static int mmPeerClusterReadEndpoints(mmResp *r, long long fields, const char **ip, size_t *ip_len, const char **hostname, size_t *hostname_len) {
@@ -37696,6 +37888,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     if (standalone && pc->standalone_map && pc->nodes_count == 1 && count == 1 &&
         (strcmp(pc->nodes[0].host, nodes[0].host) || pc->nodes[0].port != nodes[0].port))
         mmPeerClusterStandaloneReplaced(pc, &pc->nodes[0], &nodes[0]);
+    if (!standalone && !pc->standalone_map && pc->owner) mmPeerClusterMoveNote(pc, nodes, count, owner);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     zfree(pc->owner);
     pc->nodes = nodes;
@@ -38371,6 +38564,8 @@ static void mmClusterSyncPeerList(void) {
             pc->moved->free = freeRReplayPendingFrame;
             pc->gone = listCreate();
             pc->gone->free = mmGoneNodeFree;
+            pc->moves = listCreate();
+            pc->moves->free = zfree;
             mvccNextLocalClock();
             mmProofOwnFramesLost();
             serverLog(LL_NOTICE, "Peer cluster %s:%d added.", pc->seed_host, pc->seed_port);
@@ -38487,6 +38682,7 @@ static void mmClusterSyncTargets(void) {
     if (!mmClusterActive()) return;
     unsigned char own[CLUSTER_SLOTS / 8];
     mmClusterOwnSlots(own);
+    mmClusterMoveGained(own);
     int all_maps = 1;
     listIter li;
     listNode *ln;
@@ -38563,6 +38759,7 @@ static void mmClusterSyncTargets(void) {
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
         mmPeerClusterRouteMoved(pc);
+        mmPeerClusterMoveCheck(pc, own);
         if (!pc->repair || pc->owner == NULL || listLength(pc->moved) > 0) continue;
         pc->repair = 0;
         listIter ri;
@@ -39853,6 +40050,7 @@ static void mmClusterCron(void) {
     mmPeerNodesSave();
     if (!mmClusterActive()) {
         if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
+        mm_cluster_own_last_known = 0;
         mmClusterSyncedClear();
         mmRelayCron();
         return;
