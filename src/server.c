@@ -5660,11 +5660,12 @@ int prepareForShutdown(client *c, int flags) {
 
     /* If we have any replicas, let them catch up the replication offset before
      * we shut down, to avoid data loss. */
+    int mm_wait = !(flags & SHUTDOWN_NOW) && server.shutdown_timeout != 0 && replicationMMShutdownAofBegin();
     if (!(flags & SHUTDOWN_NOW) && server.shutdown_timeout != 0 && !isReadyToShutdown()) {
         server.shutdown_mstime = server.mstime + server.shutdown_timeout * 1000;
         if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
         pauseActions(PAUSE_DURING_SHUTDOWN, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
-        serverLog(LL_NOTICE, "Waiting for replicas before shutting down.");
+        if (!mm_wait) serverLog(LL_NOTICE, "Waiting for replicas before shutting down.");
         return C_ERR;
     }
 
@@ -5680,6 +5681,7 @@ static inline int isShutdownInitiated(void) {
  * down now. */
 int isReadyToShutdown(void) {
     if (replicationMMClusterWriterShutdownWait()) return 0;
+    if (replicationMMShutdownAofWaits()) return 0;
     if (listLength(server.replicas) == 0) return 1; /* No replicas. */
 
     listIter li;

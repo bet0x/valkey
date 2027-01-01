@@ -39808,8 +39808,11 @@ void replicationMMAofRewriteStarted(void) {
     mmAofDataCoverRecordAgain();
 }
 
+static int mm_shutdown_aof_wait = 0;
+
 static void replicationMMMergeAofAgain(void) {
     mm_merge_aof_wait = 1;
+    if (mm_shutdown_aof_wait == 1) mm_shutdown_aof_wait = 2;
     mm_merge_aof_failed = 1;
     server.aof_rewrite_scheduled = 1;
     serverLog(LL_WARNING, "Multi-master: the AOF does not have the changes of the last merge, because the AOF rewrite failed. "
@@ -39842,6 +39845,43 @@ void replicationMMAofRewriteRefused(long long failures) {
  * with a base of all data. */
 void replicationMMAofStopped(void) {
     mm_merge_aof_wait = mm_merge_aof_hold = mm_merge_aof_failed = 0;
+}
+
+/* Start the AOF rewrite that puts the changes of the last merge on disk, if no child runs. It does not wait for the delay of
+ * failed rewrites or for the restart repair, as BGREWRITEAOF. */
+static void mmShutdownAofRewrite(void) {
+    if (mm_merge_aof_wait != 1 || hasActiveSaveOrChild()) return;
+    long long failures = server.stat_aofrw_consecutive_failures;
+    if (rewriteAppendOnlyFileBackground() == C_ERR) replicationMMAofRewriteRefused(failures);
+}
+
+/* A shutdown with a grace period (shutdown-timeout) starts. The changes of a merge are in the AOF only after the next AOF
+ * rewrite: a shutdown that stops this rewrite loses them from this node. So the shutdown starts the rewrite and waits for it
+ * (replicationMMShutdownAofWaits()), at most for the grace period. Return 1 if it waits.
+ * mm_shutdown_aof_wait: 1 it waits, 2 a rewrite failed: it does not wait, and does not try again. */
+int replicationMMShutdownAofBegin(void) {
+    mm_shutdown_aof_wait = 0;
+    if (!server.active_replica || !server.multi_master || server.aof_state != AOF_ON || mm_merge_aof_wait == 0) return 0;
+    mm_shutdown_aof_wait = 1;
+    serverLog(LL_NOTICE, "Multi-master: the AOF does not have the changes of the last merge yet. The shutdown waits for the end of the AOF rewrite, at most %d seconds (shutdown-timeout).",
+              server.shutdown_timeout);
+    mmShutdownAofRewrite();
+    return mm_shutdown_aof_wait == 1;
+}
+
+/* Return 1 while the shutdown waits for the AOF rewrite after a merge. If the rewrite that runs is from before the merge, the
+ * next one starts here. */
+int replicationMMShutdownAofWaits(void) {
+    if (mm_shutdown_aof_wait != 1) return 0;
+    if (server.aof_state == AOF_ON && mm_merge_aof_wait) mmShutdownAofRewrite();
+    if (mm_shutdown_aof_wait == 2) {
+        serverLog(LL_WARNING, "Multi-master: the AOF rewrite failed. The shutdown does not wait for the changes of the last merge: "
+                              "after the next start, this node gets them from its peers.");
+        return 0;
+    }
+    if (server.aof_state == AOF_ON && mm_merge_aof_wait) return 1;
+    mm_shutdown_aof_wait = 0;
+    return 0;
 }
 
 /* The connections of a full sync from the primary whose read handler a merge session load holds

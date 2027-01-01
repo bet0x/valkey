@@ -2001,6 +2001,11 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    repair after a `SHUTDOWN` while the AOF does not have the data of a merge with changes yet. That is the time before
    the AOF rewrite of that merge ends. An AOF rewrite makes a new base without the mark. An older Valkey version
    cannot load such an AOF.
+   A `SHUTDOWN` or SIGTERM in that time starts the rewrite and waits for its end, at most `shutdown-timeout` seconds
+   (default 10). Writes wait during this time, and the log tells it. The node stops without the merged data if the time
+   ends, if the rewrite fails one time, with `SHUTDOWN NOW`, or with `shutdown-timeout 0`. It then gets the data from its
+   peers after the next start. With a large data set, set `shutdown-timeout` to more than the time of an AOF rewrite
+   (`aof_last_rewrite_time_sec`), and the stop limit of the service manager (`TimeoutStopSec` of systemd) to more than that.
    AOF write latency with `appendfsync everysec`: it is the same on a plain Valkey node, and multi-master adds no cost
    here. After each background fsync, Valkey drops the page cache of the AOF file (`posix_fadvise(DONTNEED)`). If no
    write came during the fsync, the last block of the file is then not in the cache. The next AOF write then reads this

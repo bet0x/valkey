@@ -1204,6 +1204,89 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 }
 }
 
+# A merge does not write its keys to the AOF: the next AOF rewrite does. Merge the new keys of A into B and wait until the
+# rewrite of B must put them on disk. key: the new key.
+proc mm_aof_stop_merge {A B key} {
+    catch {$B replicaof remove [srv -1 host] [srv -1 port]}
+    $A set $key v
+    $B replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 200 50 {[$B exists $key] == 1 && [status $B mm_merge_in_progress] == 0} else {fail "B did not merge $key"}
+}
+
+# Stop B with SIGTERM or with SHUTDOWN and its arguments, and start it again while A does not run, so the data of B comes
+# only from its AOF. Return the time of the stop in ms.
+proc mm_aof_stop_start {args} {
+    set pid [srv 0 pid]
+    exec kill -STOP [srv -1 pid]
+    set start [clock milliseconds]
+    if {$args eq {SIGTERM}} {
+        exec kill -TERM $pid
+    } else {
+        catch {[srv 0 client] shutdown {*}$args}
+    }
+    wait_for_condition 400 50 {![process_is_alive $pid]} else {fail "B did not stop"}
+    set ms [expr {[clock milliseconds] - $start}]
+    restart_server 0 true false
+    return $ms
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set mark "*the replay queues and the progress state of the node are restored*"
+
+    test {MM AOF: a shutdown during the AOF rewrite after a merge waits for it, so the merged keys are on disk} {
+        set B [srv 0 client]
+        for {set i 0} {$i < 4} {incr i} {$A set st:$i v}
+        $B config set rdb-key-save-delay 400000
+        mm_aof_stop_merge $A $B st:new
+        wait_for_condition 50 20 {[status $B aof_rewrite_in_progress] == 1} else {fail "no AOF rewrite after the merge"}
+        set marks [count_log_message 0 [string trim $mark *]]
+        set ms [mm_aof_stop_start SIGTERM]
+        set B [srv 0 client]
+        assert_equal 5 [$B dbsize]
+        assert_equal [expr {$marks + 1}] [count_log_message 0 [string trim $mark *]]
+        assert_equal 1 [count_log_message 0 "The shutdown waits for the end of the AOF rewrite"]
+        assert_lessthan $ms 9000
+        exec kill -CONT [srv -1 pid]
+    }
+
+    test {MM AOF: a shutdown does not wait for the AOF rewrite after a merge longer than shutdown-timeout, and not with NOW} {
+        foreach {opts timeout low high} {{} 1 900 6000 NOW 10 0 6000} {
+            set B [srv 0 client]
+            wait_for_condition 200 50 {[status $B aof_rewrite_in_progress] == 0 && [status $B aof_rewrite_scheduled] == 0} else {fail "the AOF rewrite does not end"}
+            $B config set rdb-key-save-delay 5000000 shutdown-timeout $timeout
+            mm_aof_stop_merge $A $B st:limit$opts
+            wait_for_condition 50 20 {[status $B aof_rewrite_in_progress] == 1} else {fail "no AOF rewrite after the merge"}
+            set ms [mm_aof_stop_start {*}$opts]
+            assert_range $ms $low $high
+            assert_equal 0 [[srv 0 client] exists st:limit$opts]
+            exec kill -CONT [srv -1 pid]
+            wait_for_condition 400 50 {[[srv 0 client] exists st:limit$opts] == 1} else {fail "B did not get the key from its peer after the start"}
+        }
+    }
+
+    test {MM AOF: a shutdown tries an AOF rewrite that fails one time and does not wait for it} {
+        set B [srv 0 client]
+        wait_for_condition 200 50 {[status $B aof_rewrite_in_progress] == 0 && [status $B aof_rewrite_scheduled] == 0} else {fail "the AOF rewrite does not end"}
+        set dir [lindex [$B config get dir] 1]/[lindex [$B config get appenddirname] 1]
+        file attributes $dir -permissions 0555
+        mm_aof_stop_merge $A $B st:fail
+        set pid [srv 0 pid]
+        wait_for_log_messages 0 {"*has repeatedly failed and triggered the limit*"} 0 100 50
+        set tries [count_log_message 0 "The rewrite starts again"]
+        set start [clock milliseconds]
+        catch {$B shutdown}
+        wait_for_condition 400 50 {![process_is_alive $pid]} else {fail "B did not stop"}
+        assert_lessthan [expr {[clock milliseconds] - $start}] 6000
+        assert_equal [expr {$tries + 1}] [count_log_message 0 "The rewrite starts again"]
+        file attributes $dir -permissions 0755
+        restart_server 0 true false
+        wait_for_condition 400 50 {[[srv 0 client] exists st:fail] == 1} else {fail "B did not get the key from its peer after the start"}
+    }
+}
+}
+
 # Wait until each node of nodes has its primary link and all its forward links up, and a write on each node is on all
 # nodes.
 proc mm_aof_mesh_ready {nodes key} {
