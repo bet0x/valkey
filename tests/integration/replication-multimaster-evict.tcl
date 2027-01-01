@@ -942,6 +942,53 @@ start_server [list overrides $mme_overrides] {
 }
 }
 
+# An epoch leaves out each key with a write in the last second before its boundary. Equal epoch digests so do not show that the
+# node has its evicted keys, if these keys got a write in that second.
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    set A [srv -1 client]
+    set P [srv 0 client]
+    mme_link $A $P
+    wait_for_condition 200 100 {[status $A mm_epoch_compared] > 1 && [status $P mm_epoch_compared] > 1} else {fail "no epochs"}
+
+    test {MM evict check: the epoch of the second of the load and of the evictions does not show that the keys are back} {
+        $A config set maxmemory-policy allkeys-random
+        while {[clock microseconds] % 1000000 > 50000} {after 5}
+        set second [clock seconds]
+        for {set i 0} {$i < 1000} {incr i} {$A set f:$i [string repeat x 1000]}
+        set info [$A info memory]
+        $A config set maxmemory [expr {[getInfoProperty $info used_memory] - [getInfoProperty $info mem_not_counted_for_evict] - 200000}]
+        assert_equal OK [$A set f:0 y]
+        assert_equal $second [clock seconds]
+        assert_morethan [s -1 evicted_keys] 100
+        set compared [status $A mm_epoch_compared]
+        wait_for_condition 100 100 {[status $A mm_epoch_compared] > $compared + 4} else {fail "no epochs after the evictions"}
+        foreach n [list $A $P] want {local peer} {
+            assert_match "*evicting=$want*" [$n info everything]
+            assert_equal {ok 0} [list [status $n mm_status] [status $n mm_divergence_detected]]
+        }
+    }
+
+    test {MM evict check: writes to an evicted counter do not hide it from the check} {
+        $A config set maxmemory 0
+        $A flushall
+        wait_for_condition 200 100 {[mme_same $A $P] && [string match "*digest=match*evicting=no*" [$A info everything]]} else {fail "no convergence"}
+        $A set n 100
+        wait_for_condition 100 100 {[$P get n] == 100} else {fail "P does not have the counter"}
+        $A config set maxmemory 1
+        wait_for_condition 100 100 {[$A exists n] == 0} else {fail "no eviction"}
+        $A config set maxmemory [expr {[s -1 used_memory] + 500000}]
+        set compared [status $A mm_epoch_compared]
+        wait_for_condition 400 25 {[$P incr n] > 0 && [status $A mm_epoch_compared] > $compared + 4} else {fail "no epochs with the writes"}
+        assert_not_equal [$A get n] [$P get n]
+        assert_match "*evicting=local*" [$A info everything]
+        set compared [status $A mm_epoch_compared]
+        wait_for_condition 100 100 {[status $A mm_epoch_compared] > $compared + 4} else {fail "no epochs after the writes"}
+        foreach n [list $A $P] {assert_equal {ok 0} [list [status $n mm_status] [status $n mm_divergence_detected]]}
+    }
+}
+}
+
 # A merge of more data than maxmemory. The node evicts between the steps of the merge: it stays near maxmemory, and its
 # clients get no OOM. The first merge goes to a node with few keys (the peer key clocks go to the node as a whole), the
 # second one to a node with local keys, also hashes that merge element by element.

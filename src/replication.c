@@ -8175,6 +8175,16 @@ static int mmDigestGcHeartbeat(client *c, sds value) {
  * a compared epoch is not from such a time. Return 1 if this node asks the origin for a repair sync. */
 static unsigned long long mm_epoch_compared = 0;
 static unsigned long long mm_epoch_mismatches = 0;
+static int mvccPartialSince(uint64_t clock);
+
+/* The digests of epoch j are equal. Return 1 if this shows that this node has the keys that it evicted (evict_mark). The epoch
+ * leaves out each key with a write in the last second before its boundary, and it does not have what came after the boundary:
+ * so not if an eviction, or a write to a key that can lack older writes, is not older than that second. */
+static int mmEpochShowsEvictions(const mmOriginProgress *p, long long j) {
+    uint64_t from = (uint64_t)(j - 1) * MM_EPOCH_US;
+    if (mm_evictions == p->evict_mark) return 1;
+    return mm_eviction_clock < from && !mvccPartialSince(from);
+}
 
 static int mmEpochCompare(sds origin, mmOriginProgress *p, long long j, uint64_t peer_digest, uint64_t digest) {
     if (p->epoch_differ_first && j - p->epoch_last_cmp > MM_EPOCH_RUN_GAP) p->epoch_differ_first = 0;
@@ -8185,9 +8195,9 @@ static int mmEpochCompare(sds origin, mmOriginProgress *p, long long j, uint64_t
         p->epoch_differ_first = 0;
         if (j > p->match_epoch) p->match_epoch = j;
         mmDigestEqual(origin, p, &p->epoch_state);
-        if (mm_eviction_clock < (uint64_t)j * MM_EPOCH_US) {
+        if (mmEpochShowsEvictions(p, j)) {
             p->evict_mark = mm_evictions;
-            p->evict_logged = 0;
+            if (!p->peer_evicts) p->evict_logged = 0;
         }
         return 0;
     }
@@ -53454,6 +53464,31 @@ static mvccKeyElems *mvccPeekKeyElems(int dbid, robj *keyobj) {
     if (de == NULL) return NULL;
     mvccKeyElems *e = dictGetVal(de);
     return e->key.ts == mvccGetKeyClock(dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak(dbid, keyobj, &(mvccTieBuf){{0}})) ? e : NULL;
+}
+
+/* Return 1 if a key of this node that can lack older writes (mvccPartialGet()) has a write that is not older than clock. The
+ * clock of a partial write is in the log of the key, in its GC mark, in its element entry or in its list state, not in its key
+ * clock. */
+static int mvccPartialSince(uint64_t clock) {
+    if (mvcc_partial == NULL || dictSize(mvcc_partial) == 0) return 0;
+    int found = 0;
+    dictIterator *di = dictGetIterator(mvcc_partial);
+    dictEntry *de;
+    while (!found && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        uint64_t dbid_be;
+        if (sdslen(mk) < sizeof(dbid_be) || !mvccComposedKeyExists(mk)) continue;
+        memcpy(&dbid_be, mk, sizeof(dbid_be));
+        int dbid = (int)ntohu64(dbid_be);
+        robj *key = createStringObject(mk + sizeof(dbid_be), sdslen(mk) - sizeof(dbid_be));
+        const char *tb;
+        mvccKeyElems *e = mvccPeekKeyElems(dbid, key);
+        found = mvccGetOwnKeyClock(dbid, key) >= clock || (e && e->value.ts >= clock) || mmOpsGcMark(mk, sdslen(mk)) >= clock ||
+                mmOpsNewestWrite(dbid, key, NULL, &tb) >= clock || mmListNewestWrite(dbid, key, &tb) >= clock;
+        decrRefCount(key);
+    }
+    dictReleaseIterator(di);
+    return found;
 }
 
 /* Take the clock (ts, tie_break) in c if it is newer. c does not own its tie-break. */
