@@ -165,6 +165,7 @@ robj *lookupKeyRead(serverDb *db, robj *key) {
  * Returns the linked value object if the key exists or NULL if the key
  * does not exist in the specified DB. */
 robj *lookupKeyWriteWithFlags(serverDb *db, robj *key, int flags) {
+    if (server.mm_kept) mmOpsKeptPeek(db, key);
     return lookupKey(db, key, flags | LOOKUP_WRITE);
 }
 
@@ -554,6 +555,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL, async);
         if (server.mm_kept) replicationMMKeptKeyChanged(db, key, NULL);
+        if (server.mm_kept && (flags & DB_FLAG_KEY_EVICTED)) mmOpsKeptEvicted(db, key);
         if (flags & DB_FLAG_KEY_EXPIRED)
             replicationMMKeyExpiredHere(db->id, key);
         else if ((flags & DB_FLAG_KEY_EVICTED) || server.mm_local_removes)

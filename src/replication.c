@@ -4751,7 +4751,7 @@ static void mmMergedReset(void);
 static int mmMergedIdMatch(client *c, const char *id, long long psync_offset);
 static int mmMergedPsyncRefused(client *c, long long psync_offset);
 static int mmMergedAnnounce(void);
-static void mmKeptUpdate(void);
+static void mmKeptUpdate(int own);
 static int mmKeptAnnounce(void);
 static int mmKeptPsyncRefused(client *c, long long psync_offset);
 static void mvccAofRules(int rules);
@@ -5029,7 +5029,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
     mmSeenLoad(rsi);
-    mmKeptUpdate();
+    mmKeptUpdate(1);
     mvccDigestRecompute();
 }
 
@@ -24386,7 +24386,7 @@ void mvccstateCommand(client *c) {
             else
                 server.mm_primary_rules = (int)ts;
             replicationMMUpdateContentTracking();
-            mmKeptUpdate();
+            mmKeptUpdate(0);
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "MERGED") && j + 4 < c->argc && c->flag.primary && !(server.active_replica && server.multi_master)) {
@@ -52564,8 +52564,9 @@ static void mmKeptCloseOld(void) {
     }
 }
 
-/* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. */
-static void mmKeptUpdate(void) {
+/* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. own 0: an item
+ * of the primary or of the AOF changes the rules (mmOpsKeptResume()). */
+static void mmKeptUpdate(int own) {
     int maintained = mmStatesMaintained();
     if (!maintained && !server.mm_kept) {
         if (mmListStateCount() == 0 && mmOpsKeyCount() == 0 && mmOpsGcMarkCount() == 0 &&
@@ -52573,6 +52574,7 @@ static void mmKeptUpdate(void) {
             return;
         server.mm_kept = 1;
         mmListKeptBegin();
+        mmOpsKeptBegin();
         server.mm_ops_tracking = 0;
         if (server.primary_host == NULL) mvccAofRules(0);
         return;
@@ -52581,6 +52583,7 @@ static void mmKeptUpdate(void) {
     mmListKeptResume();
     server.mm_kept = 0;
     server.mm_ops_tracking = mmOpsKeyCount() != 0;
+    mmOpsKeptResume(own && !replicationFollowsPrimaryFrames());
     if (server.primary_host == NULL && !server.loading) {
         mvccAofRules(1);
         mmKeptCloseOld();
@@ -52590,7 +52593,7 @@ static void mmKeptUpdate(void) {
 /* The end of an AOF load: the AOF can end while multi-master was off. */
 void replicationMMKeptLoadDone(void) {
     mm_kept_aof = 0;
-    mmKeptUpdate();
+    mmKeptUpdate(1);
 }
 
 /* A key changed (val: its value now, NULL if it is gone) while server.mm_kept. A frame of a peer on a node without
@@ -52668,7 +52671,7 @@ void replicationMMUpdateActive(void) {
     replicationMMUpdateContentTracking();
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
-    mmKeptUpdate();
+    mmKeptUpdate(1);
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config;
     if (server.cluster_enabled)

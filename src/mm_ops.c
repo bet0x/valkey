@@ -310,6 +310,12 @@ static struct {
     unsigned long marks_cursor;
     int batch;
     list *pending;
+    dict *off; /* The logs of the keys that changed while multi-master was off (mmoOffKey). */
+    int off_ready;
+    int emit_local;
+    unsigned long off_cursor;
+    sds peek_mk;
+    struct mmoBefore *peek;
     size_t batch_cost;
     size_t batch_frames;
     unsigned long long queued;
@@ -347,6 +353,10 @@ static void mmoMarkRaiseEntries(mmoKey *k, sds mk, size_t n);
 static uint64_t mmoMarkTs(dictEntry *de);
 static void mmoMergeMarksEnd(uint64_t floor);
 static int mmoMarkRead(uint64_t v, int *idx, uint64_t *ts);
+static int mmoOffWaits(void);
+static void mmoOffApplyKey(int dbid, robj *key);
+static void mmoOffSlice(uint64_t deadline_us, int min_keys);
+static void mmoOffClear(void);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
 static void mmoMarkDropVictims(list *victims);
 static void mmoLazyLogsCollect(void);
@@ -654,7 +664,7 @@ static void mmoPendUnlink(mmoKey *k) {
         }
     }
     k->bcost = k->bframes = 0;
-    if (mmo.pending == NULL || listLength(mmo.pending) == 0) server.mm_ops_pending = 0;
+    if ((mmo.pending == NULL || listLength(mmo.pending) == 0) && !mmoOffWaits()) server.mm_ops_pending = 0;
     if (mmo.pending == NULL || listLength(mmo.pending) <= mmo.held_keys) mmo.batch_cost = mmo.batch_frames = 0;
 }
 
@@ -2595,9 +2605,15 @@ static int mmoSlot(robj *key) {
     return slot;
 }
 
-/* Send a write of a key that a frame or a rewind made to the AOF and, in a slot migration, to the target. */
+/* Who gets the state that this node sends after a change of the log of a key: the AOF and, in a slot migration, the target.
+ * With mmo.emit_local also the plain replicas, and not the peers. */
+static int mmoEmitTarget(void) {
+    return PROPAGATE_AOF | (mmo.emit_local ? PROPAGATE_MM_LOCAL | PROPAGATE_SLOT_EXPORT : PROPAGATE_REPL);
+}
+
+/* Send a write of a key that a frame or a rewind made (mmoEmitTarget()). */
 static void mmoPropagate(int dbid, robj **argv, int argc) {
-    alsoPropagate(dbid, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(argv[1]));
+    alsoPropagate(dbid, argv, argc, mmoEmitTarget(), mmoSlot(argv[1]));
     for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
 }
 
@@ -2894,7 +2910,7 @@ static void mmoEmitState(mmoKey *k, const char *item, mmoEntry **e, size_t n) {
     sds mk = mmoComposeKeyObj(k->dbid, k->key);
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject(item, strlen(item)), createObject(OBJ_STRING, mk),
                     createObject(OBJ_STRING, n ? mmoEncodeEntries(k->key, e, n) : sdsempty())};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    alsoPropagate(-1, rec, 4, mmoEmitTarget(), mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
@@ -2912,7 +2928,7 @@ static void mmoEmitFullLog(mmoKey *k) {
     }
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSMARK", 7), createObject(OBJ_STRING, mk),
                     createStringObjectFromLongLong((long long)mark)};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    alsoPropagate(-1, rec, 4, mmoEmitTarget(), mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
@@ -2921,7 +2937,7 @@ static void mmoEmitValue(mmoKey *k, robj *o) {
     robj *dec = getDecodedObject(o);
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSVAL", 6),
                     createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)), createStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)))};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    alsoPropagate(-1, rec, 4, mmoEmitTarget(), mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
     decrRefCount(dec);
 }
@@ -2933,7 +2949,7 @@ static void mmoEmitTtl(mmoKey *k) {
     long long when = dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1;
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSTTL", 6),
                     createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)), createStringObjectFromLongLong(when)};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    alsoPropagate(-1, rec, 4, mmoEmitTarget(), mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
@@ -4354,6 +4370,7 @@ void mmOpsBatchEnd(int carry) {
  * them sees a key with pending frames. Out of a command, the writes run in an execution unit of their own, as in a
  * frame. */
 void mmOpsFlushPending(void) {
+    mmoOffSlice(UINT64_MAX, 1);
     if (mmo.pending == NULL || mmo.applying) return;
     int unit = server.execution_nesting == 0;
     if (unit) enterExecutionUnit(1, 0);
@@ -4417,6 +4434,7 @@ static int mmoHoldKeep(mmoKey *k, uint64_t now) {
 
 /* Return 1 if keys with pending frames that are not on hold remain. */
 int mmOpsPendingReady(void) {
+    if (mmoOffWaits()) return 1;
     if (mmo.pending == NULL) return 0;
     return listLength(mmo.pending) > (mmo.hold_release || mmOpsDraining() ? 0 : mmo.held_keys);
 }
@@ -4436,6 +4454,8 @@ void mmOpsFrameBegin(void) {
  * does not count. Nothing applies during a pause of the replication (pauseActions() applies all before it). Return 1
  * if keys with pending frames that are not on hold remain. */
 int mmOpsFlushPendingUntil(uint64_t deadline_us, int min_keys) {
+    if (mmoOffWaits() && !isPausedActions(PAUSE_ACTION_REPLICA)) mmoOffSlice(deadline_us, min_keys);
+    if (mmoOffWaits()) return 1;
     if (mmo.pending == NULL || listLength(mmo.pending) == 0) return 0;
     if (mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA) || (min_keys <= 0 && getMonotonicUs() >= deadline_us))
         return mmOpsPendingReady();
@@ -4475,6 +4495,7 @@ static void mmoFlushKeysOf(struct serverCommand *cmd, robj **argv, int argc, int
     }
     for (int i = 0; i < numkeys && server.mm_ops_pending; i++) {
         int pos = result.keys[i].pos;
+        if (pos >= 0 && pos < argc) mmoOffApplyKey(dbid, argv[pos]);
         mmoKey *k = pos >= 0 && pos < argc ? mmoKeyGet(dbid, argv[pos], 0) : NULL;
         if (k == NULL || k->npend == 0) continue;
         mmoKeyFlush(k);
@@ -4584,6 +4605,7 @@ static int mmoNeedsAll(struct serverCommand *cmd, robj **argv, int argc, int dbi
 /* Return 1 if a key with pending frames is not one of the keys in argv of cmd (dbid). */
 static int mmoPendingOutside(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     unsigned long pending = mmo.pending ? listLength(mmo.pending) : 0;
+    if (mmoOffWaits()) return 1;
     if (pending == 0) return 0;
     if (dbid < 0) return 1;
     getKeysResult result;
@@ -4937,8 +4959,8 @@ static int mmoExecNeedsAll(client *c) {
 /* Return 1 if keys have pending frames on a multi-master node (not in a pause of the replication: pauseActions()
  * applies all before it, and nothing applies during it). */
 static int mmoHasPending(void) {
-    return server.active_replica && server.multi_master && server.mm_ops_pending && mmo.pending &&
-           listLength(mmo.pending) && !isPausedActions(PAUSE_ACTION_REPLICA);
+    return server.active_replica && server.multi_master && server.mm_ops_pending &&
+           (mmoOffWaits() || (mmo.pending && listLength(mmo.pending))) && !isPausedActions(PAUSE_ACTION_REPLICA);
 }
 
 /* Return 1 while all pending frames apply before other work: client commands wait for them (mmOpsClientWaits()),
@@ -4947,7 +4969,7 @@ static int mmoHasPending(void) {
  * Meanwhile no key stays on hold (mmoHoldKeep()) and the links stop before their first command. */
 int mmOpsDraining(void) {
     return (mmo.drain_ids && listLength(mmo.drain_ids)) || mmo.wait_timers || mmo.wait_threads || mmo.wait_ask ||
-           (mmo.keyspace_modules && mmoHasPending());
+           ((mmo.keyspace_modules || mmoOffWaits()) && mmoHasPending());
 }
 
 /* Return 1 if the command cmd (not a queued command of a MULTI) can use the data, so it can run module callbacks that
@@ -4973,9 +4995,7 @@ static int mmoUsesData(struct serverCommand *cmd) {
  * replicas, and RREPLAY, REPLCONF and PING never wait. In a script, a module command or an EXEC that waited, no pending
  * frame remains. */
 int mmOpsClientWaits(client *c) {
-    if (!server.active_replica || !server.multi_master || !server.mm_ops_pending || mmo.pending == NULL ||
-        listLength(mmo.pending) == 0 || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA))
-        return 0;
+    if (!mmoHasPending() || mmo.applying) return 0;
     struct serverCommand *cmd = c->cmd;
     if (cmd->proc == rreplayCommand || cmd->proc == replconfCommand || cmd->proc == pingCommand) return 0;
     if (c->flag.primary || c->flag.replica || replicationMMLinkSlices(c)) return 0;
@@ -5120,6 +5140,7 @@ void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int 
  * of the outer write apart, mmOpsRestoreNewer() its wrap); not in the runs of a rewind (mmo.applying). */
 void mmOpsFlushPendingKey(int dbid, robj *key) {
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    mmoOffApplyKey(dbid, key);
     mmoKey *k = mmoKeyGet(dbid, key, 0);
     if (k == NULL || k->npend == 0 || k->busy) return;
     int unit = server.execution_nesting == 0;
@@ -5141,7 +5162,7 @@ void mmOpsFlushPendingKey(int dbid, robj *key) {
  * are pending (mmOpsNoAnyKeyBreach()): the keys on hold apply too, in one step. */
 void mmOpsFlushPendingAll(void) {
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
-    if (mmo.pending == NULL || listLength(mmo.pending) == 0) return;
+    if (!mmoOffWaits() && (mmo.pending == NULL || listLength(mmo.pending) == 0)) return;
     mmo.module_reads++;
     mmOpsFlushPending();
 }
@@ -5891,9 +5912,86 @@ static void mmoClearLogs(void) {
     mmoGcResumeFree();
 }
 
+/* The value of a key before its first change. str: a string value, or with large only the SHA1 of its len bytes. elems: the
+ * value (NULL: none) of each hash field or sorted set member that has an entry in the log. */
+typedef struct mmoBefore {
+    int type;
+    int large;
+    sds str;
+    size_t len;
+    long long expire;
+    dict *elems;
+} mmoBefore;
+
+typedef struct mmoOffKey {
+    mmoKey *k;
+    mmoBefore *before;
+    int evicted;
+} mmoOffKey;
+
+#define MMO_BEFORE_SMALL 64
+#define MMO_BEFORE_SHA 20
+
+static void mmoBeforeFree(mmoBefore *b) {
+    if (b == NULL) return;
+    sdsfree(b->str);
+    if (b->elems) dictRelease(b->elems);
+    zfree(b);
+}
+
+static void mmoBeforeElemFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    sdsfree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmoBeforeElemsType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoBeforeElemFree,
+};
+
+static void mmoOffFree(void *entry) {
+    dictEntry *de = entry;
+    mmoOffKey *o = dictGetVal(de);
+    sdsfree(dictGetKey(de));
+    mmoBeforeFree(o->before);
+    if (o->k) mmoKeyFree(o->k);
+    zfree(o);
+    zfree(de);
+}
+
+static dictType mmoOffDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoOffFree,
+};
+
+/* As mmoKeyMemFree(), for the table of the lazy free thread. */
+static void mmoOffMemFree(void *entry) {
+    dictEntry *de = entry;
+    mmoOffKey *o = dictGetVal(de);
+    sdsfree(dictGetKey(de));
+    mmoBeforeFree(o->before);
+    if (o->k) mmoKeyMemFree(o->k);
+    zfree(o);
+    zfree(de);
+}
+
+static dictType mmoOffMemDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoOffMemFree,
+};
+
 /* The old logs, tie-breaks and entries to free of mmoClearLazy(). */
 typedef struct mmoClearJob {
     dict *keys;
+    dict *off;
     dict *tbs;
     mmoEntry **q;
     size_t nq;
@@ -5902,6 +6000,7 @@ typedef struct mmoClearJob {
 static void mmoClearJobFree(void *ptr) {
     mmoClearJob *job = ptr;
     if (job->keys) dictRelease(job->keys);
+    if (job->off) dictRelease(job->off);
     for (size_t i = 0; i < job->nq; i++) mmoEntryMemFree(job->q[i]);
     zfree(job->q);
     if (job->tbs) dictRelease(job->tbs);
@@ -5917,14 +6016,17 @@ static void mmoClearJobFree(void *ptr) {
  * Return 0 if the tables stay. */
 static int mmoClearLazy(void) {
     if (mmo.merge || mmo.merge_marks || mmo.wrap || mmo.undo_held || mmo.applying) return 0;
-    if ((mmo.keys == NULL || dictSize(mmo.keys) == 0) && mmo.free_n == 0 && (mmo.marks == NULL || dictSize(mmo.marks) == 0))
+    if ((mmo.keys == NULL || dictSize(mmo.keys) == 0) && mmo.off == NULL && mmo.free_n == 0 && (mmo.marks == NULL || dictSize(mmo.marks) == 0))
         return 0;
     mmoClearJob *job = zmalloc(sizeof(*job));
     job->keys = mmo.keys;
     job->tbs = mmo.tbs;
     job->q = mmo.free_q;
     job->nq = mmo.free_n;
-    size_t effort = (mmo.keys ? dictSize(mmo.keys) : 0) + mmo.entries + mmo.free_n;
+    job->off = mmo.off;
+    mmo.off = NULL;
+    size_t effort = (mmo.keys ? dictSize(mmo.keys) : 0) + (job->off ? dictSize(job->off) : 0) + mmo.entries + mmo.free_n;
+    if (job->off) hashtableSetType(job->off, &mmoOffMemDictType);
     if (job->keys) {
         hashtableSetType(job->keys, &mmoKeyMemDictType);
         mmo.keys = dictCreate(&mmoKeyDictType);
@@ -5951,6 +6053,7 @@ static int mmoClearLazy(void) {
         if (freeDictAsync(marks)) mmo.lazy_frees++;
     }
     mmoClearLogs();
+    mmoOffClear();
     return 1;
 }
 
@@ -5960,6 +6063,7 @@ static int mmoClearLazy(void) {
 void mmOpsClear(int lazy) {
     mmSnapCancel("the logs of partial writes are cleared");
     if (!lazy || !mmoClearLazy()) {
+        mmoOffClear();
         mmoClearLogs();
         if (mmo.marks) dictEmpty(mmo.marks, NULL);
     }
@@ -5968,10 +6072,496 @@ void mmOpsClear(int lazy) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* ---- Keys that change while multi-master is off ----
+ * The first change of a key while no one maintains the logs (server.mm_kept) moves its log to mmo.off, with the value before
+ * the change (mmoBefore). No other code sees this log: it does not go into an RDB, an AOF or to a replica. When
+ * multi-master comes on, the node puts the value and the log from before the change back, and then does the difference
+ * as one write of its own with a clock of now: INCRBY, INCRBYFLOAT or APPEND for a string, HINCRBY, HINCRBYFLOAT, HSET
+ * or HDEL for a hash field, ZINCRBY, ZADD or ZREM for a sorted set member, and the new TTL. So a merge counts no older
+ * write two times, and the writes from that time stay. A value that is no such difference becomes a full write
+ * (but see mmoOffString()). A key
+ * that does not exist any more loses its log, and gets the value of a peer in a merge.
+ * The keys wait as keys with pending frames (server.mm_ops_pending): they get their write in the slices of the event loop
+ * turns, before a client command that uses them, and before a save, a fork and a merge. No link of a peer goes on before
+ * all of them are done (mmOpsDraining()). The plain replicas and the AOF get the old value, the log and the write. */
+
+static sds mmoSha(const char *p, size_t len) {
+    SHA1_CTX ctx;
+    unsigned char out[MMO_BEFORE_SHA];
+    SHA1Init(&ctx);
+    while (len) {
+        uint32_t n = len > (1 << 30) ? (1 << 30) : (uint32_t)len;
+        SHA1Update(&ctx, (const unsigned char *)p, n);
+        p += n;
+        len -= n;
+    }
+    SHA1Final(out, &ctx);
+    return sdsnewlen(out, sizeof(out));
+}
+
+/* The value of a hash field or a sorted set member as text, NULL if o does not have it. ttl (or NULL): the TTL of the field, -1 is
+ * none. */
+static sds mmoElemText(robj *o, int type, sds name, long long *ttl) {
+    if (ttl) *ttl = -1;
+    if (o == NULL || (int)o->type != type) return NULL;
+    if (type == OBJ_ZSET) {
+        double score;
+        return zsetScore(o, name, &score) == C_OK ? sdscatprintf(sdsempty(), "%.17g", score) : NULL;
+    }
+    unsigned char *vstr = NULL;
+    unsigned int vlen = 0;
+    long long vll = 0, expiry = EXPIRY_NONE;
+    server.mm_field_expire_hold++;
+    int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_OK;
+    server.mm_field_expire_hold--;
+    if (!found) return NULL;
+    if (ttl && expiry != EXPIRY_NONE) *ttl = expiry;
+    return vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll);
+}
+
+static mmoBefore *mmoBeforeNew(serverDb *db, robj *key, robj *o, mmoKey *k) {
+    mmoBefore *b = zcalloc(sizeof(*b));
+    b->type = o->type;
+    b->expire = getExpire(db, key);
+    if (o->type == OBJ_STRING) {
+        robj *dec = getDecodedObject(o);
+        b->len = sdslen(objectGetVal(dec));
+        b->large = b->len > MMO_BEFORE_SMALL;
+        b->str = b->large ? mmoSha(objectGetVal(dec), b->len) : sdsnewlen(objectGetVal(dec), b->len);
+        decrRefCount(dec);
+        return b;
+    }
+    b->elems = dictCreate(&mmoBeforeElemsType);
+    for (size_t i = 0; i < k->n; i++) {
+        sds name = mmoAt(k, i)->elem;
+        if (name == NULL || dictFind(b->elems, name)) continue;
+        dictAdd(b->elems, sdsdup(name), mmoElemText(o, o->type, name, NULL));
+    }
+    return b;
+}
+
+static void mmoPeekClear(void) {
+    sdsfree(mmo.peek_mk);
+    mmo.peek_mk = NULL;
+    mmoBeforeFree(mmo.peek);
+    mmo.peek = NULL;
+}
+
+/* A command looks up a key for a write while server.mm_kept (lookupKeyWrite()): keep the value of a key that has a log, until
+ * the next such lookup. The first change of the key takes it (mmOpsKeptChanged()). */
+void mmOpsKeptPeek(serverDb *db, robj *key) {
+    if (mmo.applying || mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
+    sds mk = mmoComposeKeyObj(db->id, key);
+    dictEntry *de = dictFind(mmo.keys, mk);
+    robj *o = de ? dbFind(db, objectGetVal(key)) : NULL;
+    if (o == NULL || (o->type != OBJ_STRING && o->type != OBJ_HASH && o->type != OBJ_ZSET)) {
+        sdsfree(mk);
+        return;
+    }
+    mmoPeekClear();
+    mmo.peek_mk = mk;
+    mmo.peek = mmoBeforeNew(db, key, o, dictGetVal(de));
+}
+
 /* A key changed while no one maintains the logs (server.mm_kept): its log does not give its value any more. */
 void mmOpsKeptChanged(serverDb *db, robj *key) {
     if (mmo.applying || mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
-    mmoKeyDrop(db->id, key, server.lazyfree_lazy_server_del);
+    sds mk = mmoComposeKeyObj(db->id, key);
+    dictEntry *de = dictFind(mmo.keys, mk);
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    if (k == NULL || k->busy || k->npend || k->n == 0) {
+        sdsfree(mk);
+        if (k) mmoKeyDrop(db->id, key, server.lazyfree_lazy_server_del);
+        return;
+    }
+    mmoSnapLogBefore(mk);
+    de = dictUnlink(mmo.keys, mk);
+    sdsfree(dictGetKey(de));
+    zfree(de);
+    mmoOffKey *o = zcalloc(sizeof(*o));
+    o->k = k;
+    if (mmo.peek_mk && !sdscmp(mmo.peek_mk, mk)) {
+        o->before = mmo.peek;
+        mmo.peek = NULL;
+        mmoPeekClear();
+    }
+    if (mmo.off == NULL) mmo.off = dictCreate(&mmoOffDictType);
+    dictDelete(mmo.off, mk);
+    dictAdd(mmo.off, mk, o);
+}
+
+/* The eviction removed a key while server.mm_kept. It is no write: also if the key comes back, its value is not complete. */
+void mmOpsKeptEvicted(serverDb *db, robj *key) {
+    if (mmo.off == NULL) return;
+    sds mk = mmoComposeKeyObj(db->id, key);
+    dictEntry *de = dictFind(mmo.off, mk);
+    if (de) ((mmoOffKey *)dictGetVal(de))->evicted = 1;
+    sdsfree(mk);
+}
+
+static void mmoOffClear(void) {
+    mmoPeekClear();
+    if (mmo.off) dictRelease(mmo.off);
+    mmo.off = NULL;
+    mmo.off_ready = 0;
+    if (mmo.pending == NULL || listLength(mmo.pending) == 0) server.mm_ops_pending = 0;
+}
+
+/* Return 1 if keys that changed while multi-master was off wait for their write. */
+static int mmoOffWaits(void) {
+    return mmo.off_ready;
+}
+
+unsigned long mmOpsOffCount(void) {
+    return mmo.off ? dictSize(mmo.off) : 0;
+}
+
+/* Nobody maintains the logs from now on. */
+void mmOpsKeptBegin(void) {
+    mmo.off_ready = 0;
+    if (mmo.pending == NULL || listLength(mmo.pending) == 0) server.mm_ops_pending = 0;
+}
+
+/* Multi-master maintains the logs again. own 1: the changed keys get their write as writes of this node. own 0: the primary,
+ * or the AOF, sends the values, the logs and the writes. */
+void mmOpsKeptResume(int own) {
+    if (!own || mmOpsOffCount() == 0) {
+        mmoOffClear();
+        return;
+    }
+    mmoPeekClear();
+    mmo.off_ready = 1;
+    server.mm_ops_pending = 1;
+}
+
+/* Run a write of this node, as a write of a client. argv is owned by the call. */
+static void mmoOwnWrite(int dbid, robj **argv, int argc) {
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
+    client *c = createClient(NULL), *cur = server.current_client;
+    c->raw_flag1 = 0;
+    c->raw_flag2 = 0;
+    c->flag.fake = 1;
+    c->flag.deny_blocking = 1;
+    selectDb(c, dbid);
+    c->argv = zmalloc(sizeof(robj *) * argc);
+    memcpy(c->argv, argv, sizeof(robj *) * argc);
+    c->argc = c->argv_len = argc;
+    c->cmd = c->lastcmd = c->realcmd = cmd;
+    int unit = server.execution_nesting == 0;
+    server.current_client = c;
+    int local = mmo.emit_local;
+    mmo.emit_local = 0;
+    if (unit) enterExecutionUnit(1, 0);
+    call(c, CMD_CALL_PROPAGATE);
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    mmo.emit_local = local;
+    server.current_client = cur;
+    freeClient(c);
+}
+
+#define mmoOwnWriteArgs(dbid, ...)                               \
+    do {                                                         \
+        robj *own_argv[] = {__VA_ARGS__};                        \
+        mmoOwnWrite(dbid, own_argv, (int)numElements(own_argv)); \
+    } while (0)
+
+static robj *mmoKeyArg(robj *key) {
+    incrRefCount(key);
+    return key;
+}
+
+/* The difference of two numbers as text, or NULL if it is not exact. flt 1: a long double as INCRBYFLOAT, 2: a double as
+ * ZINCRBY. */
+static sds mmoDiff(sds from, sds to, int flt) {
+    long long a, b, d;
+    char buf[MAX_LONG_DOUBLE_CHARS];
+    if (flt == 2) {
+        double x = strtod(from, NULL), y = strtod(to, NULL), z = y - x;
+        return isfinite(z) && x + z == y ? sdscatprintf(sdsempty(), "%.17g", z) : NULL;
+    }
+    if (string2ll(from, sdslen(from), &a) && string2ll(to, sdslen(to), &b)) return __builtin_sub_overflow(b, a, &d) ? NULL : sdsfromlonglong(d);
+    long double x, y;
+    if (!flt || !string2ld(from, sdslen(from), &x) || !string2ld(to, sdslen(to), &y)) return NULL;
+    int len = ld2string(buf, sizeof(buf), y - x, LD_STR_HUMAN);
+    long double z;
+    if (len == 0 || !string2ld(buf, len, &z)) return NULL;
+    sds out = sdsnewlen(buf, len);
+    len = ld2string(buf, sizeof(buf), x + z, LD_STR_HUMAN);
+    if ((size_t)len == sdslen(to) && !memcmp(buf, to, len)) return out;
+    sdsfree(out);
+    return NULL;
+}
+
+/* The kinds of the writes in a log of a string: bit 0 a counter write, bit 1 a float counter write, bit 2 another write, bit 3
+ * another write that gives another value if it applies a second time. */
+static int mmoLogKinds(mmoKey *k) {
+    int kinds = 0;
+    for (size_t i = 0; i < k->n; i++) {
+        switch (mmoAt(k, i)->cmd) {
+        case MMO_CMD_INCR:
+        case MMO_CMD_DECR:
+        case MMO_CMD_INCRBY:
+        case MMO_CMD_DECRBY: kinds |= 1; break;
+        case MMO_CMD_INCREX:
+        case MMO_CMD_INCRBYFLOAT: kinds |= 3; break;
+        case MMO_CMD_SETRANGE:
+        case MMO_CMD_SETBIT:
+        case MMO_CMD_PFADD:
+        case MMO_CMD_HLLMERGE: kinds |= 4; break;
+        default: kinds |= 12;
+        }
+    }
+    return kinds;
+}
+
+/* Return 1 if the log k has a float write of the hash field name: then an integer write can fail on a peer, in the middle of
+ * the other writes. */
+static int mmoElemIsFloat(mmoKey *k, sds name) {
+    for (size_t i = 0; i < k->n; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        if (en->cmd == MMO_CMD_HINCRBYFLOAT && en->elem && !sdscmp(en->elem, name)) return 1;
+    }
+    return 0;
+}
+
+/* The log k is the log of its key again, after the value from before the change. The replicas and the AOF get it. */
+static mmoKey *mmoOffLogBack(sds mk, mmoOffKey *o) {
+    mmoKey *k = o->k;
+    o->k = NULL;
+    if (mmo.keys == NULL) mmo.keys = dictCreate(&mmoKeyDictType);
+    mmoSnapLogBefore(mk);
+    dictDelete(mmo.keys, mk);
+    dictAdd(mmo.keys, sdsdup(mk), k);
+    server.mm_ops_tracking = 1;
+    mmoEmitFullLog(k);
+    return k;
+}
+
+static void mmoOffSetExpire(serverDb *db, robj *key, long long when) {
+    if (when == -1)
+        removeExpire(db, key);
+    else
+        setExpire(NULL, db, key, when);
+}
+
+/* Return 1 if the string key o->k->key got its old value back and then the difference as a write, or needs no write: with
+ * only bit, range and HyperLogLog writes in the log, the log goes. These writes can apply a second time, so a merge puts the
+ * writes of a peer on this value, and a full write with a new clock would remove them. */
+static int mmoOffString(sds mk, mmoOffKey *o, serverDb *db, robj *v) {
+    mmoBefore *b = o->before;
+    robj *key = o->k->key, *dec = getDecodedObject(v);
+    sds now = objectGetVal(dec), diff = NULL, old = NULL;
+    int kinds = mmoLogKinds(o->k), same = 0, append = 0;
+    if (sdslen(now) >= b->len) {
+        sds head = b->large ? mmoSha(now, b->len) : sdsnewlen(now, b->len);
+        append = !sdscmp(head, b->str);
+        same = append && sdslen(now) == b->len;
+        sdsfree(head);
+    }
+    if (!same && !(kinds & 4)) {
+        append = 0;
+        if (!b->large) diff = mmoDiff(b->str, now, kinds & 2);
+    }
+    if (!same && diff == NULL && (!append || kinds == 4)) {
+        decrRefCount(dec);
+        return kinds == 4;
+    }
+    if (!same) {
+        old = b->large ? sdsnewlen(now, b->len) : sdsdup(b->str);
+        robj *val = mmoStringValue(old);
+        mmo.applying++;
+        setKey(NULL, db, key, &val, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
+        mmo.applying--;
+        sdsfree(old);
+        mmoEmitValue(o->k, dbFind(db, objectGetVal(key)));
+    }
+    mmoKey *k = mmoOffLogBack(mk, o);
+    if (diff) {
+        long long ll;
+        int whole = string2ll(diff, sdslen(diff), &ll) && !(kinds & 2);
+        mmoOwnWriteArgs(db->id, createStringObject(whole ? "INCRBY" : "INCRBYFLOAT", whole ? 6 : 11), mmoKeyArg(k->key), createObject(OBJ_STRING, diff));
+    } else if (!same) {
+        mmoOwnWriteArgs(db->id, createStringObject("APPEND", 6), mmoKeyArg(k->key), createStringObject(now + b->len, sdslen(now) - b->len));
+    }
+    decrRefCount(dec);
+    return 1;
+}
+
+/* One field or member of the key: the old value, as a raw change that the replicas and the AOF get. */
+static void mmoOffElemBack(mmoKey *k, int type, sds name, sds old) {
+    robj *elem = createStringObject(name, sdslen(name)), *key = mmoKeyArg(k->key);
+    mmoCtx ctx;
+    mmoBegin(&ctx, (uint64_t)ustime());
+    server.mm_field_expire_hold += type == OBJ_HASH;
+    if (old == NULL) {
+        robj *argv[3] = {createStringObject(type == OBJ_HASH ? "HDEL" : "ZREM", 4), key, elem};
+        mmoCallArgs(k->dbid, argv, 3);
+    } else if (type == OBJ_HASH) {
+        robj *argv[7] = {createStringObject("HSETEX", 6), key, createStringObject("KEEPTTL", 7), createStringObject("FIELDS", 6),
+                         createStringObjectFromLongLong(1), elem, createStringObject(old, sdslen(old))};
+        mmoCallArgs(k->dbid, argv, 7);
+    } else {
+        robj *argv[4] = {createStringObject("ZADD", 4), key, createStringObject(old, sdslen(old)), elem};
+        mmoCallArgs(k->dbid, argv, 4);
+    }
+    server.mm_field_expire_hold -= type == OBJ_HASH;
+    mmoEnd(&ctx);
+}
+
+/* As mmoOffString() for the fields of a hash or the members of a sorted set. All old values go back first, as the log must
+ * fit the value before the first write. */
+static void mmoOffElems(sds mk, mmoOffKey *o, serverDb *db, robj *v) {
+    int hash = v->type == OBJ_HASH, type = v->type;
+    dict *now = dictCreate(&mmoBeforeElemsType);
+    dictIterator *di = dictGetIterator(o->before->elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de), old = dictGetVal(de);
+        long long ttl;
+        sds cur = mmoElemText(v, type, name, &ttl);
+        if (old == cur || (old && cur && !sdscmp(old, cur))) {
+            sdsfree(cur);
+            continue;
+        }
+        dictAdd(now, sdsdup(name), cur);
+    }
+    dictReleaseIterator(di);
+    di = dictGetIterator(now);
+    for (int pass = 0; pass < 2; pass++) {
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            sds old = dictGetVal(dictFind(o->before->elems, name));
+            if ((old == NULL) != pass) continue;
+            mmoOffElemBack(o->k, type, name, old);
+            mmoEmitElement(o->k, hash ? MMO_HASH : MMO_ZSET, name);
+        }
+        dictReleaseIterator(di);
+        di = dictGetIterator(now);
+    }
+    mmoKey *k = mmoOffLogBack(mk, o);
+    robj *key = mmoKeyArg(k->key);
+    for (int pass = 0; pass < 2; pass++) {
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de), cur = dictGetVal(de);
+            if ((cur == NULL) != pass) continue;
+            sds old = dictGetVal(dictFind(o->before->elems, name)), diff = old && cur ? mmoDiff(old, cur, hash ? 1 : 2) : NULL;
+            robj *elem = createStringObject(name, sdslen(name));
+            if (cur == NULL) {
+                mmoOwnWriteArgs(db->id, createStringObject(hash ? "HDEL" : "ZREM", 4), mmoKeyArg(key), elem);
+            } else if (diff && hash) {
+                long long ll;
+                int whole = string2ll(diff, sdslen(diff), &ll) && !mmoElemIsFloat(k, name);
+                mmoOwnWriteArgs(db->id, createStringObject(whole ? "HINCRBY" : "HINCRBYFLOAT", whole ? 7 : 12), mmoKeyArg(key), elem, createObject(OBJ_STRING, diff));
+            } else if (diff) {
+                mmoOwnWriteArgs(db->id, createStringObject("ZINCRBY", 7), mmoKeyArg(key), createObject(OBJ_STRING, diff), elem);
+            } else if (hash) {
+                mmoOwnWriteArgs(db->id, createStringObject("HSETEX", 6), mmoKeyArg(key), createStringObject("KEEPTTL", 7), createStringObject("FIELDS", 6),
+                                createStringObjectFromLongLong(1), elem, createStringObject(cur, sdslen(cur)));
+            } else {
+                mmoOwnWriteArgs(db->id, createStringObject("ZADD", 4), mmoKeyArg(key), createStringObject(cur, sdslen(cur)), elem);
+            }
+        }
+        dictReleaseIterator(di);
+        di = dictGetIterator(now);
+    }
+    dictReleaseIterator(di);
+    decrRefCount(key);
+    dictRelease(now);
+}
+
+/* The write of one key that changed while multi-master was off. The writes get their clock at the end of the execution unit, as
+ * writes of the current client, so a client of this node is the current client until then. */
+static void mmoOffApply(const_sds name) {
+    sds mk = sdsdup(name);
+    dictEntry *de = dictUnlink(mmo.off, mk);
+    mmoOffKey *o = dictGetVal(de);
+    serverDb *db = createDatabaseIfNeeded(o->k->dbid);
+    robj *key = mmoKeyArg(o->k->key), *v = dbFind(db, objectGetVal(key));
+    mmoBefore *b = o->before;
+    if (v && !o->evicted && !keyIsExpired(db, key)) {
+        int unit = server.execution_nesting == 0, done = 0;
+        long long expire = getExpire(db, key);
+        client *cur = server.current_client, *own = createClient(NULL);
+        own->flag.fake = 1;
+        server.current_client = own;
+        if (unit) enterExecutionUnit(1, 0);
+        mmo.emit_local = 1;
+        if (b && b->type == (int)v->type) {
+            int ttl = b->expire != expire;
+            if (v->type != OBJ_STRING) {
+                mmoOffElems(mk, o, db, v);
+                done = 1;
+            } else {
+                done = mmoOffString(mk, o, db, v);
+            }
+            if (done && ttl && dbFind(db, objectGetVal(key))) {
+                mmo.applying++;
+                mmoOffSetExpire(db, key, b->expire);
+                mmo.applying--;
+                mmoKey *k = mmoKeyGet(db->id, key, 0);
+                if (k) mmoEmitTtl(k);
+                if (expire == -1)
+                    mmoOwnWriteArgs(db->id, createStringObject("PERSIST", 7), mmoKeyArg(key));
+                else
+                    mmoOwnWriteArgs(db->id, createStringObject("PEXPIREAT", 9), mmoKeyArg(key), createStringObjectFromLongLong(expire));
+            }
+        }
+        if (!done) {
+            int argc;
+            robj **argv = replicationMMFullKeyArgv(db->id, key, &argc);
+            mmoOwnWrite(db->id, argv, argc);
+            zfree(argv);
+        }
+        mmo.emit_local = 0;
+        if (unit) {
+            exitExecutionUnit();
+            postExecutionUnitOperations();
+        }
+        server.current_client = cur;
+        freeClient(own);
+    }
+    decrRefCount(key);
+    mmoOffFree(de);
+    sdsfree(mk);
+    if (dictSize(mmo.off) == 0) mmoOffClear();
+}
+
+static void mmoOffApplyKey(int dbid, robj *key) {
+    if (!mmo.off_ready || mmo.applying) return;
+    sds mk = mmoComposeKeyObj(dbid, key);
+    if (dictFind(mmo.off, mk)) mmoOffApply(mk);
+    sdsfree(mk);
+}
+
+static void mmoOffScan(void *privdata, void *entry) {
+    listAddNodeTail(privdata, sdsdup(dictGetKey((dictEntry *)entry)));
+}
+
+/* The writes of the keys that changed while multi-master was off, at least min_keys keys and then until the monotonic time
+ * deadline_us (UINT64_MAX: all). */
+static void mmoOffSlice(uint64_t deadline_us, int min_keys) {
+    if (!mmo.off_ready || mmo.applying) return;
+    int done = 0;
+    list *keys = listCreate();
+    listSetFreeMethod(keys, sdsfreeVoid);
+    while (mmo.off_ready && (done < min_keys || getMonotonicUs() < deadline_us)) {
+        if (listLength(keys) == 0) {
+            do {
+                mmo.off_cursor = hashtableScan(mmo.off, mmo.off_cursor, mmoOffScan, keys);
+            } while (mmo.off_cursor && listLength(keys) == 0);
+            continue;
+        }
+        listNode *ln = listFirst(keys);
+        if (dictFind(mmo.off, listNodeValue(ln))) {
+            mmoOffApply(listNodeValue(ln));
+            done++;
+        }
+        listDelNode(keys, ln);
+    }
+    listRelease(keys);
 }
 
 /* A flush of the database dbid (-1: all), or SWAPDB, while no one maintains the logs: its logs and GC marks go. */
@@ -5981,8 +6571,8 @@ void mmOpsKeptFlushed(int dbid, int lazy) {
         return;
     }
     uint64_t be = htonu64((uint64_t)dbid);
-    dict *tables[2] = {mmo.keys, mmo.marks};
-    for (int i = 0; i < 2; i++) {
+    dict *tables[3] = {mmo.keys, mmo.marks, mmo.off};
+    for (int i = 0; i < 3; i++) {
         if (tables[i] == NULL) continue;
         list *victims = listCreate();
         dictIterator *di = dictGetIterator(tables[i]);
@@ -5992,10 +6582,20 @@ void mmOpsKeptFlushed(int dbid, int lazy) {
             if (sdslen(mk) >= sizeof(be) && !memcmp(mk, &be, sizeof(be))) listAddNodeTail(victims, sdsdup(mk));
         }
         dictReleaseIterator(di);
-        if (i == 0)
+        if (i == 0) {
             mmoDropLogs(victims, lazy);
-        else
+        } else if (i == 1) {
             mmoMarkDropVictims(victims);
+        } else {
+            listIter li;
+            listNode *ln;
+            listRewind(victims, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                dictDelete(mmo.off, listNodeValue(ln));
+                sdsfree(listNodeValue(ln));
+            }
+            listRelease(victims);
+        }
     }
 }
 
@@ -8390,6 +8990,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_kept_keys:%lu\r\n"
                         "mm_ops_kept_bytes:%zu\r\n"
                         "mm_ops_kept_dropped:%llu\r\n"
+                        "mm_ops_off_keys:%lu\r\n"
                         "mm_ops_pending_keys:%lu\r\n"
                         "mm_ops_held_keys:%lu\r\n"
                         "mm_ops_holds:%llu\r\n"
@@ -8413,7 +9014,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_slot_dropped_frames:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.in_doubt, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor, mmo.late_applied, mmo.late_lost, mmo.late_unknown, mmOpsGcMarkCount(), mmo.kept_keys, mmo.kept_bytes + mmo.held_bytes, mmo.kept_dropped, mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
+                        mmo.folds_below_floor, mmo.late_applied, mmo.late_lost, mmo.late_unknown, mmOpsGcMarkCount(), mmo.kept_keys, mmo.kept_bytes + mmo.held_bytes, mmo.kept_dropped, mmOpsOffCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,

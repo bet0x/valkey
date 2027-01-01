@@ -1,7 +1,23 @@
 # Multi-master goes off on a node and comes on again, or a plain replica becomes a primary before it becomes a
 # multi-master node. The node keeps its list states and logs of partial writes: a key that does not change keeps its exact
-# state, so the next merge loses no list element, makes no second copy and counts no write two times. The first change of a
-# key while multi-master is off removes its state.
+# state, so the next merge loses no list element, makes no second copy and counts no write two times. A list that changes while
+# multi-master is off is joined by value, and the change of a counter, a string, a hash field or a score becomes one write of the
+# node when multi-master is on again.
+
+# One partial write of n (a letter for a string) on each type of the keys mmk:w*.
+proc mmk_ops {r n letter} {
+    $r incrby mmk:wcnt $n
+    $r incrbyfloat mmk:wflt $n.5
+    $r append mmk:wstr $letter
+    $r hincrby mmk:wh f $n
+    $r hincrbyfloat mmk:wh d $n.5
+    $r zincrby mmk:wz $n m
+    $r setbit mmk:wbit $n 1
+}
+
+proc mmk_ops_value {r} {
+    list [$r get mmk:wcnt] [$r get mmk:wflt] [$r get mmk:wstr] [$r hget mmk:wh f] [$r hget mmk:wh d] [$r zscore mmk:wz m] [$r bitcount mmk:wbit]
+}
 
 proc mmk_wait_link {r} {
     wait_for_condition 200 50 {
@@ -55,6 +71,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
     $P append mmk:str A
     $P hincrby mmk:h f 1
     $P zincrby mmk:z 1 m
+    mmk_ops $P 1 [string repeat A 100]
+    $P incr mmk:wttl
     $P set mmk:ready 1
     wait_for_condition 100 50 {[$R get mmk:ready] eq {1}} else {fail "no data on the replica"}
     $S replicaof no one
@@ -64,12 +82,14 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
     $P append mmk:str P
     $P hincrby mmk:h f 10
     $P zincrby mmk:z 10 m
+    mmk_ops $P 10 P
     after 20
     foreach k {mmk:l mmk:lw} { $S rpush $k s0 }
     $S incrby mmk:cnt 100
     $S append mmk:str S
     $S hincrby mmk:h f 100
     $S zincrby mmk:z 100 m
+    mmk_ops $S 100 S
     wait_for_ofs_sync $S $R
 
     if {$order eq {replica}} {
@@ -77,6 +97,9 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
         set Naddr [list [srv 0 host] [srv 0 port]]
         $R replicaof no one
         $R rpush mmk:lw w
+        mmk_ops $R 1000 W
+        mmk_ops $R 10000 X
+        $R expire mmk:wttl 1000
         $R config set active-replica yes
         $R config set multi-master yes
     } else {
@@ -84,6 +107,9 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
         set Naddr $Saddr
         $S config set multi-master no
         $S rpush mmk:lw w
+        mmk_ops $S 1000 W
+        mmk_ops $S 10000 X
+        $S expire mmk:wttl 1000
         wait_for_ofs_sync $S $R
         assert_equal [status $S mm_list_ids] [status $R mm_list_ids]
         assert_equal [status $S mm_ops_keys] [status $R mm_ops_keys]
@@ -101,6 +127,14 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
             assert_equal 111 [$r hget mmk:h f]
             assert_equal 111 [$r zscore mmk:z m]
             assert_equal OK [$r debug mm-digest-check]
+        }
+    }
+
+    test "MM off and on ($order): a change of a counter, a string, a field or a score while multi-master was off counts one time" {
+        assert_equal 0 [status $N mm_ops_off_keys]
+        foreach r [list $N $P] {
+            assert_equal [list 11111 11113.5 [string repeat A 100]PSWX 11111 11113.5 11111 5] [mmk_ops_value $r]
+            assert_range [$r ttl mmk:wttl] 900 1000
         }
     }
 
@@ -129,6 +163,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
             assert_equal [status $S mm_digest] [status $R mm_digest]
             assert_equal OK [$R debug mm-digest-check]
             assert_equal 0 [status $R mm_list_resyncs]
+            assert_equal [mmk_ops_value $S] [mmk_ops_value $R]
         }
     }
 }}}
@@ -184,6 +219,41 @@ start_server {overrides {save {}}} {
         assert_equal 1 [status $N mm_ops_keys]
         wait_for_ofs_sync $N $R
         assert_equal 1 [status $R mm_ops_keys]
+    }
+
+    test {MM off: the plain replica and the AOF get the changes of counters, strings, fields and scores when multi-master is on again} {
+        $N config set multi-master yes
+        mmk_ops $N 1 A
+        $N incr mmk:wttl
+        $N incr mmk:wset
+        $N incr mmk:wgone
+        $N hincrby mmk:wh g 1
+        $N config set multi-master no
+        mmk_ops $N 1000 W
+        $N expire mmk:wttl 1000
+        $N set mmk:wset text
+        $N del mmk:wgone
+        $N hdel mmk:wh g
+        wait_for_ofs_sync $N $R
+        assert_equal 9 [status $N mm_ops_off_keys]
+        set want [mmk_ops_value $N]
+        $N config set multi-master yes
+        wait_for_condition 100 50 {[status $N mm_ops_off_keys] == 0} else {fail "[status $N mm_ops_off_keys] keys wait"}
+        set digest [$N debug digest]
+        wait_for_ofs_sync $N $R
+        assert_equal [list 1001 1002 AW 1001 1002 1001 2] $want
+        foreach r [list $N $R] {
+            assert_equal $want [mmk_ops_value $r]
+            assert_equal text [$r get mmk:wset]
+            assert_equal {d f} [lsort [$r hkeys mmk:wh]]
+            assert_range [$r ttl mmk:wttl] 900 1000
+        }
+        assert_equal $digest [$R debug digest]
+        assert_equal [status $N mm_ops_keys] [status $R mm_ops_keys]
+        assert_equal [status $N mm_digest] [status $R mm_digest]
+        $N debug loadaof
+        assert_equal $digest [$N debug digest]
+        foreach r [list $N $R] {assert_equal OK [$r debug mm-ops-check]; assert_equal OK [$r debug mm-digest-check]}
     }
 
     test {MM off: each write of a list removes its list IDs, on the node and on its plain replica} {
