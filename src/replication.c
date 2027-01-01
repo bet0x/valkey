@@ -3940,6 +3940,7 @@ static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connect
         return;
     }
     clientSetUser(link_client, NULL, 1);
+    link_client->flag.mm_forward_link = 1;
 
     runtime->link_client = link_client;
     runtime->active_link = 1;
@@ -30390,6 +30391,14 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
 
 static int clientIsRReplayPeerLink(const client *c) {
     return c && c->repl_data && (c->repl_data->replica_capa & REPLICA_CAPA_RREPLAY_PEER);
+}
+
+/* Return 1 if c is a multi-master link: a forward link of this node, the forward link of a peer to this node, or the link
+ * to the primary. The limits for normal clients (maxmemory-clients, client-output-buffer-limit normal) are not for it, as
+ * they are not for a replica: a link with a queue above the limit closes at each connect, and the peer never gets the
+ * frames. rreplay-pending-max-entries and rreplay-pending-max-memory limit the queue. */
+int replicationMMClientIsLink(const client *c) {
+    return server.multi_master_config && (c->flag.mm_forward_link || c->flag.primary || clientIsRReplayPeerLink(c));
 }
 
 /* Return 1 if the reply of the command of c is the ACK of a frame on a peer link (RREPLAY). With reply blocking the ACK

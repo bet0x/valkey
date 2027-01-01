@@ -489,3 +489,33 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-flow-control no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-flow-control no}} {
+    test {MM link down: the limits for normal clients do not close a link with a large queue, and its memory evicts no other client} {
+        set a [srv -1 client]
+        set b [srv 0 client]
+        $a replicaof add [srv 0 host] [srv 0 port]
+        $b replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[status $a mm_mesh_closed] == 1 && [status $b mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+        foreach n [list $a $b] {$n config set maxmemory-clients 2mb client-output-buffer-limit "normal 2mb 0 0"}
+        set pattern "Connected multi-master peer forwarding link"
+        pause_process [srv 0 pid]
+        foreach type {replica primary normal} {$a client kill type $type skipme yes}
+        wait_for_condition 50 100 {[s -1 active_upstream_runtime_links] == 0} else {fail "the forward link did not stop"}
+        wait_for_condition 50 100 {[s -1 active_upstream_runtime_links] == 1} else {fail "the forward link did not connect"}
+        set connects [count_log_message -1 $pattern]
+        set app [valkey_client -1]
+        $a eval {for i=1,12000 do redis.call('set','q:'..i,string.rep('x',1000)) end} 0
+        after 3000
+        set result [list [s -1 evicted_clients] [s -1 client_output_buffer_limit_disconnections] [expr {[count_log_message -1 $pattern] - $connects}]]
+        resume_process [srv 0 pid]
+        assert_equal {0 0 0} $result
+        assert_equal PONG [$app ping]
+        $app close
+        wait_for_condition 100 100 {[$b dbsize] == 12000} else {fail "the peer has [$b dbsize] keys of 12000"}
+        assert_equal $connects [count_log_message -1 $pattern]
+        foreach n [list $a $b] {assert_equal {0 0} [list [status $n evicted_clients] [status $n client_output_buffer_limit_disconnections]]}
+    }
+}
+}

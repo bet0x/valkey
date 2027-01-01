@@ -7097,6 +7097,7 @@ int checkClientOutputBufferLimits(client *c) {
      * them from abusing it by not reading the replies */
     if (used_mem > REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT && authRequired(c) && !clientEverAuthenticated(c))
         return 1;
+    if (replicationMMClientIsLink(c)) return 0;
 
     class = getClientType(c);
     /* For the purpose of output buffer limiting, primaries are handled

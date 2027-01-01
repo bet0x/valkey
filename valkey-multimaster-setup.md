@@ -1770,6 +1770,9 @@ cannot free them, so a node must not remove keys for them:
 - The output buffers of the links to the peers. When a link connects again, it gets a copy of each frame of the queue at
   once, and the queue keeps the frames until the peer confirms them. So for that time the frames use the memory two
   times, also when the peer is slow or refuses the link. `mem_not_counted_for_evict` includes these buffers.
+  The limits for clients (`maxmemory-clients`, `client-output-buffer-limit normal`) are not for the links between the
+  nodes, and their memory evicts no other client. `mem_clients_normal` includes it. Before, a link with a queue above
+  one of these limits closed at each connect, and the peer did not get the writes.
 - The keys of the open epochs of the convergence check (`mm_epoch_memory`). While a peer is down, no epoch closes for up
   to 30 seconds, and each epoch keeps the keys that were written. There are at most 4 epochs with 1000000 keys each. An
   entry uses about 80 bytes with a short key name.

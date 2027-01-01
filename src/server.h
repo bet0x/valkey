@@ -1307,6 +1307,7 @@ typedef struct ClientFlags {
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
+    uint64_t mm_forward_link : 1;          /* Multi-master: the client of a forward link of this node (replicationMMClientIsLink()). */
     uint64_t allow_oom : 1;                /* Client used by RM_Call is allowed to fully execute scripts even when in OOM */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t pushing : 1;                  /* This client is pushing notifications. */
@@ -4660,6 +4661,7 @@ void replicationMMDataEpochNew(void);
 void replicationMMRefStreamTell(void);
 size_t replicationMMQueueMemory(void);
 size_t replicationMMLinkBufferMemory(void);
+int replicationMMClientIsLink(const client *c);
 unsigned long long replicationMMQueueMemoryMax(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);

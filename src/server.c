@@ -1176,11 +1176,15 @@ static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
  * It is also used in updateClientMemUsageAndBucket to have latest
  * client memory usage information to place it into appropriate client memory
  * usage bucket.
+ *
+ * The memory of a multi-master link goes to the type of the primary link: it is in
+ * mem_clients_normal, but not in the sum that evictClients() compares with
+ * maxmemory-clients, so it does not evict other clients.
  */
 void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
     size_t mem = getClientMemoryUsage(c, NULL);
-    int type = getClientType(c);
+    int type = replicationMMClientIsLink(c) ? CLIENT_TYPE_PRIMARY : getClientType(c);
     /* Now that we have the memory used by the client, remove the old
      * value from the old category, and add it back. */
     server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
@@ -1195,6 +1199,7 @@ int clientEvictionAllowed(client *c) {
         return 0;
     }
     serverAssert(c->conn);
+    if (replicationMMClientIsLink(c)) return 0;
     int type = getClientType(c);
     return (type == CLIENT_TYPE_NORMAL || type == CLIENT_TYPE_PUBSUB);
 }
