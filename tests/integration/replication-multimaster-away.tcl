@@ -1075,10 +1075,11 @@ proc mma_doubt_add {n type k} {
 # deletes and the overwrites of the other node come after it, and they are older. The GC of the other node removed their
 # clocks, so after the heal only the returning node could have the clock of a delete. multi-master-ops-keep-memory 0: the GC
 # keeps no partial write for the peer, as above the limit.
-# Only P asks for the repairs. R has P as its only upstream, and it has all frames and the same doubts: it must get the
-# repaired data of P with a full sync after the merge of P, not only from one more repair.
+# Only P asks for the repairs. R has P as its only upstream, and it has all frames and the GC settings of P, so it has the
+# same doubts. With its logs, R would apply the old deletes, and P would ask for one more repair of that real difference. R
+# must get the repaired data of P with a full sync after the merge of P, not only from one more repair.
 if {[mm_net_supported]} {
-start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes}} {
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes multi-master-ops-keep-memory 0}} {
 mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
     lassign $nodes A P
     set R [srv [expr {-$size}] client]
@@ -1117,16 +1118,19 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         $P select 5
         foreach type {str hash zset} {mma_doubt_add $P $type flush:$type}
         $P select 9
-        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
-        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
-            fail "[status $P mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
+        foreach n [list {*}$nodes $R] {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $R mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
+            fail "[status $P mm_ops_entries] and [status $R mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
         }
-        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        foreach n [list {*}$nodes $R] {$n config set mvcc-tombstone-max-age 86400}
         $A set last a
         $P set lastp p
         $A config set mm-divergence-repair no
         mm_net_heal $net
         wait_for_condition 300 100 {[$P get last] eq {a} && [$A get lastp] eq {p}} else {fail "no frames after the cut"}
+        wait_for_condition 100 10 {[status $R mm_ops_in_doubt] == [status $P mm_ops_in_doubt]} else {
+            fail "[status $P mm_ops_in_doubt] writes in doubt on P, [status $R mm_ops_in_doubt] on its replica"
+        }
         foreach type {str hash zset} {assert_equal 0 [$P exists seen:$type]}
         $P select 5
         foreach type {str hash zset} {assert_equal 0 [$P exists flushed:$type]}
@@ -1206,6 +1210,39 @@ mma_mesh 2 {rreplay-pending-max-entries 10000} {
             fail "tombstones on A, P and R: [lmap n [list $A $P $R] {status $n mvcc_tombstones}], cover [status $R mm_cover_min] on R"
         }
         assert_morethan [status $R mm_cover_min] 0
+    }
+}
+}
+}
+
+# The same absence, but the GC of P and R passes the clocks of the deletes by age before they come. The late deletes then make
+# tombstones below the cutoffs that the GC of the two nodes reached, and the nodes remove them at other times. The data is equal:
+# no node must take the different digests for a divergence. A real difference on R must still be found.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+mma_mesh 2 {rreplay-pending-max-entries 10000 mm-divergence-repair no mm-divergence-confirm-time 1} {
+    test "MM away: late deletes that only one node still has as tombstones are no divergence, and a real one is found" {
+        lassign $nodes A P
+        set R [srv [expr {-$size}] client]
+        $R replicaof {*}[mm_net_addr $net 1]
+        for {set i 0} {$i < 20} {incr i} {$A set late:$i v}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == 20} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 20} {incr i} {$A del late:$i}
+        foreach n [list $P $R] {$n config set mvcc-tombstone-max-age 2}
+        after 4000
+        foreach n [list $P $R] {$n config set mvcc-tombstone-max-age 86400}
+        mm_net_heal $net
+        wait_for_condition 300 50 {[$P dbsize] == 0 && [$R dbsize] == 0} else {fail "the deletes did not come"}
+        wait_for_condition 200 100 {[lmap n [list $A $P $R] {status $n mvcc_tombstones}] eq {0 0 0}} else {
+            fail "tombstones on A, P and R: [lmap n [list $A $P $R] {status $n mvcc_tombstones}]"
+        }
+        after 3000
+        assert_equal {0 0 0} [lmap n [list $A $P $R] {status $n mm_divergence_detected}]
+        $R eval {server.set_repl(server.REPL_NONE); server.call('set', 'real', '1')} 0
+        wait_for_condition 200 100 {[status $P mm_divergence_detected] == 1} else {fail "P did not find the real difference"}
     }
 }
 }

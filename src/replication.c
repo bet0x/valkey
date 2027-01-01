@@ -4976,6 +4976,7 @@ static void mvccKcEmpty(dict *d);
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e);
 static char *mvccTieStr(mvccTieRef ref, mvccTieBuf *buf);
 static int mvccKcMadeOver(const mvccKeyClockEntry *e);
+static void mvccGcKeyClockCame(uint64_t ts);
 static uint64_t mvccKcWindow(const mvccKeyClockEntry *e);
 
 /* The bytes of the tombstones and of the element clocks are also kept by clock, in buckets of 2^MVCC_STATE_BUCKET_SHIFT
@@ -14794,7 +14795,10 @@ static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, 
         mmEpochKeyClockChange(key, sdslen(key), old_h, new_h, mvccKcWindow(e), new_window);
     }
     mvccDigestToggle(key, old_h);
-    if (ts) mvccKcSetClock(d, e, ts);
+    if (ts) {
+        mvccKcSetClock(d, e, ts);
+        mvccGcKeyClockCame(ts);
+    }
     mvccKcTakeTie(d, e, tie);
     uint64_t window = mvccKcWindow(e);
     if (!e->has_clock && e->tie == 0) mvccKcDelete(d, key);
@@ -20754,9 +20758,11 @@ typedef struct mvccGcScan {
  * removed: the highest clock of a key clock with a term in the digest that the GC removed (mvccGcDigestState()).
  * scan_cutoff: the lowest cutoff of the steps of the current scan of the key clocks, scan_counted: a step of it only
  * counted (a pause). done_cutoff: the highest scan_cutoff of a full scan that removed: the GC removed all key clocks below
- * it (no frame older than a passed cutoff can arrive, so a lower cutoff later does not make it lower).
- * tomb_cutoff: the cutoff of the tombstones of keys that do not exist. It is higher than cutoff only while a node that
- * the mesh removed as dead can come back (mmDeadNodeHolds()). */
+ * it. A lower cutoff later does not make it lower, but a tombstone below it does, if the GC keeps it
+ * (mvccGcKeyClockLate()): a cutoff by age or by memory also passes clocks of a node that is away, and its older deletes
+ * come later. late_scans: the number of full scans (clock_scans) up to which the GC counts as busy after such a clock
+ * came. tomb_cutoff: the cutoff of the tombstones of keys that do not exist. It is higher than cutoff only while a node
+ * that the mesh removed as dead can come back (mmDeadNodeHolds()). */
 static struct {
     int active;
     uint64_t cutoff;
@@ -20765,6 +20771,7 @@ static struct {
     uint64_t scan_cutoff;
     int scan_counted;
     uint64_t done_cutoff;
+    unsigned long long late_scans;
     uint64_t age_cutoff;
     const uint64_t *slot_cutoffs;
     unsigned long clock_cursor;
@@ -20780,7 +20787,8 @@ static struct {
 /* Cluster mode: each slot has its own cutoff, so done_cutoff and removed of mvcc_gc have a value for each slot here
  * (mvccGcSlotsState()). low: the lowest cutoff of the slot in the steps of the current scan of the key clocks. gen: the
  * number of the cutoffs of now (replicationMVCCTombstoneCron()), scan_gen: of the last ones in low, one_gen: all steps of
- * the scan had these, done_gen: done has them. other: the slots that another node had since this node had them last. */
+ * the scan had these, done_gen: done has them. done_high: no done is higher. other: the slots that another node had
+ * since this node had them last. */
 static struct {
     uint64_t *low;
     uint64_t *done;
@@ -20788,6 +20796,7 @@ static struct {
     uint64_t gen;
     uint64_t scan_gen;
     uint64_t done_gen;
+    uint64_t done_high;
     int one_gen;
     unsigned char other[CLUSTER_SLOTS / 8];
 } mvcc_gc_slots;
@@ -20834,10 +20843,11 @@ long long replicationMMFieldReclaimTime(long long now) {
 }
 
 /* Return 1 if the key clock GC has work: the current or the last full scan found tombstones that it removes, or that
- * it cannot remove during a pause. The digest of the node then changes without new frames, and a peer that processed
- * the same frames can have a different digest for some time (mmDigestCompare()). */
+ * it cannot remove during a pause, or a key clock below a done cutoff came and no full scan saw it yet
+ * (mvccGcKeyClockCame()). The digest of the node then changes without new frames, and a peer that processed the same
+ * frames can have a different digest for some time (mmDigestCompare()). */
 int mvccGcBusy(void) {
-    return mvcc_gc.clock_found > 0 || mvcc_gc.clock_last_found;
+    return mvcc_gc.clock_found > 0 || mvcc_gc.clock_last_found || mvcc_gc.clock_scans < mvcc_gc.late_scans;
 }
 
 /* The GC state that the check at the same progress compares with a peer (mmDigestGcSettled()): in cutoff the highest
@@ -20929,8 +20939,12 @@ static void mvccGcSlotsScanStep(int start) {
 static void mvccGcSlotsScanDone(void) {
     if (mvcc_gc.slot_cutoffs == NULL || mvcc_gc_slots.low == NULL) return;
     if (mvcc_gc_slots.one_gen && mvcc_gc_slots.done_gen == mvcc_gc_slots.scan_gen) return;
-    for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
-        if (mvcc_gc_slots.low[slot] > mvcc_gc_slots.done[slot]) mvcc_gc_slots.done[slot] = mvcc_gc_slots.low[slot];
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (mvcc_gc_slots.low[slot] > mvcc_gc_slots.done[slot]) {
+            mvcc_gc_slots.done[slot] = mvcc_gc_slots.low[slot];
+            if (mvcc_gc_slots.done[slot] > mvcc_gc_slots.done_high) mvcc_gc_slots.done_high = mvcc_gc_slots.done[slot];
+        }
+    }
     mvcc_gc_slots.done_gen = mvcc_gc_slots.one_gen ? mvcc_gc_slots.scan_gen : 0;
 }
 
@@ -21113,6 +21127,24 @@ int mmAwayGcHolds(sds mk) {
     return mm_away_job.keys && dictFind(mm_away_job.keys, mk) && mvccComposedKeyExists(mk);
 }
 
+/* The GC keeps the key clock of e, which is not below its cutoff. If it is a tombstone below the done cutoff, it came
+ * after the scan of a higher cutoff, as a late delete of a node that was away: the GC did not remove all key clocks
+ * below the done cutoff then (mvccGcKeyClockHeld()). */
+static void mvccGcKeyClockLate(const mvccKeyClockEntry *e, int slots) {
+    if (e->clock >= (slots ? mvcc_gc_slots.done_high : mvcc_gc.done_cutoff)) return;
+    if (slots && mvcc_gc_slots.done && e->clock >= mvcc_gc_slots.done[mvccComposedKeySlot(e->de.key)]) return;
+    if (mvccComposedKeyExists(e->de.key) && !mvccKcMadeOver(e)) return;
+    mvccGcKeyClockHeld(e->de.key, e->clock);
+}
+
+/* A key clock with the clock ts came. Below a done cutoff, the GC is busy until the next full scan of the key clocks:
+ * only the scan knows if this clock goes or stays (mvccGcKeyClockLate()), and the check at the same progress must not
+ * count a difference before that. */
+static void mvccGcKeyClockCame(uint64_t ts) {
+    if (!mvcc_gc.active || ts >= (mvcc_gc.slot_cutoffs ? mvcc_gc_slots.done_high : mvcc_gc.done_cutoff)) return;
+    mvcc_gc.late_scans = mvcc_gc.clock_scans + (mvcc_gc.clock_cursor ? 2 : 1);
+}
+
 static void mvccGcKeyClockScan(void *privdata, void *entry) {
     const mvccKeyClockEntry *e = entry;
     mvccGcScan *gc = privdata;
@@ -21123,7 +21155,10 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
-    if (e->clock >= cutoff) return;
+    if (e->clock >= cutoff) {
+        mvccGcKeyClockLate(e, gc->slot_cutoffs != NULL);
+        return;
+    }
     if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || e->clock >= gc->cutoff
                                         : mvccGcKeepsTtlRegister(mvcc_key, cutoff))
         return;
@@ -21786,6 +21821,7 @@ static void mvccGcReset(void) {
     mvccGcElemsBigClear();
     mvcc_gc.clock_found = 0;
     mvcc_gc.clock_last_found = 0;
+    mvcc_gc.late_scans = 0;
 }
 
 /* The cutoff of the logs of partial writes: the cutoff of the GC, but not above the last clock up to which all nodes had
