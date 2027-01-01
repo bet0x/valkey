@@ -4394,6 +4394,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # merges L2, and the start of the merge drops these local entries; then L merges H. path 1: L merges H, and the merge
 # drops these peer entries; then L2 merges L. The node of the first merge must keep a GC mark of each key: else the
 # second merge has no log and no mark of the keys on both sides, uses the rules without clocks, and loses writes of H.
+# In path 1, L also gets a later write of the origin, so it does not know if it had the partial writes: the merge drops
+# them. The keys mk:* are of a second origin without such a write: L knows that it never had its partial writes, so they
+# stay in the log of L until the next GC, which makes the GC marks.
 proc mmo_mergedrop_case {path} {
     set H [srv -2 client]
     set L [srv -1 client]
@@ -4404,32 +4407,37 @@ proc mmo_mergedrop_case {path} {
     }
     set t [expr {[clock microseconds] + 1000000}]
     set keys {}
-    for {set j 1} {$j <= 4} {incr j} {
-        set n [expr {$j * 7}]
-        lappend keys md:c$j "$t SET KEY 0" {INCRBY 1} $n [list string $n -1]
-        lappend keys md:a$j "$t SET KEY x" {APPEND y} $n [list string "x[string repeat y $n]" -1]
-        lappend keys md:r$j "$t SET KEY abcdefghij" "SETRANGE $j Z" $n [list string [string replace abcdefghij $j $j Z] -1]
-        lappend keys md:h$j "$t HSET KEY f 0 g 0" {HINCRBY f 1} $n [list hash [list f $n g 0] -1]
+    set origins [expr {$path ? [list md {} mk "@$::mmo_origin2 "] : {md {}}}]
+    set count [expr {8 * [llength $origins]}]
+    foreach {pre o} $origins {
+        for {set j 1} {$j <= 4} {incr j} {
+            set n [expr {$j * 7}]
+            lappend keys $pre:c$j $o "$t ${o}SET KEY 0" {INCRBY 1} $n [list string $n -1]
+            lappend keys $pre:a$j $o "$t ${o}SET KEY x" {APPEND y} $n [list string "x[string repeat y $n]" -1]
+            lappend keys $pre:r$j $o "$t ${o}SET KEY abcdefghij" "SETRANGE $j Z" $n [list string [string replace abcdefghij $j $j Z] -1]
+            lappend keys $pre:h$j $o "$t ${o}HSET KEY f 0 g 0" {HINCRBY f 1} $n [list hash [list f $n g 0] -1]
+        }
     }
     set rid $::mmo_rid
     foreach {node level} [list $H -2 $L -1 $L2 0] {
         set p [mmo_peer $level]
         set ::mmo_rid $rid
-        foreach {key base op n v} $keys {
+        foreach {key o base op n v} $keys {
             mmo_apply $p $key [list $base]
             for {set i 1} {$i <= $n} {incr i} {
                 if {$level == -2} {
-                    mmo_apply $p $key [list "[expr {$t + $i}] OP $op"]
+                    mmo_apply $p $key [list "[expr {$t + $i}] ${o}OP $op"]
                 } else {
                     incr ::mmo_rid
                 }
             }
         }
+        if {$path && $level == -1} {mmo_apply $p md:later [list "[expr {$t + 2000}] SET KEY v"]}
         $p close
     }
     assert_equal 0 [$H debug mm-ops-gc [expr {$t + 1000}] step]
     assert_equal [expr {$t + 1000}] [status $H mm_ops_gc_floor]
-    assert_equal 15 [status $H mm_ops_keys]
+    assert_equal [expr {$count - 1}] [status $H mm_ops_keys]
     assert_equal 1 [status $H mm_ops_gc_marks]
     foreach node [list $L $L2] {
         assert_equal OK [$node debug mm-ops-gc [expr {$t - 1000}]]
@@ -4444,14 +4452,23 @@ proc mmo_mergedrop_case {path} {
         $M replicaof add [srv $up host] [srv $up port]
         wait_for_condition 100 100 {[status $M master_link_status] eq {up}} else {fail "no link"}
         wait_for_condition 50 100 {[status $M mm_merge_in_progress] == 0} else {fail "the merge does not end"}
-        foreach {key base op n v} $keys {
+        foreach {key o base op n v} $keys {
             assert_equal $v [mmo_value $M $key]
         }
         assert_equal OK [$M debug mm-digest-check]
-        assert_equal 0 [status $M mm_ops_keys]
+        if {$path == 0} {
+            assert_equal 0 [status $M mm_ops_keys]
+        } else {
+            assert_range [status $M mm_ops_keys] 15 16
+            assert_equal 32 [expr {[status $M mm_ops_keys] + [status $M mm_ops_gc_marks]}]
+        }
     }
     foreach {M up} $merges {
-        assert_equal 16 [status $M mm_ops_gc_marks]
+        if {$path} {assert_equal OK [$M debug mm-ops-gc [expr {$t + 1000}]]}
+        assert_equal [list 0 $count] [list [status $M mm_ops_keys] [status $M mm_ops_gc_marks]]
+        foreach {key o base op n v} $keys {
+            assert_equal $v [mmo_value $M $key]
+        }
     }
 }
 
