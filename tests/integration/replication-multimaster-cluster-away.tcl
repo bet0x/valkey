@@ -1278,6 +1278,162 @@ mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# Node i needs the password pass (empty: none). Its links go down, and those of the nodes with another primaryauth stay down.
+proc mmca_lock {i pass} {
+    R $i CONFIG SET requirepass $pass
+    R $i CLIENT KILL TYPE normal SKIPME yes
+}
+
+# Wait until no node has an open merge.
+proc mmca_settled {idxs} {
+    wait_for_condition 400 100 {
+        [mmca_sum $idxs mm_cluster_claim_frozen] == 0 && [mmca_sum $idxs mm_repair_queue] == 0 && [mmca_sum $idxs mm_away_keys_pending] == 0
+    } else {
+        fail "the merges do not end: [lmap i $idxs {R $i INFO multimaster}]"
+    }
+}
+
+# Wait until node i did more merges than before.
+proc mmca_merged_more {i before} {
+    wait_for_condition 400 100 {[s -$i mm_cluster_merges] > $before && [s -$i mm_repair_queue] == 0} else {fail "node $i did not merge"}
+}
+
+# Node i evicts all its keys.
+proc mmca_evict_all {i} {
+    R $i CONFIG SET maxmemory-policy allkeys-random
+    R $i CONFIG SET maxmemory 1
+    wait_for_condition 100 100 {[R $i DBSIZE] == 0} else {fail "[R $i DBSIZE] keys"}
+    R $i CONFIG SET maxmemory 0
+}
+
+# The clock of node 2 is ahead of the clock of node 1. Node 2 writes keys that the old owner of the slot (node 0) gets, and both evict
+# them. Then the slot moves to node 1, whose clock is still older than the keys, and only then node 1 gets the clocks of node 2. The
+# merge of node 1 from node 2 proves nothing for these own writes of node 2: node 2 lost them. Node 3 gives them back to node 2. Node 3
+# merges nothing after the move, else a key that it gives can have an unknown older write.
+mm_start_cluster_chain {{2 0} {1 0} {1 0}} {{0 1} {1 2}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: a write that the peer node evicted before the merge is not a delete of the new owner of its slot" {
+        set all {0 1 2 3}
+        foreach i $all {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+            R $i CONFIG SET rreplay-pending-max-entries 5
+        }
+        mmca_settled $all
+        set tag [mm_key_in_slot k 100]
+        mmca_wait_claimed {0 1} 2
+        foreach i {0 3} {R $i CONFIG SET primaryauth passb}
+        mmca_lock 1 passa
+        mmca_lock 2 passb
+        foreach i {0 3} {
+            wait_for_condition 100 100 {[s -$i active_upstream_runtime_links] == 1 && [s -$i mm_repair_queue] == 0} else {fail "node $i has no link"}
+        }
+        wait_for_condition 100 100 {[s -2 active_upstream_runtime_links] == 2} else {fail "node 2 has [s -2 active_upstream_runtime_links] links"}
+        R 2 DEBUG MM-CLOCK-RAISE [expr {[clock microseconds] + 30000000}]
+        for {set j 0} {$j < 20} {incr j} {
+            R 2 SET "{$tag}:$j" v
+            after 20
+        }
+        set clock [s -2 mvcc_clock]
+        wait_for_condition 200 100 {[mmca_count 0 "{$tag}:*"] == 20 && [mmca_count 3 "{$tag}:*"] == 20} else {fail "the keys did not reach all nodes: [lmap i $all {mmca_count $i "{$tag}:*"}]"}
+        mmca_settled {0 2 3}
+        R 3 DEBUG MM-REPAIR-PAUSE 1
+        foreach i {0 2} {mmca_evict_all $i}
+        foreach i {0 1} {R $i CONFIG SET cluster-require-full-coverage no}
+        foreach i {1 0} {R $i CLUSTER DELSLOTS 100}
+        R 1 CLUSTER ADDSLOTS 100
+        wait_for_condition 100 100 {[mmca_slot_owners 0 100] == [srv -1 port]} else {fail "node 0 does not know the new owner"}
+        assert_morethan $clock [s -1 mvcc_clock]
+        set moved [clock seconds]
+        R 1 CONFIG SET primaryauth passb
+        mmca_lock 1 ""
+        wait_for_condition 1200 100 {[clock seconds] > $moved + 95} else {fail "the time does not go on"}
+        set before [s -1 mm_cluster_merges]
+        mmca_lock 1 passa
+        mmca_lock 2 passc
+        for {set j 0} {$j < 10} {incr j} {R 2 SET "{$tag}pad" $j}
+        mmca_lock 1 ""
+        mmca_lock 2 passb
+        mmca_merged_more 1 $before
+        wait_for_condition 200 100 {[mmca_sum {1 2} mm_repair_queue] == 0} else {fail "the merges do not end"}
+        mmca_lock 1 passa
+        mmca_lock 2 passc
+        mmca_lock 3 passc
+        mmca_pad {1 2 3}
+        for {set j 0} {$j < 10} {incr j} {R 2 SET "{$tag}pad" $j}
+        R 3 CONFIG SET primaryauth passc
+        mmca_lock 3 ""
+        wait_for_condition 400 100 {[mmca_count 2 "{$tag}:*"] == 20} else {fail "node 2 has [mmca_count 2 "{$tag}:*"] keys"}
+        mmca_gc {1 2}
+        set before [s -1 mm_cluster_merges]
+        mmca_lock 1 ""
+        mmca_lock 2 passb
+        mmca_merged_more 1 $before
+        wait_for_condition 100 100 {[s -2 mm_away_keys_pending] == 0 && [s -2 mm_repair_queue] == 0 && [mmca_count 1 "{$tag}:*"] == [mmca_count 2 "{$tag}:*"]} else {fail "no convergence"}
+        assert_equal {20 20} [lmap i {1 2} {mmca_count $i "{$tag}:*"}]
+    }
+}
+
+# Two neighbouring slots move from node 1 to node 0 at the same clock. Node 4 has only the first one, so a merge from it proves the clocks of
+# node 0 for that slot only. All nodes but node 6 evicted the keys of the second slot, so the next merge from node 3 proves
+# nothing for them, and the proof of the first slot does not count for the second one. Node 6 gives the keys back to node 3.
+# The raised clock gives both slots the same start. The pads are in a slot of node 0, so that it loses frames and merges.
+mm_start_cluster_chain {{3 0} {1 0} {2 0} {1 0}} {{0 1} {0 2} {1 2} {1 3}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: the proof of a slot does not count for the next slot, which the peer node does not have" {
+        set all {0 1 2 3 4 5 6}
+        foreach i $all {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+            R $i CONFIG SET rreplay-pending-max-entries 5
+        }
+        mmca_settled $all
+        set tag0 [mm_key_in_slot k 8191]
+        set tag [mm_key_in_slot k 8192]
+        for {set j 0} {$j < 20} {incr j} {
+            R 3 SET "{$tag}:$j" v
+            after 20
+        }
+        wait_for_condition 100 100 {[lmap i {1 3 5 6} {mmca_count $i "{$tag}:*"}] eq {20 20 20 20}} else {fail "the keys did not reach all nodes: [lmap i $all {mmca_count $i "{$tag}:*"}]"}
+        set now [clock microseconds]
+        foreach i {0 4} {
+            wait_for_condition 100 100 {[mmca_claim $i [s -3 mm_origin_id]] >= $now} else {fail "node $i does not know the clock of node 3"}
+        }
+        mmca_settled $all
+        R 6 DEBUG MM-REPAIR-PAUSE 1
+        foreach i {1 3 5} {mmca_evict_all $i}
+        R 0 DEBUG MM-CLOCK-RAISE [expr {[clock microseconds] + 5000000}]
+        R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 8191 8192 NODE [R 0 CLUSTER MYID]
+        wait_for_condition 200 50 {[mmca_slot_owners 0 8191] == [srv 0 port] && [mmca_slot_owners 1 8192] == [srv 0 port]} else {fail "the slots did not move"}
+        set moved [clock seconds]
+        wait_for_condition 800 100 {[clock seconds] > $moved + 68} else {fail "the time does not go on"}
+        foreach i {4 3} {
+            set before [s 0 mm_cluster_merges]
+            mmca_lock 0 passa
+            mmca_lock $i passc
+            for {set j 0} {$j < 10} {incr j} {R $i SET "{$tag0}pad" $j}
+            mmca_lock 0 ""
+            mmca_lock $i ""
+            mmca_merged_more 0 $before
+            wait_for_condition 200 100 {[mmca_sum {0 3 4 5} mm_repair_queue] == 0} else {fail "the merges do not end"}
+        }
+        mmca_lock 0 passa
+        mmca_lock 3 passc
+        mmca_lock 6 passc
+        mmca_pad {0 3 6}
+        R 6 CONFIG SET primaryauth passc
+        mmca_lock 6 ""
+        wait_for_condition 400 100 {[mmca_count 3 "{$tag}:*"] == 20} else {fail "node 3 has [mmca_count 3 "{$tag}:*"] keys"}
+        mmca_gc {0 3}
+        set before [s 0 mm_cluster_merges]
+        mmca_lock 0 ""
+        mmca_lock 3 ""
+        mmca_merged_more 0 $before
+        wait_for_condition 100 100 {[s -3 mm_away_keys_pending] == 0 && [s -3 mm_repair_queue] == 0 && [mmca_count 0 "{$tag}:*"] == [mmca_count 3 "{$tag}:*"]} else {fail "no convergence"}
+        assert_equal {20 20} [lmap i {0 3} {mmca_count $i "{$tag}:*"}]
+    }
+}
+
 # One cluster removes a field, a member or a key. The other one has a newer partial write of it, and its frame comes before the
 # merge: the log of both nodes has the write. The element or the key then keeps its old value with the write on both
 # nodes, as with a frame that was lost. The same if the cluster that removed it does the partial write (the names with w).
