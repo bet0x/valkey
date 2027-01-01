@@ -1,7 +1,7 @@
 # A cluster that was away until the GC removed the tombstones of its peer cluster (mvcc-tombstone-max-age) comes back.
 # The keys that the peer cluster deleted stay deleted, and the writes that only the returning cluster has stay. A
 # missing key is a delete only if the node without the key had each write of it. In doubt the key stays: a slot that
-# moved, an evicted key, a new primary, a node that lost data. See val-specs/specs/027-cluster-deleted-keys.md.
+# moved without the table of its last owner, an evicted key, a new primary, a node that lost data. See val-specs/specs/027-cluster-deleted-keys.md.
 # The GC by age removes the tombstones also while a peer can lack the deletes (mm-hold-tombstones no), as it does above
 # the memory limit.
 
@@ -601,7 +601,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 2} {R $i CONFIG SET mm-remove-deleted-keys yes}
     }
 
-    test "MM cluster away: the keys of a slot that moved in the cluster that was away stay, the other deleted keys go" {
+    test "MM cluster away: the deleted keys go in a slot that did not move and in a slot that moved in one of the clusters" {
         lassign [mmca_tags 0 3] stay ta tb
         set three [list $stay $ta $tb]
         mmca_fill m $three $A $B {0 0 0} {3 3 3}
@@ -621,9 +621,9 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         mmca_heal {0 1 2} {3 4 5}
         mmca_converged $A $B
         foreach c [list $A $B] {
-            assert_equal {0 0 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
+            assert_equal {0 0 0 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
         }
-        assert_equal 100 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+        assert_equal 150 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
     }
 
     test "MM cluster away: after a failover while a cluster was away no key is removed, and later deletes stay deleted" {
@@ -1133,6 +1133,83 @@ mm_start_clusters {{3 1} {1 0}} {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The slot of taga moves in cluster A, which removes the elements and the keys. The slot of tagb moves in cluster B, which still has
+# them. In both, the table of the last owner tells the writes from before the move. What a node of cluster B wrote stays,
+# also a write of the new owner after the move, and a partial write into an element that cluster A removed.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: removed elements and keys stay removed when their slot moved in one of the clusters" {
+        set A {0 1}
+        set B {2 3}
+        foreach i {0 1 2 3} {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        lassign [mmca_tags 0 3] - taga tagb
+        foreach tag [list $taga $tagb] {
+            for {set i 0} {$i < 5} {incr i} {
+                R 0 HSET "{$tag}h$i" o1 1 o2 1 k1 1
+                R 0 SADD "{$tag}s$i" o1 o2 k1
+                R 0 ZADD "{$tag}z$i" 1 o1 1 o2 1 k1
+                R 0 SET "{$tag}old:$i" v
+                R 0 SADD "{$tag}olds:$i" m
+            }
+            R 0 SET "{$tag}keep" v
+        }
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed $A $B
+        mmca_wait_clocks_gone $B
+        mmca_cut $A $B
+        foreach tag [list $taga $tagb] {
+            for {set i 0} {$i < 5} {incr i} {
+                R 0 HDEL "{$tag}h$i" o1 o2
+                R 0 SREM "{$tag}s$i" o1 o2
+                R 0 ZREM "{$tag}z$i" o1 o2
+                R 0 DEL "{$tag}old:$i" "{$tag}olds:$i"
+                R 2 HSET "{$tag}h$i" n1 1
+                R 2 SADD "{$tag}s$i" n1
+                R 2 ZADD "{$tag}z$i" 1 n1
+            }
+            R 2 SET "{$tag}old:0" new
+            R 2 HINCRBY "{$tag}h1" o1 5
+            R 2 SADD "{$tag}olds:1" m2
+        }
+        mmca_pad {0 1 2 3}
+        mmca_gc $A
+        foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        foreach i $B {
+            wait_for_condition 100 100 {[s -$i mvcc_element_clocks] <= 2} else {fail "node $i has [s -$i mvcc_element_clocks] element clocks"}
+        }
+        mmca_move $taga 0 1
+        mmca_move $tagb 2 3
+        foreach tag [list $taga $tagb] n {2 3} {
+            R $n HSET "{$tag}h0" n2 1
+            R $n SADD "{$tag}s0" n2 o1
+            R $n ZADD "{$tag}z0" 1 n2
+            R $n SET "{$tag}late" v
+            R $n HINCRBY "{$tag}h2" o2 5
+            for {set i 0} {$i < 10} {incr i} {R $n SET "{$tag}fill" $i}
+        }
+        mmca_heal $A $B
+        mmca_converged $A $B
+        set got {}
+        foreach tag [list $taga $tagb] name {a b} nodes {{1 2} {0 3}} {
+            foreach n $nodes {
+                set r {}
+                for {set i 0} {$i < 5} {incr i} {
+                    lappend r [list [lsort [R $n HKEYS "{$tag}h$i"]] [lsort [R $n SMEMBERS "{$tag}s$i"]] [lsort [R $n ZRANGE "{$tag}z$i" 0 -1]]]
+                }
+                lappend r [llength [R $n KEYS "{$tag}old:*"]] [R $n GET "{$tag}old:0"] [llength [R $n KEYS "{$tag}olds:*"]] [lsort [R $n SMEMBERS "{$tag}olds:1"]] [R $n MGET "{$tag}keep" "{$tag}late"]
+                lappend got [list $name $n $r]
+            }
+        }
+        set want {{{k1 n1 n2} {k1 n1 n2 o1} {k1 n1 n2}} {{k1 n1 o1} {k1 n1} {k1 n1}} {{k1 n1 o2} {k1 n1} {k1 n1}} {{k1 n1} {k1 n1} {k1 n1}} {{k1 n1} {k1 n1} {k1 n1}} 1 new 1 m2 {v v}}
+        set bad {}
+        foreach g $got {if {[lindex $g 2] ne $want} {lappend bad $g}}
+        assert_equal {} $bad
+    }
+}
+
 # The links stop for a moment, and the queues overflow. The links are up again and the maps can be read when the slot moves in
 # both clusters, before the repair merge of the old owners: the new owners know of the loss only from them. The repair after a divergence is off: it would hide a lost write.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
@@ -1308,8 +1385,8 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal [list $bytes [s -3 mvcc_element_record_bytes]] [list [mmca_sum $B mvcc_element_record_bytes] [s -5 mvcc_element_record_bytes]]
         foreach i {3 4 5} {R $i DEBUG MM-TOMBSTONE-CHECK}
 
-        # Node 4 has no proof that cluster A had the writes of the slot that moved. The SREM of cluster A has the clock of the
-        # add that it removed, and the record has it rounded up to 1 ms, so the members of the sets of that slot are in doubt and stay.
+        # The SREM of cluster A has the clock of the add that it removed, and the record has it rounded up to 1 ms. So the clocks
+        # do not tell that the members of the sets are removed: the table of node 3 for the slot that moved to node 4 tells it.
         mmca_heal {0 1 2} {3 4 5}
         mmca_converged $A $B
         set bad {}
@@ -1317,7 +1394,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             foreach tag $ktags n $nodes {
                 for {set i 0} {$i < 5} {incr i} {
                     foreach {t got} [list h [lsort [R $n HKEYS "{$tag}pk:h$i"]] s [lsort [R $n SMEMBERS "{$tag}pk:s$i"]] z [lsort [R $n ZRANGE "{$tag}pk:z$i" 0 -1]]] {
-                        if {$got ne {k1 n1} && !($t eq {s} && $tag eq $tagm && $got eq {k1 n1 o1 o2})} {lappend bad "node $n $tag $t$i has $got"}
+                        if {$got ne {k1 n1}} {lappend bad "node $n $tag $t$i has $got"}
                     }
                 }
             }
@@ -1415,7 +1492,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         mmca_converged $A $B
         foreach c [list $A $B] {
             assert_equal {20 20} [list [mmca_count $c "{$ta}\[ab\]:*"] [mmca_count $c "{$tb}\[ab\]:*"]]
-            assert_equal {0 50 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
+            assert_equal {0 50 0 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
         }
         assert {[mmca_move_merges {0 1 3 4}] > $merges}
     }

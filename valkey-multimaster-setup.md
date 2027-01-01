@@ -1603,8 +1603,8 @@ In doubt, the key stays on all nodes:
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
 - Cluster mode: the keys of a node that became a primary (a failover), and the keys of a slot that moved, in one of the
-  clusters during the outage. A slot that moved with `CLUSTER MIGRATESLOTS` in the cluster that deleted the keys has no such
-  limit. But its keys stay if the slot moved a second time, if it moved in the cluster that was away, if the last owner had lost
+  clusters during the outage. A slot that moved with `CLUSTER MIGRATESLOTS` in one of the clusters has no such
+  limit. But its keys stay if the slot moved a second time during the outage, if the last owner had lost
   frames that were not repaired yet, if one of the nodes has an older version, or if a key has only partial writes
   (`INCR`, `HINCRBY`). The same for writes that came through a writer replica or through another cluster.
   After the merges that follow, later deletes are found again. After a failover with three or more clusters, this needs a
