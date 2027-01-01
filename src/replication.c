@@ -12589,10 +12589,20 @@ static void mmRepairDroppedRelink(void) {
     listEmpty(mm_repair_dropped_origins);
 }
 
+/* Return 1 if this node can lack deletes of origin (mmAwayMissedNote()). Only a merge from a node that shows these deletes ends
+ * that: the stream of the peer has its later frames, but not the lost deletes. NULL: the origin is not known. */
+static int mmAwayMissedFrom(const char *origin) {
+    if (mm_gaps.missed == 0 || origin == NULL) return 0;
+    int i = mmAwayFromFind(&mm_gaps.from, origin);
+    return mm_gaps.from.all || (i >= 0 && !mm_gaps.from.o[i].waits);
+}
+
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
+ *   But if this node can lack deletes of the peer (mmAwayMissedFrom()), the stream does not bring them: a merge session
+ *   from the primary follows (primary_session), or a full sync with merge from it after a failed session.
  *   A divergence repair (full) is a merge session (mmFirstContactMergeCron()); from the primary it waits for a connected
  *   primary link and becomes a session from the primary (primary_session), or it uses a full sync from the primary
  *   that runs now if that sync started after the ask (mmRepairUsesRunningSync()); an older sync runs to its end first.
@@ -12669,7 +12679,15 @@ static void mmRepairCron(void) {
         mmRepairQueueRotate();
         return;
     }
-    int need_sync = r->full || hole || r->reject;
+    int lacks = is_primary && r->last_switch == 0 && mmAwayMissedFrom(r->origin);
+    if (lacks && r->session && !r->full && !r->primary_session) {
+        if (server.repl_state != REPL_STATE_CONNECTED) return;
+        r->primary_session = 1;
+        serverLog(LL_NOTICE, "This node can lack deletes of its primary %s:%d (origin %s), and the stream of the primary does not bring them. A merge session from it follows; the primary link stays.",
+                  r->host, r->port, r->origin);
+        return;
+    }
+    int need_sync = r->full || hole || r->reject || lacks;
     if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!need_sync || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0 ? r->hole_hi : 0);

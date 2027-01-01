@@ -2948,7 +2948,9 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 
 # C merges two times from B while the keys of B wait, and it starts again from its AOF: no RDB of B shows the deletes of A, so C
-# keeps the mark with the name of A. A merge from A shows them.
+# keeps the mark with the name of A. A merge from A shows them. A is the primary of C at the shutdown, so C continues the stream
+# of A with a partial resync after the restart, and that stream does not bring the deletes. A node that merges refuses a partial
+# resync, so no merge starts before C is connected.
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no appendonly yes} {
     test "MM away: a node that can lack a delete keeps the mark until a merge shows the delete, also after a restart" {
         lassign $nodes A B C
@@ -2969,11 +2971,18 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         mma_mark_link $net 1 2 cut
         after 1500
         $C config rewrite
+        foreach i {1 0} {
+            wait_for_condition 2000 5 {[status $C master_port] == [lindex [mm_net_addr $net $i] 1]} else {fail "C does not try the link to node $i"}
+        }
         restart_server 0 true false
         set C [srv 0 client]
         set nodes [list $A $B $C]
         assert_equal {1 20 1} [list [status $C mm_away_missed] [mma_count $C old:*] [mma_mark_names $C $id]]
+        foreach n [list $A $C] {$n debug mm-repair-pause 1}
         mma_mark_link $net 0 2 heal
+        wait_for_condition 200 100 {[status $C master_link_status] eq {up} && [count_log_message 0 "has this node as upstream.*lost frames for this node.*is queued"] > 0} else {fail "C is not connected to A"}
+        assert_equal {1 1} [list [status $C mm_away_missed] [expr {[count_log_message 0 "without a full sync (primary switch)"] > 0}]]
+        foreach n [list $A $C] {$n debug mm-repair-pause 0}
         wait_for_condition 300 100 {[status $C mm_away_missed] == 0 && [mma_count $C old:*] == 0} else {fail "C did not remove the keys: [$C info multimaster]"}
         mm_net_heal $net
         wait_for_condition 900 100 {
