@@ -21532,6 +21532,25 @@ static int mvcc_ages_target = 0;
  * number of slots. */
 #define MVCC_AGES_BIG 8192
 
+/* The part of a record (mvccAgesEncode()) before its slots. */
+static void mvccAgesEncodeHead(sds *blob, const mvccAges *a) {
+    uint8_t head[2] = {1, (uint8_t)a->norigins};
+    *blob = sdscatlen(*blob, head, 1);
+    mvccEncodeClock(blob, &a->old);
+    uint64_t clocks[3] = {htonu64(a->ops), htonu64(a->top), htonu64(a->base)};
+    *blob = sdscatlen(*blob, clocks, sizeof(clocks));
+    *blob = sdscatlen(*blob, &head[1], 1);
+    for (int i = 0; i < a->norigins; i++) *blob = sdscatlen(*blob, a->origins[i], CONFIG_RUN_ID_SIZE);
+    uint32_t n_be = htonl(a->n);
+    *blob = sdscatlen(*blob, &n_be, sizeof(n_be));
+}
+
+/* The part of a record (mvccAgesEncode()) after its slots. */
+static void mvccAgesEncodeLast(sds *blob, const mvccAges *a) {
+    uint64_t last[3] = {htonu64(a->late), htonu64(a->all), htonu64(a->optop)};
+    *blob = sdscatlen(*blob, last, sizeof(last));
+}
+
 /* Append the record of e (mvccAges) to an mvcc-elems-N value. The AOF and the plain replicas get a record that did not
  * change as one byte: a write of a key gives them the full entry, and the record can have a slot for each element. A
  * large record that changed again too early is left out (not for a slot export, which has an end): the elements are in doubt there until it comes
@@ -21552,23 +21571,15 @@ static void mvccAgesEncode(sds *blob, const mvccKeyElems *e) {
         }
         a->dirty &= ~target;
     }
-    uint8_t head[2] = {1, (uint8_t)a->norigins};
-    *blob = sdscatlen(*blob, head, 1);
-    mvccEncodeClock(blob, &a->old);
-    uint64_t be, clocks[3] = {htonu64(a->ops), htonu64(a->top), htonu64(a->base)};
-    *blob = sdscatlen(*blob, clocks, sizeof(clocks));
-    *blob = sdscatlen(*blob, &head[1], 1);
-    for (int i = 0; i < a->norigins; i++) *blob = sdscatlen(*blob, a->origins[i], CONFIG_RUN_ID_SIZE);
-    uint32_t n_be = htonl(a->n);
-    *blob = sdscatlen(*blob, &n_be, sizeof(n_be));
+    mvccAgesEncodeHead(blob, a);
+    uint64_t be;
     *blob = sdsMakeRoomFor(*blob, sizeof(be) * (size_t)a->n);
     for (uint32_t i = 0; i < a->cap; i++) {
         if (a->slots[i] == 0) continue;
         be = htonu64(a->slots[i]);
         *blob = sdscatlen(*blob, &be, sizeof(be));
     }
-    uint64_t last[3] = {htonu64(a->late), htonu64(a->all), htonu64(a->optop)};
-    *blob = sdscatlen(*blob, last, sizeof(last));
+    mvccAgesEncodeLast(blob, a);
 }
 
 /* Decode the record of an mvcc-elems-N value (mvccAgesEncode()). Return 0 if it is not valid. */
@@ -25994,15 +26005,122 @@ static void mvccMergeWaitClock(mvccKeyElems *e, sds name, const mvccClock *c, ui
         mvccElemClockAdd(e, sdsdup(name), c->ts, c->tie_break);
 }
 
+/* The state of an element entry, to find out if a merge changes it. fixed: the hash of all that is not in a table.
+ * tables: the sum of the hashes of the table entries, so the order in the tables (a rehash) does not matter. */
+typedef struct mvccElemsState {
+    uint64_t fixed;
+    uint64_t tables;
+    int type;
+    unsigned long n;
+} mvccElemsState;
+
+/* The bytes of a state that go into a hash. The buffer stays for the next state. */
+typedef struct mvccHashBuf {
+    char *p;
+    size_t len;
+    size_t cap;
+} mvccHashBuf;
+
+static inline void mvccHashPut(mvccHashBuf *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2;
+        b->p = zrealloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->len, src, n);
+    b->len += n;
+}
+
+/* A clock with the fields of mvccEncodeClock(). */
+static inline void mvccHashPutClock(mvccHashBuf *b, const mvccClock *c) {
+    uint16_t len = c->tie_break ? (uint16_t)strlen(c->tie_break) : 0;
+    if (c->tie_break && len == 0) len = 1;
+    mvccHashPut(b, &c->ts, sizeof(c->ts));
+    mvccHashPut(b, &len, sizeof(len));
+    if (len) mvccHashPut(b, c->tie_break, len);
+}
+
+/* The hash of the bytes in the buffer, which is then empty. */
+static inline uint64_t mvccHashEnd(mvccHashBuf *b) {
+    uint64_t h = siphash((const uint8_t *)b->p, b->len, hashtableGetHashFunctionSeed());
+    b->len = 0;
+    return h;
+}
+
+/* The sum of the hashes of the entries of the table d, each with its part phase. */
+static uint64_t mvccElemsTableHash(mvccHashBuf *b, int phase, dict *d) {
+    if (d == NULL || dictSize(d) == 0) return 0;
+    uint64_t sum = 0;
+    dictIterator di;
+    dictInitIterator(&di, d);
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        sds name = dictGetKey(de);
+        uint32_t head[2] = {(uint32_t)phase, (uint32_t)sdslen(name)};
+        mvccHashPut(b, head, sizeof(head));
+        mvccHashPut(b, name, head[1]);
+        if (phase == MVCC_ENC_FIELDS) {
+            mvccFieldTtl *r = dictGetVal(de);
+            mvccHashPutClock(b, &r->clock);
+            mvccHashPut(b, &r->expire, sizeof(r->expire));
+        } else {
+            mvccHashPutClock(b, dictGetVal(de));
+        }
+        sum += mvccHashEnd(b);
+    }
+    dictResetIterator(&di);
+    return sum;
+}
+
+/* The state of the entry e: the same fields as mvccEncodeKeyElems(), each with its length, without the key. The view of a
+ * packed entry gives the state of the full entry. The parts that few keys have (last-ID register, TTL history, record)
+ * come from the encoder. */
+static mvccElemsState mvccElemsStateOf(const mvccKeyElems *e) {
+    static mvccHashBuf b;
+    mvccElemsState st = {0, 0, e->type, dictSize(e->elems)};
+    st.tables = mvccElemsTableHash(&b, MVCC_ENC_ELEMS, e->elems) + mvccElemsTableHash(&b, MVCC_ENC_GROUPS, e->groups) +
+                mvccElemsTableHash(&b, MVCC_ENC_FIELDS, e->fttl);
+    const mvccAges *a = mvccAgesValid(e) ? e->ages : NULL;
+    int more = e->nlasts || e->nprev || e->has_before || a;
+    uint32_t counts[3] = {e->groups ? (uint32_t)dictSize(e->groups) : 0, e->fttl ? (uint32_t)dictSize(e->fttl) + 1 : 0, (a != NULL) * 2 + more};
+    mvccHashPut(&b, counts, sizeof(counts));
+    mvccHashPutClock(&b, &e->key);
+    mvccHashPutClock(&b, &e->reset);
+    mvccHashPutClock(&b, &e->meta);
+    mvccHashPutClock(&b, &e->value);
+    mvccHashPut(&b, &e->expire, sizeof(e->expire));
+    if (more) {
+        sds blob = sdsempty();
+        mvccEncodeElemsLasts(&blob, e);
+        mvccEncodeElemsTail(&blob, e, 0);
+        if (a) {
+            mvccAgesEncodeHead(&blob, a);
+            mvccAgesEncodeLast(&blob, a);
+        }
+        mvccHashPut(&b, blob, sdslen(blob));
+        sdsfree(blob);
+    }
+    st.fixed = mvccHashEnd(&b);
+    for (uint32_t i = 0; a && i < a->cap; i++) {
+        uint64_t slot[2] = {MVCC_ENC_TAIL, a->slots[i]};
+        if (slot[1]) st.tables += siphash((const uint8_t *)slot, sizeof(slot), hashtableGetHashFunctionSeed());
+    }
+    if (b.cap > PROTO_REPLY_CHUNK_BYTES) {
+        zfree(b.p);
+        b = (mvccHashBuf){0};
+    }
+    return st;
+}
+
 /* The element entry of a key at the start of its merge, to find out if the merge changes it (mvccMergeEntryEnd()). */
 typedef struct mvccMergeEntry {
-    sds mk;     /* NULL: the merge notes no keys, or the key is already in the notes. */
-    sds before; /* The encoded entry. */
-    int made;   /* The key had no entry. */
+    int dbid;
+    robj *keyobj;          /* NULL: the merge notes no keys, or the key is already in the notes. */
+    mvccElemsState before; /* The entry at the start. */
+    int made;              /* The key had no entry. */
 } mvccMergeEntry;
 
 /* The element entry of the key for its merge. A missing entry is made, and that is no change: a plain replica makes the
- * same entry from the key clock. An entry that is too large for the stream makes a note at once, without the encoding. */
+ * same entry from the key clock. An entry that is too large for the stream makes a note at once, without the hash. */
 static mvccKeyElems *mvccMergeEntryStart(mvccMergeEntry *m, int dbid, robj *keyobj) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     int notes = mm_merged_notes;
@@ -26013,35 +26131,34 @@ static mvccKeyElems *mvccMergeEntryStart(mvccMergeEntry *m, int dbid, robj *keyo
         m->made = 1;
     }
     if (!notes) return e;
-    sds mk = mvccComposeKey(dbid, keyobj);
+    sds mk = mvccLookupKey(dbid, keyobj);
     if (e->charge > mmMergedLimit()) mmMergedNote(mk);
-    if (!mm_merged_notes || mmMergedNoted(mk)) {
-        sdsfree(mk);
-        return e;
-    }
-    m->mk = mk;
-    m->before = mvccEncodeKeyElems(mk, e);
+    if (!mm_merged_notes || mmMergedNoted(mk)) return e;
+    m->dbid = dbid;
+    m->keyobj = keyobj;
+    m->before = mvccElemsStateOf(e);
     return e;
 }
 
 /* The merge of the key ends: note the key for the plain replicas if its element entry is not as before. An entry that the
  * merge made and did not change goes again, so this node has the same state as its plain replicas. */
 static void mvccMergeEntryEnd(mvccMergeEntry *m) {
-    if (m->mk == NULL) return;
+    if (m->keyobj == NULL) return;
+    sds mk = mvccLookupKey(m->dbid, m->keyobj);
     mvccElemsView view;
-    const mvccKeyElems *e = mvccElemsRead(m->mk, &view);
-    sds after = e ? mvccEncodeKeyElems(m->mk, e) : NULL;
+    const mvccKeyElems *e = mvccElemsRead(mk, &view);
+    mvccElemsState after = {0};
+    if (e) after = mvccElemsStateOf(e);
     int notes = mm_merged_notes;
-    if (after == NULL || m->before == NULL || sdscmp(after, m->before)) {
-        mmMergedNote(m->mk);
-    } else if (m->made && notes && !mmMergedNoted(m->mk)) {
+    if (e == NULL || after.type != m->before.type || after.n != m->before.n || after.fixed != m->before.fixed || after.tables != m->before.tables) {
+        mmMergedNote(mk);
+    } else if (m->made && notes && !mmMergedNoted(mk)) {
         mm_merged_notes = 0;
-        mvccKeyElemsDelete(m->mk, 1);
+        mk = mvccComposeKey(m->dbid, m->keyobj);
+        mvccKeyElemsDelete(mk, 1);
+        sdsfree(mk);
         mm_merged_notes = notes;
     }
-    sdsfree(after);
-    sdsfree(m->before);
-    sdsfree(m->mk);
 }
 
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
