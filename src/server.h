@@ -4405,6 +4405,7 @@ void replicationMMAofCommandLoaded(client *c);
 void replicationMMAofShutdownMark(void);
 void replicationMMAofShutdownCancel(void);
 void replicationMMShutdownNotice(int rdb_saved);
+void replicationMMOwnLostSave(void);
 void replicationMMPrimaryLinkUp(void);
 void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret);
 void replicationMMAofMarkConsume(void);

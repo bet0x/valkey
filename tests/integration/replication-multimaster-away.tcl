@@ -4132,7 +4132,8 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
 # A lost own writes in a crash, and C is away, so A can lack own writes in the range from its last save to its start. A has each later
 # own write, so its own deletes after the start are proved as before: B, which was cut off until the GC removed the tombstones,
 # does not bring these keys, fields and members back. First A merges first, then B. In the second round A starts again cleanly
-# between the writes and the deletes: the writes are not in the range also then.
+# between the writes and the deletes: the writes are not in the range also then, and a damaged line in mm-node.local does not stop the
+# start, as the save has the range too.
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
     test "MM away: a node that lost own writes in a crash still proves its later deletes" {
         lassign $nodes A B C
@@ -4163,7 +4164,17 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
             wait_for_condition 300 100 {[mma_equal [list $A $B]] && [$B exists zset:$r]} else {fail "B did not get the keys of round $r"}
             if {$r} {
                 $A config rewrite
-                restart_server -2 true false 1 save
+                set file [lindex [$A config get dir] 1]/mm-node.local
+                catch {$A shutdown save}
+                wait_for_condition 100 100 {![process_is_alive [srv -2 pid]]} else {fail "A did not stop"}
+                set fd [open $file r]
+                set text [read $fd]
+                close $fd
+                assert_equal 1 [regsub {\nownlost .*} $text "\nownlost 5\n1\n" text]
+                set fd [open $file w]
+                puts -nonewline $fd $text
+                close $fd
+                restart_server -2 true false
                 set A [srv -2 client]
                 wait_for_condition 300 100 {[status $A master_link_status] eq {up}} else {fail "A has no link after the restart"}
             }
@@ -4192,5 +4203,63 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
             foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
         }
         foreach n [list $A $B] {$n debug mm-tombstone-check}
+    }
+}
+
+# The same loss of A, but C is away for longer than the age limit and merges from B before A merged from C. A repaired with B and
+# starts again cleanly in that time. Until it merged from C, A must not tell that it has all its own writes: else C finds no node
+# that lacks the deletes, takes the keys back from B, and brings them to all nodes. When A removes the keys, C must keep its
+# data cover of A: an RDB that A made just before the removal still has the keys. A and C send no heartbeat from before the save
+# of A to the cut, because each one raises the clock of B. So the save has the last clock of B, and the merge of A from B gives no
+# mark (mm_away_missed): A finds the deletes of C only because it does not count its own writes as complete. No write of the time
+# apart may be lost, also not a new value of a deleted key.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test "MM away: the keys that a node deleted before a crash stay deleted when another node comes back after the age limit" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        foreach n [list $A $C] {$n debug mm-heartbeat-off 1}
+        after 1500
+        $A save
+        foreach {i j} {0 1 1 2} {mma_mark_link $net $i $j cut}
+        after 10
+        $A del {*}[$A keys old:*]
+        wait_for_condition 100 100 {[mma_count $C old:*] == 0} else {fail "C did not get the deletes"}
+        mma_mark_link $net 0 2 cut
+        after 10
+        $A replicaof remove {*}[mm_net_addr $net 2]
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2 mm-divergence-repair yes}
+        wait_for_condition 100 100 {[status $C mvcc_tombstones] == 0} else {fail "[status $C mvcc_tombstones] tombstones"}
+        after 1000
+        $C debug mm-heartbeat-off 0
+        $A config rewrite
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        set A [srv -2 client]
+        assert_equal 20 [mma_count $A old:*]
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[status $A mm_restart_repair] == 0} else {fail "no repair with B: [$A info multimaster]"}
+        $A set old:0 again
+        after 4000
+        restart_server -2 true false 1 save
+        set A [srv -2 client]
+        set nodes [list $A $B $C]
+        foreach n $nodes name {a b c} {$n set new:$name v}
+        wait_for_condition 300 100 {[mma_count $A new:*] == 2 && [mma_count $B new:*] == 2} else {fail "no link of A and B after the restart"}
+        after 3000
+        assert_equal {20 20 0} [lmap n $nodes {mma_count $n old:*}]
+        set before [count_log_message 0 "MM merge: .*change"]
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 300 100 {[count_log_message 0 "MM merge: .*change"] > $before || [mma_count $B old:*] == 1} else {fail "no merge of B and C"}
+        $A replicaof add {*}[mm_net_addr $net 2]
+        mm_net_heal $net
+        wait_for_condition 600 100 {
+            [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [mma_count $B new:*] == 3
+        } else {
+            fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        after 3000
+        foreach n $nodes {assert_equal {new:a new:b new:c old:0 again} [list {*}[lsort [$n keys *]] [$n get old:0]]}
+        foreach n $nodes {$n debug mm-tombstone-check}
     }
 }

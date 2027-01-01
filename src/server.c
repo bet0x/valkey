@@ -5890,6 +5890,7 @@ int finishShutdown(void) {
         flushAppendOnlyFile(1);
     }
 
+    replicationMMOwnLostSave();
     replicationMMShutdownNotice(rdb_saved);
 
     /* Best effort flush of replica output buffers, so that we hopefully
