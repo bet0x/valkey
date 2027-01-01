@@ -6816,6 +6816,13 @@ static int mmoMergeBelow(const mmoEntry *en, uint64_t floor) {
     return en->ts < floor && en->late != MMO_LATE_APPLY;
 }
 
+/* Return 1 if the entry en that applies in a merge counts in mm_ops_late_applied: it is older than floor, the clock from which the
+ * entries apply on the base value, or it is older than the GC floors of the two sides (gc_floor) and the other side never had
+ * it. This node can give the base value: then floor is its own, lower one. */
+static int mmoMergeIsLate(const mmoEntry *en, uint64_t floor, uint64_t gc_floor) {
+    return en->ts < floor || (en->late == MMO_LATE_APPLY && en->ts < gc_floor);
+}
+
 /* After the merge of the values, and before the GC marks of this node take the marks of the peer: set mmoEntry.late for the
  * kept entries of each key that are older than the floor of the key, or than the fold that gave its value. */
 void mmOpsMergeLate(void) {
@@ -7103,6 +7110,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
         uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : (m->log_hold ? 1 : mmo.merge_floor)) : 0;
+        uint64_t gc_floor = kfloor;
         if (floor && m->local_base) kfloor = m->local_base;
         if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), NULL, floor - 1);
         mmoKeyEmpty(m, 0);
@@ -7121,7 +7129,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 for (size_t r = i; r < i + run; r++) {
                     mmoEntry *x = me[r];
                     if (!(x->flags & MMO_LOCAL_KEPT)) changes++;
-                    late += x->ts < kfloor;
+                    late += mmoMergeIsLate(x, kfloor, gc_floor);
                     x->late = 0;
                     mmoEntryClearUndo(x);
                     x->flags = MMO_EXISTED | MMO_DELTA | MMO_CHANGED;
@@ -7135,7 +7143,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             }
             if (!mmoMergeBelow(en, kfloor) && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
                 if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
-                late += en->ts < kfloor;
+                late += mmoMergeIsLate(en, kfloor, gc_floor);
                 mmoMergeRun(k, en, &seq);
                 if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb, 1))
                     mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
@@ -7159,7 +7167,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             }
             if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
             en->flags &= ~MMO_LOCAL_KEPT;
-            late += en->ts < kfloor;
+            late += mmoMergeIsLate(en, kfloor, gc_floor);
             en->late = 0;
             mmoMergeRun(k, en, &seq);
             mmoInsertSorted(k, en);

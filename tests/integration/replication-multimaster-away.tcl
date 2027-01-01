@@ -3596,6 +3596,71 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A new node C has a write that A, B and E do not know, and their GC floor is above it. They forget D, which wrote after C. C adds
+# them, so they know C, but they have no write of it. B stops and starts again, and the node that does not have B as its
+# primary merges from B in a merge session. This merge brings no write of C: when the node then merges from C, the old write applies,
+# one time.
+# The password of C stops the merges from it until then.
+mma_mesh 4 {mm-divergence-repair no} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+    test "MM away: the write of a new node from before its join applies, if the other nodes merged from each other after the join" {
+        lassign $nodes A B E D
+        set C [srv 0 client]
+        $A set cnt 10
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        mma_wait_covered $nodes
+        $C incrby cnt 5
+        set late [clock microseconds]
+        after 10
+        $D incrby cnt 100
+        $D set last 1
+        foreach n $nodes {
+            wait_for_condition 300 100 {[status $n mm_ops_gc_floor] > $late} else {fail "the GC did not pass the write"}
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before D stops"}
+        set gone [status $D mm_origin_id]
+        exec kill -9 [srv -1 pid]
+        set nodes [list $A $B $E]
+        foreach n $nodes {$n replicaof remove {*}[mm_net_addr $net 3]}
+        foreach n $nodes {
+            wait_for_condition 100 100 {![catch {$n multimaster forget $gone}]} else {fail "D is not forgotten"}
+        }
+        $C config set requirepass secret
+        foreach i {0 1 2} {$C replicaof add {*}[mm_net_addr $net $i]}
+        wait_for_condition 100 100 {[status $C active_upstream_runtime_links] == 3} else {fail "C has no links"}
+        set id [status $C mm_origin_id]
+        foreach n $nodes {
+            wait_for_condition 100 100 {[string match "*$id*" [$n info multimaster]]} else {fail "a node does not know C"}
+        }
+        set done "MM merge from peer .* completed: its lost frames are repaired"
+        foreach level {-4 -2} {set merges($level) [count_message_lines [srv $level stdout] $done]}
+        $B config set save "3600 1"
+        $B config rewrite
+        $B save
+        exec kill -9 [srv -3 pid]
+        restart_server -3 true false
+        set B [srv -3 client]
+        set nodes [list $A $B $E]
+        set x 0
+        wait_for_condition 300 100 {
+            [foreach level {-4 -2} {if {[count_message_lines [srv $level stdout] $done] > $merges($level)} {set x $level}}; set x] != 0
+        } else {
+            fail "no node merged from B in a session"
+        }
+        set X [srv $x client]
+        foreach n [list $A $B $E] {assert_equal 110 [$n get cnt]}
+        $C config set requirepass {}
+        $X replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 300 100 {[$X get cnt] == 115} else {fail "the node does not have the write of C: [$X get cnt]"}
+        foreach n $nodes {$n replicaof add [srv 0 host] [srv 0 port]}
+        lappend nodes $C
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$C get last] == 1} else {fail "no convergence: [lmap n $nodes {$n get cnt}]"}
+        after 2000
+        foreach n $nodes {assert_equal 115 [$n get cnt]}
+    }
+}
+}
+
 # C has A as its upstream and A does not have C, so A gets the writes of C only as frames. They are in the AOF of A after its base. A
 # stops and starts again: the mark of the clean shutdown at the end of the AOF has the lists of A with these writes. When A then merges from
 # C, they must not apply again, and the write of C from before its join applies.

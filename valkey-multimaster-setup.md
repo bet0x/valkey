@@ -1627,8 +1627,13 @@ If the node took writes that you need, you can add it with its data. The nodes t
 - Older partial writes of the node are also lost if the others folded the log of the key after them
   (`multi-master-ops-key-max-entries`). If the logs of both sides are gone, only the writes of one side stay in the key. Both
   cases count in `mm_ops_late_lost`.
-- Without a proof, for example after a restart that lost the state, or if the node comes back with a new origin ID, partial
-  writes that are older than the GC floor do not apply (`mm_ops_late_unknown`, and a warning in the log).
+- Without a proof, partial writes that are older than the GC floor do not apply (`mm_ops_late_unknown`, and a warning in the
+  log). Examples: a node that starts after a crash from an AOF, or a node of an older version.
+- A node that never had writes of an origin is a proof too. So the writes of a new node from before its join apply one time,
+  also if the other nodes got newer writes of it before the merge, and after a `MULTIMASTER FORGET` of their node.
+- Two nodes that use `APPEND` (or another command of the third point) on the same key at the same time apart can still lose
+  the older writes: they apply only in the order of their clocks. The data is equal on all nodes, and `mm_ops_late_lost`
+  counts them on the node that merged. Use a counter, a set, a list or a stream for data that each node adds to.
 - Update all nodes before you add a removed node. With a node of an older version in the mesh, the partial writes of the time
   apart can be lost, and that node does not count or log it. The nodes still end with the same data, and the repair stops.
 - A key that the others deleted can come back, if the node also wrote it (see "In doubt" in "A node that comes back after a long outage"). In cluster mode with three or

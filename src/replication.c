@@ -5691,7 +5691,7 @@ void replicationInitOrigin(void) {
     if (server.multi_master && !mmClusterProto()) mmMeshLoad();
 }
 
-static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock);
+static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock, uint64_t live);
 
 /* A replica announced the origin ID of this node: two nodes have one ID (for example, a copy of an RDB file).
  * Each node would drop the frames of the other. Use a new random ID for this node. The data has the own writes with the old ID. */
@@ -5702,7 +5702,7 @@ static void replicationOriginIdConflict(client *c) {
     server.mm_origin_id[CONFIG_RUN_ID_SIZE] = '\0';
     server.mm_applied_own = 0;
     mmSlotAppliedForget(old);
-    if (server.mm_frame_clock) mmForgottenNote(old, 0, server.mm_frame_clock);
+    if (server.mm_frame_clock) mmForgottenNote(old, 0, server.mm_frame_clock, 0);
     mmLineageNewOrigin(old);
     serverLog(LL_WARNING, "Replica %s has the multi-master origin ID of this node (%s). New origin ID: %s",
               replicationGetReplicaName(c), old, server.mm_origin_id);
@@ -6306,6 +6306,7 @@ static uint64_t mmForgottenDataCover(const char *origin);
 static void mmForgottenDataCoverDrop(const char *origin);
 
 static uint64_t mmForgottenMaxClock(const char *origin);
+static uint64_t mmOriginLive(const char *origin, const mmOriginProgress *p);
 
 static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     dictEntry *de = dictFind(server.mm_origin_progress, origin);
@@ -6317,7 +6318,7 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     p->max_clock_prev = p->max_clock;
     p->stream_run_from = p->max_clock;
     p->dcover = mmForgottenDataCover(origin);
-    p->live_from = mmForgottenMaxClock(origin) ? 0 : UINT64_MAX;
+    p->live_from = mmOriginLive(origin, NULL);
     dictAdd(server.mm_origin_progress, sdsdup(origin), p);
     if (strcasecmp(origin, server.mm_origin_id) && streamMMTagOf(origin) == streamMMTag()) {
         server.stat_mm_stream_tag_conflicts++;
@@ -9677,12 +9678,14 @@ static void mmCoverRaiseAll(uint64_t floor) {
  * removed progress entry (mmCoverForget()), the origins of a merge that failed after some keys of the peer RDB loaded
  * (replicationMMSwitchMergedRdb()), and an origin of mm-applied without progress (an RDB of an older version).
  * cover is the data cover of the origin at that time (spec 007 D15; 0 from an RDB without mm-data-cover), max_clock the
- * highest clock of such a frame. The primary switch without
+ * highest clock of such a frame. live: the lowest clock of its writes in the data, as live_from of the progress (a merge notes
+ * also an origin that wrote nothing: then max_clock is only a limit). The primary switch without
  * a full sync (replicationMMSwitchFind()) checks them as the progress entries, until max_clock is older than
  * mvcc-tombstone-max-age (the age limit of the GC). Kept in the RDB (mm-forgotten). */
 typedef struct mmForgotten {
     uint64_t cover;
     uint64_t max_clock;
+    uint64_t live;
 } mmForgotten;
 
 static dict *mm_forgotten = NULL;
@@ -9708,6 +9711,7 @@ static mmForgotten *mmForgottenGet(const char *origin, int create) {
     mmForgotten *f = de ? dictGetVal(de) : NULL;
     if (f == NULL && create) {
         f = zcalloc(sizeof(*f));
+        f->live = UINT64_MAX;
         dictAdd(mm_forgotten, key, f);
         return f;
     }
@@ -9741,13 +9745,21 @@ static uint64_t mmForgottenMaxClock(const char *origin) {
     return f ? f->max_clock : 0;
 }
 
-static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock) {
+/* The live_from of origin with progress p (or NULL), and with the writes that its forgotten entry tells. */
+static uint64_t mmOriginLive(const char *origin, const mmOriginProgress *p) {
+    mmForgotten *f = mm_forgotten && strlen(origin) == CONFIG_RUN_ID_SIZE ? mmForgottenGet(origin, 0) : NULL;
+    uint64_t live = p ? p->live_from : UINT64_MAX;
+    return f && f->live < live ? f->live : live;
+}
+
+static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock, uint64_t live) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || strlen(origin) != CONFIG_RUN_ID_SIZE ||
         !strcasecmp(origin, server.mm_origin_id))
         return;
     mmForgotten *f = mmForgottenGet(origin, 1);
     if (cover > f->cover) f->cover = cover;
     if (max_clock > f->max_clock) f->max_clock = max_clock;
+    if (live < f->live) f->live = live;
 }
 
 /* Return 1 if the frames of a forgotten entry are older than mvcc-tombstone-max-age: the GC of each node treats a frame
@@ -9808,7 +9820,7 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
             if (!mmGapsParse(rsi->mm_data_cover_aux, &gaps)) mmGapsAdd(&gaps, 0, UINT64_MAX);
             mmGapsRaised(e, mmDataCoverOf(e), cover, &gaps);
         }
-        mmForgottenNote(e, cover, max_clock);
+        mmForgottenNote(e, cover, max_clock, mmLiveOf(rsi, e));
     }
     if (parts) sdsfreesplitres(parts, count);
 }
@@ -9819,7 +9831,7 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
 static void mmCoverForget(const char *origin, mmOriginProgress *p) {
     uint64_t clock = p->max_clock > p->stream_run_from ? p->max_clock : p->stream_run_from;
     if (clock > mm_cover.floor) mm_cover.floor = clock;
-    mmForgottenNote(origin, p->dcover, p->max_clock > p->dmerged ? p->max_clock : p->dmerged);
+    mmForgottenNote(origin, p->dcover, p->max_clock > p->dmerged ? p->max_clock : p->dmerged, p->live_from);
     mmDataRunsEnd(origin);
 }
 
@@ -10094,7 +10106,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             if (*end != '\0' || errno != 0) continue;
             memcpy(origin, e, CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            mmDataRunsMergedOrigin(origin, clock, written[l], l == 0 ? 0 : mmLiveOf(rsi, origin), skip, l == 0, mmDataFirstRdb(rsi, origin));
+            mmDataRunsMergedOrigin(origin, clock, written[l], mmLiveOf(rsi, origin), skip, l == 0, mmDataFirstRdb(rsi, origin));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -10973,22 +10985,27 @@ sds replicationMMDataClampedAux(void) {
 }
 
 /* The mm-data-merged AUX value: "<run floor>+<unlisted>[+<origin>:<live>,...]|<origin>:<dmerged>,..."
- * (mmDataRunsMerged(), mmUnlistedRaise()). live: the live_from of an origin, 0 if the data has no write of it (mmLiveOf()).
+ * (mmDataRunsMerged(), mmUnlistedRaise()). live: the live_from of an origin, also of a forgotten one (mmOriginLive()), 0 if the data has no write of it (mmLiveOf()).
  * An older version reads the number before the +. NULL if not a standalone multi-master node. */
 sds replicationMMDataMergedAux(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_origin_progress == NULL) return NULL;
     sds out = sdscatprintf(sdsempty(), "%llu+%llu", (unsigned long long)mm_dcover.run_floor, (unsigned long long)mm_dcover.unlisted);
     const char *sep = "+";
-    dictIterator *li = dictGetIterator(server.mm_origin_progress);
-    dictEntry *le;
-    while ((le = dictNext(li)) != NULL) {
-        uint64_t live = ((mmOriginProgress *)dictGetVal(le))->live_from;
-        sds origin = dictGetKey(le);
-        if (live == 0 || sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) || mmForgottenMaxClock(origin)) continue;
-        out = sdscatprintf(out, "%s%s:%llu", sep, origin, live == UINT64_MAX ? 0ULL : (unsigned long long)live);
-        sep = ",";
+    dict *const lists[] = {server.mm_origin_progress, mm_forgotten};
+    for (int l = 0; l < 2; l++) {
+        if (lists[l] == NULL) continue;
+        dictIterator *li = dictGetIterator(lists[l]);
+        dictEntry *le;
+        while ((le = dictNext(li)) != NULL) {
+            sds origin = dictGetKey(le);
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+            uint64_t live = mmOriginLive(origin, p);
+            if (live == 0 || (l && p) || sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id)) continue;
+            out = sdscatprintf(out, "%s%s:%llu", sep, origin, live == UINT64_MAX ? 0ULL : (unsigned long long)live);
+            sep = ",";
+        }
+        dictReleaseIterator(li);
     }
-    dictReleaseIterator(li);
     out = sdscat(out, "|");
     size_t head = sdslen(out);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
@@ -46252,7 +46269,7 @@ static void mmSwitchPointFill(mmSwitchPoint *pt) {
             if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
                 dictFind(server.mm_origin_progress, origin) != NULL || mmForgottenGet(origin, 0) != NULL)
                 continue;
-            mmForgottenNote(origin, 0, server.mvcc_clock);
+            mmForgottenNote(origin, 0, server.mvcc_clock, 0);
         }
         dictReleaseIterator(di);
     }
@@ -46353,7 +46370,7 @@ void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
     int nparts = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     int cover = parts && nparts == 3;
-    if (!cover && rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock);
+    if (!cover && rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock, 0);
     if (cover) {
         int count = 0;
         sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
@@ -46361,7 +46378,7 @@ void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
             unsigned long long v[4];
             if (!mmCoverAuxEntry(entries[i], v)) continue;
             entries[i][CONFIG_RUN_ID_SIZE] = '\0';
-            mmForgottenNote(entries[i], 0, v[1]);
+            mmForgottenNote(entries[i], 0, v[1], mmLiveOf(rsi, entries[i]));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -46372,7 +46389,7 @@ void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
         for (int i = 0; entries && i < count; i++) {
             if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE || entries[i][CONFIG_RUN_ID_SIZE] != ':') continue;
             entries[i][CONFIG_RUN_ID_SIZE] = '\0';
-            mmForgottenNote(entries[i], 0, rsi->mvcc_clock);
+            mmForgottenNote(entries[i], 0, rsi->mvcc_clock, 0);
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -47244,12 +47261,16 @@ static void mmAwayNodeSelf(mmAwayNode *node) {
         uint64_t written = p->max_clock > p->dwritten ? p->max_clock : p->dwritten, gone = mmForgottenMaxClock(origin);
         int i = mmAwayNote(node, origin, cover, max > cover ? max : cover);
         node->o[i].written = written > gone ? written : gone;
-        node->o[i].live = gone ? 0 : p->live_from;
+        node->o[i].live = mmOriginLive(origin, p);
     }
     dictReleaseIterator(di);
     if (mm_forgotten == NULL) return;
     di = dictGetIterator(mm_forgotten);
-    while ((de = dictNext(di)) != NULL) mmAwayNote(node, dictGetKey(de), mmDataCoverOf(dictGetKey(de)), ((mmForgotten *)dictGetVal(de))->max_clock);
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        int i = mmAwayNote(node, origin, mmDataCoverOf(origin), ((mmForgotten *)dictGetVal(de))->max_clock);
+        node->o[i].live = mmOriginLive(origin, mmOriginProgressLookup(origin, 0));
+    }
     dictReleaseIterator(di);
 }
 
