@@ -1029,13 +1029,17 @@ start_server [list tags {"repl external:skip"} overrides [list active-replica ye
     }
 }
 
-# The commands of AOF data (RESP arrays), each as a list of its arguments.
+# The commands of AOF data (RESP arrays), each as a list of its arguments. Annotation lines are not commands.
 proc mmo_aof_cmds {data} {
     set out {}
     set i 0
     set n [string length $data]
     while {$i < $n} {
         set e [string first "\r\n" $data $i]
+        if {[string index $data $i] eq "#"} {
+            set i [expr {$e + 2}]
+            continue
+        }
         set argc [string range $data [expr {$i + 1}] [expr {$e - 1}]]
         set i [expr {$e + 2}]
         set cmd {}

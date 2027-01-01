@@ -1113,6 +1113,7 @@ int openNewIncrAofForAppend(void) {
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;
+    replicationMMAofNewFile();
 
     /* The new file uses the integrity setting at the time it's opened. As in the
      * loader, its chain restarts after a file without integrity. */
@@ -2371,6 +2372,8 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
           (server.aof_state == AOF_WAIT_REWRITE && aofRewriteInProgress()))) {
         return;
     }
+
+    replicationMMAofFed(argv, argc);
 
     /* Feed timestamp if needed */
     if (server.aof_timestamp_enabled) {

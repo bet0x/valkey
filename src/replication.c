@@ -5759,6 +5759,8 @@ static void mmOriginRetireOld(void) {
 }
 
 static void mmDataFromStartup(void);
+static int mmAofSeenTake(void);
+static int mmAofSeenLoad(const char *line);
 static void mmDataTagStartup(void);
 static const char *mmDataEpoch(void);
 
@@ -5803,6 +5805,35 @@ void replicationInitOrigin(void) {
 }
 
 static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock, uint64_t written, uint64_t live);
+
+/* The lists of the writes of other origins that the AOF has, as items in annotation lines (mmAofSeenFeed()). */
+#define MM_AOF_SEEN "#MMSEEN:"
+typedef struct mmAofSeenOrigin {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t max;
+    uint64_t live;
+} mmAofSeenOrigin;
+
+static struct {
+    int open;          /* The AOF got something after the last item. */
+    int all;           /* The next item has all lists: the first one of this process, or the progress of an origin went. */
+    int fresh;         /* The next item starts the numbers of the origins again: a new AOF file. */
+    uint64_t file;     /* The count of these starts. */
+    int nums;          /* The next number of an origin. */
+    int changed;       /* A frame came since the last item (mmOriginProgress.aof_max). */
+    uint64_t unlisted; /* mm_dcover.unlisted of the last item. */
+    uint64_t raise;    /* A record with a whole value that can have writes of a merge: the clock up to which it can have them, else 0. */
+    int load_last;     /* AOF load: an item is the last thing in the AOF until now, but SELECT. */
+    int load_ok;       /* The load ended with an item, and no part of the file is missing. */
+    uint64_t load_unlisted;
+    mmAofSeenOrigin *load;
+    int load_n;
+    int *load_num; /* The index in load for each number of the file. */
+    int load_nums;
+} mm_aof_seen = {.all = 1};
+
+static int mm_merge_aof_wait;
+static void mmAofSeenLoadReset(void);
 
 /* A replica announced the origin ID of this node: two nodes have one ID (for example, a copy of an RDB file).
  * Each node would drop the frames of the other. Use a new random ID for this node. The data has the own writes with the old ID. */
@@ -6289,6 +6320,11 @@ typedef struct mmOriginProgress {
     uint64_t dmerged;                 /* Highest clock that a merge gave for the origin, of a write or of a data cover (mmDataRunsMerged()): no write that came with a merge is newer. */
     uint64_t dwritten;                /* As dmerged, only the clocks of writes: 0 if no merge brought a write of the origin. */
     uint64_t live_from;               /* Lowest clock of the writes of the origin in the data, if all of them came as frames: UINT64_MAX if the data has none, 0 if it is not known (mmLiveOf()). */
+    uint64_t aof_max;                 /* Highest clock of the frames of the origin since the last item of the AOF (mmAofSeenFeed()), 0 if none. */
+    uint64_t aof_live;                /* Lowest clock of these frames. */
+    uint64_t aof_low;                 /* Lowest clock that the items of the AOF file have. */
+    uint64_t aof_file;                /* The origin has the number aof_num in the items of this AOF file (mm_aof_seen.file). */
+    int aof_num;
     uint64_t dlost;                   /* Lowest clock of a frame of the origin that a forward link or the stream of the primary sent, this node rejected and skipped, and no merge brought yet; 0 if none (mmDataCoverLinkLost()). */
     unsigned long long dlost_seq;     /* The mm_dlost_seq of the last such skip, or of the load of the lost clock. */
     char dlost_sender[CONFIG_RUN_ID_SIZE + 1]; /* The peer whose link or stream sent those frames, "" if more than one. */
@@ -9977,6 +10013,7 @@ static void mmCoverForget(const char *origin, mmOriginProgress *p) {
     uint64_t clock = p->max_clock > p->stream_run_from ? p->max_clock : p->stream_run_from;
     if (clock > mm_cover.floor) mm_cover.floor = clock;
     mmForgottenNote(origin, p->dcover, p->max_clock > p->dmerged ? p->max_clock : p->dmerged, mmProgressWritten(p), p->live_from);
+    if (p->aof_max) mm_aof_seen.all = 1;
     mmDataRunsEnd(origin);
 }
 
@@ -9993,6 +10030,9 @@ static void mmCoverNoteFrame(sds origin, uint64_t first, uint64_t ts) {
     if (ts > p->max_clock) p->max_clock = ts;
     p->frame_at = server.mvcc_clock;
     if (first < p->live_from) p->live_from = first;
+    if (p->aof_max == 0 || first < p->aof_live) p->aof_live = first;
+    if (ts > p->aof_max) p->aof_max = ts;
+    mm_aof_seen.changed = 1;
 }
 
 /* The frame of origin that this node processed last went on the link of runtime (sent), or not. A frame that does not go
@@ -11457,10 +11497,11 @@ static void mmDataFromFloorResolve(void) {
  * last process ACKed: the forward links move the data covers only with a fresh data-from clock (mm_dcover.lost_start).
  * A first start of a new origin ID (no data, no mm-node.local, no configured ID) has no earlier process, but a process
  * with another origin ID can have run at its address: lost_start is also set.
- * The writes of an AOF without the mark of a clean shutdown, and data without the ranges of a multi-master node, are not all in the lists
- * (mmUnlistedRaise()). */
+ * The writes of an AOF without the mark of a clean shutdown are in the lists only if the AOF has the items for it (mmAofSeenTake()).
+ * Else, and for data without the ranges of a multi-master node, they are not all in the lists (mmUnlistedRaise()). */
 static void mmDataFromStartup(void) {
-    if (((server.aof_enabled && !server.mm_loaded_shutdown_save) || !mm_gaps.loaded) && dbTotalServerKeyCount()) mmUnlistedRaise(server.mvcc_clock > (uint64_t)ustime() ? server.mvcc_clock : (uint64_t)ustime());
+    int seen = mmAofSeenTake();
+    if (((server.aof_enabled && !server.mm_loaded_shutdown_save && !seen) || !mm_gaps.loaded) && dbTotalServerKeyCount()) mmUnlistedRaise(server.mvcc_clock > (uint64_t)ustime() ? server.mvcc_clock : (uint64_t)ustime());
     if (!server.mm_loaded_shutdown_save && server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
@@ -23116,10 +23157,12 @@ static void mvccStateRecordAddFrame(mvccStateRecord *r) {
 
 static void mvccAofWriteMarks(void);
 
+static void mmAofSeenFeed(void);
+
 /* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF, then the
  * frame clock, the clock of OPSGONE and the clock of UNSHOWN if they changed. The own writes in the AOF after its base raise the
  * frame clock at the load (an AOF that a crash cut has no mark of a clean shutdown with the frame clock). */
-void replicationMMAofFeed(void) {
+static void mmAofFeedState(void) {
     int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
     int gone = mvccAofTracking() && mvcc_ages.ops_gone > mm_aof_ops_gone;
     int unshown = mvccAofTracking() && mm_unclocked.changed;
@@ -23142,6 +23185,12 @@ void replicationMMAofFeed(void) {
     }
     mvccStateRecordWrite(&r, 0);
     zfree(r.argv);
+}
+
+/* Called before the AOF buffer is written: the MVCC state, then the item that covers all of the buffer. */
+void replicationMMAofFeed(void) {
+    mmAofFeedState();
+    mmAofSeenFeed();
 }
 
 /* A flush changes the MVCC state of many keys: write the marked keys and then the flush, at the point of the flush.
@@ -24434,6 +24483,7 @@ static void mvccAofWriteMarks(void) {
 /* An annotation line of the AOF: the origins of the last GC mark (mvccGcOriginsRioWrite()), or a line of another kind. */
 void replicationMMAofAnnotation(const char *line) {
     size_t prefix = strlen(MM_AOF_GC_ORIGINS);
+    if (mmAofSeenLoad(line)) return;
     if (mm_aof_mark_key && !strncmp(line, MM_AOF_GC_NEW, strlen(MM_AOF_GC_NEW))) {
         mmOpsSetGcMarkOrigins(mm_aof_mark_key, sdslen(mm_aof_mark_key), NULL, 0);
         return;
@@ -24718,10 +24768,205 @@ void replicationMMAofLoadStart(void) {
     sdsfree(mm_aof_mark);
     mm_aof_mark = NULL;
     mm_aof_mark_last = 0;
+    mmAofSeenLoadReset();
     if (!server.active_replica || !server.multi_master) return;
     replicationApplyRdbMVCCState(NULL, 0);
     if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
     if (mvcc_aof_marks) dictEmpty(mvcc_aof_marks, NULL);
+}
+
+/* ---- The writes that the AOF has ----
+ * After a crash a node must know which writes of other origins its AOF has: a merge then takes the writes that it lacks from a
+ * peer, and none that it has. So each write of the AOF buffer ends with an item, as annotation lines (#) that the load of
+ * an older version skips:
+ *   #MMSEEN:[ r][ u<unlisted>][ <n>=<origin>:<max>:<live>][ <n>:<max>[:<live>]]...[;]
+ * unlisted: mm_dcover.unlisted if it changed. max and live: the highest and the lowest clock of the frames of an origin since the
+ * last item, live only if it is the lowest one until now. n is the number of the origin in this AOF file, from its first
+ * use; r starts the numbers again (a new file, a new process). The last line of an item ends with ";".
+ * The first item of a process has all lists, so an AOF that an older version wrote to is covered too.
+ * The load adds all items to the lists of the AOF base. They count only if the AOF ends with an item (but SELECT) and no part
+ * is missing: a command after the last item can have a write that no item shows.
+ * A merge does not go into the AOF before the next AOF rewrite, and the items do not show its writes: after a crash the node lacks
+ * them. But in this time a record with a whole value can have them. replicationMMAofFed(), which sees each command that goes
+ * into the AOF, then raises unlisted in the next item, and only the commands of mmAofNoValue() do not do this. */
+
+/* Return 1 if the AOF of this node has the items. Not in cluster mode, where mm-slot-proof has the lists. */
+static int mmAofSeenOn(void) {
+    return server.active_replica && server.multi_master && !mmClusterProto() && server.aof_state != AOF_OFF;
+}
+
+/* Return 1 if the command does not hold a value that the node had: a change relative to the value, a remove, a TTL, or
+ * the MVCC state without values and logs. Any other command can be the result of a write on a value with merged writes. */
+static int mmAofNoValue(robj **argv, int argc) {
+    static const char *const names[] = {"MMOP", "INCR", "INCRBY", "DECR", "DECRBY", "APPEND", "SETRANGE", "SETBIT", "HINCRBY", "ZINCRBY", "DEL", "UNLINK",
+                                        "HDEL", "SREM", "ZREM", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "MULTI", "EXEC", "SELECT"};
+    const char *name = objectGetVal(argv[0]);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcasecmp(name, names[i])) return 1;
+    if (strcasecmp(name, "MVCCSTATE")) return 0;
+    for (int i = 1; i < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        const char *item = objectGetVal(argv[i]);
+        if (!strcasecmp(item, "OPS") || !strcasecmp(item, "OPSPUT") || !strcasecmp(item, "OPSVAL") || !strcasecmp(item, "OPSREWIND")) return 0;
+    }
+    return 1;
+}
+
+/* A command goes into the AOF buffer (feedAppendOnlyFile()). */
+void replicationMMAofFed(robj **argv, int argc) {
+    if (!mmAofSeenOn()) return;
+    mm_aof_seen.open = 1;
+    if ((server.mm_merging == 0 && !mm_merge_aof_wait && !server.aof_repl_offsets_suspended) || mmAofNoValue(argv, argc)) return;
+    uint64_t clock = server.mvcc_clock > (uint64_t)ustime() ? server.mvcc_clock : (uint64_t)ustime();
+    if (mm_merge_rsi && mm_merge_rsi->mvcc_clock > clock) clock = mm_merge_rsi->mvcc_clock;
+    if (clock > mm_aof_seen.raise) mm_aof_seen.raise = clock;
+}
+
+static sds mmAofSeenAll(sds line);
+
+/* Start a new line of the item if line is long (the load reads at most AOF_ANNOTATION_LINE_MAX_LEN bytes). */
+static sds mmAofSeenSplit(sds line) {
+    const char *last = strrchr(line, '#');
+    if (sdslen(line) - (size_t)(last - line) < AOF_ANNOTATION_LINE_MAX_LEN - 2 * (CONFIG_RUN_ID_SIZE + 60)) return line;
+    return sdscat(line, "\r\n" MM_AOF_SEEN);
+}
+
+/* Add an origin with its number of this file (p: its progress, NULL: a forgotten origin). */
+static sds mmAofSeenDefine(sds line, const char *id, mmOriginProgress *p, uint64_t max, uint64_t live) {
+    if (p) {
+        p->aof_file = mm_aof_seen.file;
+        p->aof_num = mm_aof_seen.nums;
+        p->aof_low = live;
+    }
+    return sdscatprintf(mmAofSeenSplit(line), " %d=%s:%llu:%llu", mm_aof_seen.nums++, id, (unsigned long long)max, (unsigned long long)live);
+}
+
+/* A new AOF file (openNewIncrAofForAppend()): the next item gives the origins their numbers again. The files before it can go. */
+void replicationMMAofNewFile(void) {
+    mm_aof_seen.fresh = 1;
+}
+
+/* Before the AOF buffer is written, after the other records: the item for all that went into the buffer since the last item. */
+static void mmAofSeenFeed(void) {
+    if (!mmAofSeenOn() || !mm_aof_seen.open || (server.aof_state != AOF_ON && !aofRewriteInProgress())) return;
+    sds line = sdsnew(MM_AOF_SEEN);
+    if (mm_aof_seen.all || mm_aof_seen.fresh) {
+        line = sdscat(line, " r");
+        mm_aof_seen.file++;
+        mm_aof_seen.nums = mm_aof_seen.fresh = 0;
+    }
+    if (mm_aof_seen.all || mm_aof_seen.raise || mm_dcover.unlisted != mm_aof_seen.unlisted)
+        line = sdscatprintf(line, " u%llu", (unsigned long long)(mm_dcover.unlisted > mm_aof_seen.raise ? mm_dcover.unlisted : mm_aof_seen.raise));
+    if (mm_aof_seen.all) line = mmAofSeenAll(line);
+    if (mm_aof_seen.all || mm_aof_seen.changed) {
+        dictIterator *di = dictGetIterator(server.mm_origin_progress);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmOriginProgress *p = dictGetVal(de);
+            if (p->aof_max && !mm_aof_seen.all) {
+                if (p->aof_file != mm_aof_seen.file) {
+                    line = mmAofSeenDefine(line, dictGetKey(de), p, p->aof_max, p->aof_live);
+                } else {
+                    line = sdscatprintf(mmAofSeenSplit(line), " %d:%llu", p->aof_num, (unsigned long long)p->aof_max);
+                    if (p->aof_live < p->aof_low) line = sdscatprintf(line, ":%llu", (unsigned long long)(p->aof_low = p->aof_live));
+                }
+            }
+            p->aof_max = 0;
+        }
+        dictReleaseIterator(di);
+    }
+    line = sdscat(line, ";\r\n");
+    server.aof_buf = sdscatsds(server.aof_buf, line);
+    sdsfree(line);
+    mm_aof_seen.unlisted = mm_dcover.unlisted;
+    mm_aof_seen.raise = 0;
+    mm_aof_seen.open = mm_aof_seen.all = mm_aof_seen.changed = 0;
+}
+
+/* Forget the items of the AOF load. */
+static void mmAofSeenLoadReset(void) {
+    zfree(mm_aof_seen.load);
+    zfree(mm_aof_seen.load_num);
+    mm_aof_seen.load = NULL;
+    mm_aof_seen.load_num = NULL;
+    mm_aof_seen.load_n = mm_aof_seen.load_nums = mm_aof_seen.load_last = mm_aof_seen.load_ok = 0;
+    mm_aof_seen.load_unlisted = 0;
+}
+
+/* The index in the list of the load for the origin id. */
+static int mmAofSeenLoadOrigin(const char *id) {
+    int i = 0;
+    while (i < mm_aof_seen.load_n && strncasecmp(mm_aof_seen.load[i].id, id, CONFIG_RUN_ID_SIZE)) i++;
+    if (i < mm_aof_seen.load_n) return i;
+    mm_aof_seen.load = zrealloc(mm_aof_seen.load, sizeof(mmAofSeenOrigin) * ++mm_aof_seen.load_n);
+    memcpy(mm_aof_seen.load[i].id, id, CONFIG_RUN_ID_SIZE);
+    mm_aof_seen.load[i].id[CONFIG_RUN_ID_SIZE] = '\0';
+    mm_aof_seen.load[i].max = 0;
+    mm_aof_seen.load[i].live = UINT64_MAX;
+    return i;
+}
+
+/* One part of an item, from p. Return the char after it, or NULL if it is not valid. */
+static char *mmAofSeenLoadPart(char *p) {
+    char *end;
+    if (*p == 'r') {
+        mm_aof_seen.load_nums = 0;
+        return p + 1;
+    }
+    if (*p == 'u' && isdigit((unsigned char)p[1])) {
+        uint64_t unlisted = mmClockStrtoull(p + 1, &end);
+        if (unlisted > mm_aof_seen.load_unlisted) mm_aof_seen.load_unlisted = unlisted;
+        return end;
+    }
+    if (!isdigit((unsigned char)*p)) return NULL;
+    unsigned long num = strtoul(p, &end, 10);
+    int define = *end == '=';
+    if (define) {
+        char *id = end + 1;
+        if (num != (unsigned long)mm_aof_seen.load_nums || strlen(id) <= CONFIG_RUN_ID_SIZE || !mmLinkIdIsValid(id, CONFIG_RUN_ID_SIZE)) return NULL;
+        mm_aof_seen.load_num = zrealloc(mm_aof_seen.load_num, sizeof(int) * ++mm_aof_seen.load_nums);
+        mm_aof_seen.load_num[num] = mmAofSeenLoadOrigin(id);
+        end = id + CONFIG_RUN_ID_SIZE;
+    }
+    if (num >= (unsigned long)mm_aof_seen.load_nums || *end != ':' || !isdigit((unsigned char)end[1])) return NULL;
+    mmAofSeenOrigin *o = &mm_aof_seen.load[mm_aof_seen.load_num[num]];
+    uint64_t max = mmClockStrtoull(end + 1, &end);
+    if (max > o->max) o->max = max;
+    if (*end != ':') return define ? NULL : end;
+    if (!isdigit((unsigned char)end[1])) return NULL;
+    uint64_t live = mmClockStrtoull(end + 1, &end);
+    if (live < o->live) o->live = live;
+    return end;
+}
+
+/* An annotation line of the AOF load. Return 0 if it is not a line of an item. If a line is not valid, no item counts. */
+static int mmAofSeenLoad(const char *line) {
+    if (strncmp(line, MM_AOF_SEEN, strlen(MM_AOF_SEEN))) return 0;
+    sds copy = sdstrim(sdsnew(line + strlen(MM_AOF_SEEN)), "\r\n");
+    char *p = copy;
+    while (p && *p == ' ') p = mmAofSeenLoadPart(p + 1);
+    mm_aof_seen.load_last = p && p[0] == ';' && p[1] == '\0';
+    if (p == NULL || (*p != '\0' && !mm_aof_seen.load_last)) mm_aof_seen.load_unlisted = UINT64_MAX;
+    sdsfree(copy);
+    return 1;
+}
+
+/* At startup (mmDataFromStartup()): add the items of the AOF load to the lists. Return 1 if the lists then have each write of
+ * the AOF. Only for the AOF of this origin ID: the own writes of another ID are in no item. */
+static int mmAofSeenTake(void) {
+    int ok = mm_aof_seen.load_ok && mm_aof_seen.load_unlisted != UINT64_MAX && server.active_replica && server.multi_master && !mmClusterProto() &&
+             !strcasecmp(mm_rdb_origin, server.mm_origin_id);
+    if (ok) {
+        mmUnlistedRaise(mm_aof_seen.load_unlisted);
+        for (int i = 0; i < mm_aof_seen.load_n; i++) {
+            const mmAofSeenOrigin *o = &mm_aof_seen.load[i];
+            mmForgottenNote(o->id, 0, o->max, o->max, o->live);
+        }
+        if (!server.mm_loaded_shutdown_save)
+            serverLog(LL_NOTICE, "Multi-master: the AOF tells which writes of other nodes it has (%d origins in its items).", mm_aof_seen.load_n);
+    }
+    mmAofSeenLoadReset();
+    return ok;
 }
 
 /* ---- Mark of a clean shutdown in the AOF ----
@@ -24752,6 +24997,7 @@ static void mmAofMarkSeen(sds state) {
 /* A command of the AOF load ran (or was queued in a MULTI). A command after the mark, other than SELECT, is a change
  * after the shutdown: the mark is not the end of the AOF. */
 void replicationMMAofCommandLoaded(client *c) {
+    if (!(c->lastcmd && c->lastcmd->proc == selectCommand)) mm_aof_seen.load_last = 0;
     if (mm_aof_mark_last == 2) {
         mm_aof_mark_last = 1;
     } else if (mm_aof_mark_last == 1 && !(c->lastcmd && c->lastcmd->proc == selectCommand)) {
@@ -24813,7 +25059,8 @@ static sds mmAofDataCoverReady(sds value) {
  * after it (replicationMMMergeCover()). Frames that wait for their key are not in the AOF: mmAofDataCoverReady().
  * A value that only raises clocks (mmCoverClaimOnlyRaised()) is not written while
  * the AOF got nothing after the last record: no write came in that the higher clocks count, so the last record stays a
- * lower bound and the restart repair merges the same keys; thus an idle node does not grow its AOF. No record while the
+ * lower bound and the restart repair merges the same keys; thus an idle node does not grow its AOF. The item after the record
+ * (mmAofSeenFeed()) is part of it. No record while the
  * AOF does not have all of the data (aof_repl_offsets_suspended: a merge with changes, until the next AOF rewrite),
  * after a write error, during a load or a merge, in cluster mode. */
 static void mmAofDataCoverRecord(void) {
@@ -24840,6 +25087,7 @@ static void mmAofDataCoverRecord(void) {
     robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("DCOVER", 6), createObject(OBJ_STRING, value)};
     feedAppendOnlyFile(-1, argv, 3);
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    mmAofSeenFeed();
     mm_aof_dcover_pos = (long long)server.aof_current_size + (long long)sdslen(server.aof_buf);
     mm_dcover.aof_records++;
 }
@@ -24910,6 +25158,7 @@ void replicationMMAofShutdownCancel(void) {
  * primary, so restoreReplicationInfo() and replicationMMOwnReplidAfterLoad() continue as after an RDB load. The mark of another node (mmRdbIsForeign()) and the
  * mark of a truncated AOF are not used. */
 void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret) {
+    mm_aof_seen.load_ok = mm_aof_seen.load_last && aof_ret == AOF_OK;
     sds state = mm_aof_mark;
     int last = mm_aof_mark_last == 1;
     mm_aof_mark = NULL;
@@ -39788,7 +40037,7 @@ static valkeyUpstreamRuntime *mmClusterRuntimeAt(const char *host, int port) {
     return runtime && runtime->mm_cluster ? runtime : NULL;
 }
 
-static int mm_merge_aof_wait = 0;
+static int mm_merge_aof_wait; /* replicationMMMergeAofNeed() */
 static int mm_merge_aof_hold = 0;
 static int mm_merge_aof_failed = 0;
 static mstime_t mm_merge_aof_since = 0;
@@ -48087,6 +48336,20 @@ static void mmAwayNodeSelf(mmAwayNode *node) {
     dictReleaseIterator(di);
 }
 
+/* Add the lists of this node to the item (mmAofSeenFeed()): each other origin with a write in the data. */
+static sds mmAofSeenAll(sds line) {
+    mmAwayNode self = {0};
+    mmAwayNodeSelf(&self);
+    for (int i = 0; i < self.n; i++) {
+        if (self.o[i].live == UINT64_MAX || !strcasecmp(self.o[i].id, server.mm_origin_id)) continue;
+        sds id = sdsnew(self.o[i].id);
+        line = mmAofSeenDefine(line, id, mmOriginProgressLookup(id, 0), self.o[i].max, self.o[i].live);
+        sdsfree(id);
+    }
+    zfree(self.o);
+    return line;
+}
+
 /* Return 1 if the upstream of runtime told that it has each write up to floor that this node had. Else ask it on the link:
  * REPLCONF mm-evict-has "<origin>:<cover>:<written>,...", with the reply +MMEVICTHAS <0|1>. cover: the data cover of this
  * node for the origin. written: the clock of the last write of the origin in its data. No clock is above floor. So the two
@@ -48794,8 +49057,9 @@ static uint64_t mmAwayOriginTop(const mmAwaySide *side, sds mk, const char *orig
 /* Did a side of the merge (in: this node, else the peer) have the partial write of the key mk with the clock (ts, tie_break)?
  * Return -1 if it had it, 1 if it is proved that its data does not have it: the write is newer than the known data cover of
  * its origin on that side, or without a cover than each write of the origin that the side can have (mmAwayOriginTop()), and the
- * GC mark of the key there has no write of the origin that is as new. The mark shows a frame
- * that came after a lost one, which the cover does not. Return 0 if it is not known, or a fold. */
+ * GC mark of the key there has no write of the origin that is as new. The mark shows a frame that came after a lost one, which
+ * the cover does not. No proof up to the clock unlisted: the data can have a write up to it that neither the lists nor the
+ * logs show, also of an origin with a cover. Return 0 if it is not known, or a fold. */
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) {
     const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
     if (ts == 0 || tie_break == NULL || *tie_break == '~' || strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
@@ -48804,6 +49068,7 @@ int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) 
         if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) cover = side->covers[i].cover;
     if (cover == 0 && ts <= mmAwayOriginTop(side, mk, tie_break, ts)) return 0;
     if (ts <= cover) return -1;
+    if (!side->proof && side->listed && ts <= side->unlisted) return 0;
     mmGcMarkOrigin buf[MM_GC_MARK_ORIGINS_MAX];
     const mmGcMarkOrigin *o;
     int n = mmPartialMark(!in, mk, buf, &o);

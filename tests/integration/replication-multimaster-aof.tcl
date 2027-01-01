@@ -1659,3 +1659,121 @@ start_server {tags {"repl external:skip"} overrides {active-replica yes multi-ma
         assert_equal "[string repeat 3f 20] $now" [lindex [r debug mm-gc-mark old:63] 0]
     }
 }
+
+# The AOF of A tells which writes of other nodes it has (annotation lines #MMSEEN:). Connect A and B in both directions, or
+# disconnect them.
+proc mm_aof_seen_link {on} {
+    foreach {n up} {-1 0 0 -1} {
+        [srv $n client] replicaof [expr {$on ? {add} : {remove}}] [srv $up host] [srv $up port]
+    }
+    if {!$on} return
+    wait_for_condition 300 50 {
+        [status [srv -1 client] active_upstream_runtime_links] == 1 && [status [srv 0 client] active_upstream_runtime_links] == 1 &&
+        [status [srv -1 client] mm_merge_in_progress] == 0 && [status [srv 0 client] mm_merge_in_progress] == 0
+    } else {
+        fail "the nodes did not connect"
+    }
+}
+
+# The path of the last INCR file of A (level 0).
+proc mm_aof_seen_file {} {
+    set dir [lindex [[srv 0 client] config get dir] 1]/[lindex [[srv 0 client] config get appenddirname] 1]
+    return [lindex [lsort -dictionary [glob $dir/*.incr.aof]] end]
+}
+
+# After a crash of A with the keys sk:0..sk:9: the GC floor of the given nodes goes above the writes of B, the nodes connect, and
+# each key must have the value want on both nodes.
+proc mm_aof_seen_end {want nodes} {
+    foreach n $nodes {
+        [srv $n client] debug mm-gc-pause 1
+        assert_equal OK [[srv $n client] debug mm-ops-gc [expr {[clock microseconds] - 1}]]
+    }
+    catch {mm_aof_seen_link 0}
+    mm_aof_seen_link 1
+    foreach n {-1 0} {
+        for {set i 0} {$i < 10} {incr i} {
+            wait_for_condition 100 50 {[[srv $n client] get sk:$i] == $want + $i} else {
+                fail "node $n: sk:$i is [[srv $n client] get sk:$i], want [expr {$want + $i}]"
+            }
+        }
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set B [srv -1 client]
+    set told "the AOF tells which writes of other nodes it has"
+
+    test {MM AOF: after a crash a node takes the partial writes that its AOF does not have from a peer} {
+        mm_aof_seen_link 1
+        for {set i 0} {$i < 10} {incr i} {[srv 0 client] set sk:$i $i}
+        wait_for_condition 100 50 {[$B get sk:9] == 9} else {fail "B did not get the keys"}
+        mm_aof_seen_link 0
+        for {set i 0} {$i < 10} {incr i} {$B incrby sk:$i 100}
+        after 20
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        mm_aof_seen_end 100 {-1 0}
+        assert_equal 1 [count_log_message 0 $told]
+        assert_equal {0 0} [list [s mm_ops_late_lost] [s mm_ops_late_unknown]]
+    }
+
+    test {MM AOF: after a crash that cut the last item of the AOF, no partial write counts two times} {
+        wait_for_condition 200 50 {[s aof_rewrite_in_progress] == 0 && [s aof_rewrite_scheduled] == 0} else {fail "the AOF rewrite does not end"}
+        for {set i 0} {$i < 10} {incr i} {$B incrby sk:$i 100}
+        wait_for_condition 100 50 {[[srv 0 client] get sk:9] == 209} else {fail "A did not get the writes"}
+        set file [mm_aof_seen_file]
+        exec kill -9 [srv 0 pid]
+        set fd [open $file r+]
+        fconfigure $fd -translation binary
+        set data [read $fd]
+        set cut [string last "#MMSEEN:" $data]
+        assert_morethan $cut 0
+        chan truncate $fd $cut
+        close $fd
+        restart_server 0 true false
+        assert_equal 209 [[srv 0 client] get sk:9]
+        mm_aof_seen_end 200 0
+        assert_equal 1 [count_log_message 0 $told]
+    }
+
+    # The late SETRANGE changes the value of the APPEND after it, so the AOF gets the whole value (OPSVAL). It has the write
+    # of B from the merge, but the log in the AOF does not have that write.
+    test {MM AOF: a whole value that goes into the AOF after a merge tells that it can have the merged writes} {
+        set A [srv 0 client]
+        wait_for_condition 200 50 {[s aof_rewrite_in_progress] == 0 && [s aof_rewrite_scheduled] == 0} else {fail "the AOF rewrite does not end"}
+        $A set sw:s xy
+        wait_for_condition 100 50 {[$B get sw:s] eq {xy}} else {fail "B did not get the key"}
+        mm_aof_seen_link 0
+        after 20
+        $B append sw:s b
+        after 5
+        set t [clock microseconds]
+        after 20
+        $A config set rdb-key-save-delay 10000000
+        $A replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 50 {[$A get sw:s] eq {xyb} && [s mm_merge_in_progress] == 0} else {fail "no merge"}
+        $A append sw:s a
+        set p [valkey_client 0]
+        $p select 9
+        $p replconf capa rreplay-peer
+        mm_peer_rreplay $p [string repeat 7 40] 9 1 $t MMOP sw:s $t [string repeat 7 40] SETRANGE 5 p
+        $p close
+        set value "xyb\0\0pa"
+        assert_equal $value [$A get sw:s]
+        set data [exec cat [mm_aof_seen_file]]
+        assert_match {*OPSVAL*} $data
+        assert {[regexp {#MMSEEN:[^\n]* u([0-9]+)[^\n]*;$} $data -> unlisted]}
+        assert_morethan $unlisted $t
+        set lost [s -1 mm_ops_late_lost]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        assert_equal $value [[srv 0 client] get sw:s]
+        mm_aof_seen_end 200 0
+        foreach n {-1 0} {
+            wait_for_condition 100 50 {[[srv $n client] get sw:s] eq $value} else {fail "node $n has [[srv $n client] get sw:s]"}
+        }
+        assert_equal [list 0 $lost] [list [s mm_ops_late_lost] [s -1 mm_ops_late_lost]]
+    }
+}
+}

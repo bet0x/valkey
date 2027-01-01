@@ -1633,7 +1633,8 @@ If the node took writes that you need, you can add it with its data. The nodes t
   (`multi-master-ops-key-max-entries`). If the logs of both sides are gone, only the writes of one side stay in the key. Both
   cases count in `mm_ops_late_lost`.
 - Without a proof, partial writes that are older than the GC floor do not apply (`mm_ops_late_unknown`, and a warning in the
-  log). Examples: a node that starts after a crash from an AOF, or a node of an older version.
+  log). Examples: a node of an older version, a node that starts from a truncated AOF, or a write that is older than a write
+  of a full value in the time between a merge and the end of its AOF rewrite, on a node that crashed in or after that time.
 - A node that never had writes of an origin is a proof too. So the writes of a new node from before its join apply one time,
   also if the other nodes got newer writes of it before the merge, and after a `MULTIMASTER FORGET` of their node.
 - Two nodes that use `APPEND` (or another command of the third point) on the same key at the same time apart can still lose
@@ -2016,6 +2017,11 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    this stop is seldom, because the last block is dirty again before the fsync ends. When other processes load the
    same disk, one AOF write can stop the event loop for 50 ms to 1 s, also without this read. Put the `dir` of the node
    on a disk with a low read latency that other processes do not load. Monitor `aof-write-alone`.
+   After each write to the AOF, a multi-master node adds a short annotation line (`#MMSEEN:`) with the newest
+   clocks of the writes of other nodes that the AOF has. So after a crash the node can prove which writes it does not have,
+   and gets them from a peer. This needs an AOF that ends with such a line and an RDB base (`aof-use-rdb-preamble yes`,
+   the default). Else these writes can be lost (`mm_ops_late_unknown`). An older version ignores the line.
+   The lines make the AOF at most about 6 % larger (one small `SET` for each AOF write), and not larger with many writes at the same time.
    The AOF gets the changes of a merge only with the AOF rewrite after the merge. A crash before the end of that rewrite
    loses them from this node, until it merges from a peer again. If the rewrite fails or cannot start (disk full, no
    memory for a fork, no permission), the log says it and the node starts it again. After three failures the next try

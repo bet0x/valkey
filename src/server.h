@@ -4379,6 +4379,8 @@ void replicationMMPeerNodesLoad(const rdbSaveInfo *rsi);
 sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
+void replicationMMAofFed(robj **argv, int argc);
+void replicationMMAofNewFile(void);
 void replicationMMAofAnnotation(const char *line);
 int replicationMMRewriteAof(rio *aof);
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi);
