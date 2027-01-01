@@ -621,9 +621,10 @@ void debugCommand(client *c) {
             "MM-ORIGIN-REPLY-DROP <port>",
             "    Multi-master: the forward link of this node to the upstream with this port ignores each +MMORIGIN reply, so",
             "    the line of the upstream does not get the origin ID of its peer, as before a late reply. 0: off.",
-            "MM-MERGED-LOSE <count>",
+            "MM-MERGED-LOSE <count> [<port>]",
             "    Multi-master cluster mode: the next <count> merge confirmations of this node (REPLCONF mm-merged) are lost, and",
-            "    the link closes, as on a half-open link to a process that stopped. 0: off.",
+            "    the link closes, as on a half-open link to a process that stopped. With <port>, only those to the peer node with",
+            "    this port. 0: off.",
             "MM-SESSION-FAIL <count>",
             "    Multi-master: the next <count> merge sessions of this node fail when the transfer of the RDB starts. 0: off.",
             "MM-SESSION-DISK <bytes> <milliseconds>",
@@ -971,14 +972,17 @@ void debugCommand(client *c) {
         }
         server.debug_mm_origin_reply_drop = (int)port;
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merged-lose") && c->argc == 3) {
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merged-lose") && (c->argc == 3 || c->argc == 4)) {
         long long count;
+        long port = 0;
         if (getLongLongFromObjectOrReply(c, c->argv[2], &count, NULL) != C_OK) return;
+        if (c->argc == 4 && getRangeLongFromObjectOrReply(c, c->argv[3], 0, 65535, &port, NULL) != C_OK) return;
         if (count < 0 || count > INT_MAX) {
             addReplyError(c, "The count must be 0 or more");
             return;
         }
         server.debug_mm_merged_lose = (int)count;
+        server.debug_mm_merged_lose_port = (int)port;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-session-fail") && c->argc == 3) {
         long long count;

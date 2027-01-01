@@ -3254,6 +3254,7 @@ struct valkeyServer {
     uint32_t debug_mm_repair_pause : 1;
     /* Multi-master debug config: this many merge confirmations (REPLCONF mm-merged) are lost, and their link closes. */
     int debug_mm_merged_lose;
+    int debug_mm_merged_lose_port;
     /* Multi-master debug config: this many merge sessions of this node fail when the RDB transfer starts. */
     int debug_mm_session_fail;
     long long debug_mm_session_disk_bytes; /* DEBUG MM-SESSION-DISK: the next merge session cannot write more to its file. */

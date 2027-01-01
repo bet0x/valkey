@@ -1121,6 +1121,8 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 1 CONFIG SET appendonly no
     }
 
+    # Node 4 can also have a merge with another node in the queue (slots that moved before), so the lost confirmations are only
+    # those to node 1.
     test "MM cluster: a merge confirmation that a link lost goes again on the next link, and the restart repair ends" {
         R 1 CONFIG REWRITE
         wait_for_condition 200 100 {
@@ -1131,7 +1133,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         set lines1 [count_log_lines -1]
         set lines4 [count_log_lines -4]
-        assert_equal OK [R 4 DEBUG MM-MERGED-LOSE 2]
+        assert_equal OK [R 4 DEBUG MM-MERGED-LOSE 2 [srv -1 port]]
         exec kill -9 [srv -1 pid]
         restart_server -1 true false
         wait_for_log_messages -1 {"*Multi-master repair: each peer node merges from this node*"} $lines1 100 50

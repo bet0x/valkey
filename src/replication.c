@@ -40631,7 +40631,7 @@ static void mmClusterMergeConfirmed(sds origin, const char *token) {
  * of an older version replies +OK: the token then goes again on each new link, and the peer ignores a known token. */
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime) {
     if (runtime->merged_token == NULL || runtime->link_client == NULL) return;
-    if (server.debug_mm_merged_lose > 0) {
+    if (server.debug_mm_merged_lose > 0 && (server.debug_mm_merged_lose_port == 0 || server.debug_mm_merged_lose_port == runtime->port)) {
         server.debug_mm_merged_lose--;
         serverLog(LL_NOTICE, "DEBUG MM-MERGED-LOSE: the merge confirmation %s to %s:%d is lost, and the link closes.",
                   runtime->merged_token, runtime->host ? runtime->host : "?", runtime->port);
