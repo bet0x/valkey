@@ -2843,7 +2843,9 @@ proc mma_mark_names {n origin} {
 
 # A deletes the keys and then gets a second RDB of B, whose keys still wait and whose GC cutoff passed the cover of A for C. The
 # keys that B has too many are deletes of A, so A does not take the mark. If A had it, A and C kept it for each other.
-mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+# B merges from A only 3 seconds after A merged from B. So the data cover of B for C, and the GC cutoff of B, are above the cover of A
+# for C in the second RDB. C wrote nothing in that time, so A lacks no delete of C.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no enable-debug-command yes} {
     test "MM away: the node that deleted the keys does not take the mark of a peer that did not remove them yet" {
         lassign $nodes A B C
         for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
@@ -2857,7 +2859,11 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
         after 3000
         $B config set rdb-key-save-delay 20000 mvcc-tombstone-max-age 1
+        $B debug mm-repair-pause 1
         mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[mma_count $A pad:*] == 3} else {fail "A did not merge from B"}
+        after 3000
+        $B debug mm-repair-pause 0
         wait_for_condition 300 100 {[mma_count $A pad:*] == 3 && [status $B mm_away_keys_removed] == 20} else {fail "B did not remove the keys"}
         $B config set rdb-key-save-delay 0
         mm_net_heal $net
@@ -2870,6 +2876,74 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         assert_equal 0 [count_log_message -2 "this node can still have keys that another node deleted"]
         assert_equal {0 0 0} [lmap n $nodes {status $n mm_away_missed}]
         foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
+# C writes nothing, so a data cover for C that is higher than that of the other node shows no write that the other node lacks.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: an origin that wrote nothing does not keep the keys that a peer deleted" {
+        lassign $nodes A P C
+        mma_wait_covered $nodes
+        $P config set multi-master-no-forward yes
+        mma_mark_link $net 0 2 cut
+        after 2000
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        set now [clock microseconds]
+        wait_for_condition 100 100 {[mma_count $P old:*] == 20 && [mma_count_covered $A $now] == 1} else {fail "no convergence before the cut"}
+        mma_mark_link $net 0 1 cut
+        $A del {*}[$A keys old:*]
+        mma_mark_pad [list $A $P]
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        after 2000
+        mma_mark_link $net 1 2 cut
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[mma_count $A pad:*] == 2 && [mma_count $P pad:*] == 2 && [status $P mm_away_keys_pending] == 0} else {fail "no merge"}
+        after 2000
+        assert_equal {0 0} [lmap n [list $A $P] {mma_count $n old:*}]
+        $P config set multi-master-no-forward no
+        mm_net_heal $net
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes]} else {fail "no convergence"}
+        assert_equal {0 0 0} [lmap n $nodes {mma_count $n old:*}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
+# C joins A, and A merges from it. Then C goes again. P never had C as a peer, so it has no data cover for C, but C wrote nothing.
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no multi-master-auto-mesh no} {
+    start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-auto-mesh no}} {
+        test "MM away: a removed origin that wrote nothing does not refuse a filtered RDB" {
+            lassign $nodes A P
+            set C [srv 0 client]
+            set C_id [status $C mm_origin_id]
+            for {set i 0} {$i < 300} {incr i} {$A set k:$i v}
+            $A set x v
+            $A del x
+            mma_wait_settled $nodes
+            $A config set multi-master-no-forward yes
+            $C replicaof add {*}[mm_net_addr $net 0]
+            $A replicaof remove {*}[mm_net_addr $net 1]
+            set syncs [count_log_message -2 "sync: Finished with success"]
+            $A replicaof add [srv 0 host] [srv 0 port]
+            wait_for_condition 200 100 {[count_log_message -2 "sync: Finished with success"] > $syncs && [$C dbsize] == 300} else {fail "A and C did not merge"}
+            $A replicaof add {*}[mm_net_addr $net 1]
+            $A replicaof remove [srv 0 host] [srv 0 port]
+            $C replicaof remove {*}[mm_net_addr $net 0]
+            wait_for_condition 300 100 {[count_log_message -2 "$C_id: its last forward link to this node stopped"] == 1} else {fail "the progress of C did not go"}
+            after 2000
+            $A config set mvcc-tombstone-max-age 2
+            wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+            $A config set mvcc-tombstone-max-age 86400
+            mma_wait_covered $nodes
+            mma_mark_link $net 0 1 cut
+            mma_mark_pad [list $A]
+            set filtered [status $P mm_merge_filtered]
+            mma_mark_link $net 0 1 heal
+            wait_for_condition 300 100 {[mma_count $P pad:*] == 1} else {fail "P did not merge from A"}
+            assert_equal 0 [count_log_message -2 "is below the GC limit (origin $C_id"]
+            assert_morethan [status $P mm_merge_filtered] $filtered
+            assert_lessthan [status $P mm_merge_filtered_keys] 300
+        }
     }
 }
 
@@ -3633,6 +3707,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             wait_for_condition 100 100 {[string match "*$id*" [$n info multimaster]]} else {fail "a node does not know C"}
         }
         set done "MM merge from peer .* completed: its lost frames are repaired"
+        unset -nocomplain merges
         foreach level {-4 -2} {set merges($level) [count_message_lines [srv $level stdout] $done]}
         $B config set save "3600 1"
         $B config rewrite
