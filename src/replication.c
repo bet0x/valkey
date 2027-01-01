@@ -52969,6 +52969,8 @@ void syncWithPrimary(connection *conn) {
     server.bio_repl_transfer_read = 0;
 }
 
+static long long mm_primary_connect_ms = 0; /* Monotonic time of the start of the last connect to the primary. */
+
 int connectWithPrimary(void) {
     server.repl_compression_advertised = REPL_COMPRESSION_CAPA_UNKNOWN;
     server.repl_transfer_s = connCreate(connTypeOfReplication());
@@ -52985,6 +52987,7 @@ int connectWithPrimary(void) {
 
 
     server.repl_transfer_lastio = server.unixtime;
+    mm_primary_connect_ms = (long long)(getMonotonicUs() / 1000);
     server.repl_state = REPL_STATE_CONNECTING;
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync started");
     return C_OK;
@@ -55318,6 +55321,22 @@ void handleBioThreadFinishedRDBDownload(void) {
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */
 
+/* Multi-master: the connect to the primary has the connect timeout of the other outgoing links (mmConnectTimeoutMs()), for
+ * the same reason: the SYN retries of the kernel. The sync from a peer that is the primary waits for this link. A new
+ * connect to the same primary starts. The time of the first connect stays in repl_transfer_lastio, so repl-timeout still
+ * ends the complete try, and only then another upstream can become the primary (cancelReplicationHandshake()). */
+static void mmPrimaryConnectAgain(void) {
+    if (!server.active_replica || !server.multi_master || !server.primary_host || server.repl_state != REPL_STATE_CONNECTING) return;
+    long long ms = (long long)(getMonotonicUs() / 1000) - mm_primary_connect_ms;
+    if (ms <= mmConnectTimeoutMs()) return;
+    time_t since = server.repl_transfer_lastio;
+    serverLog(LL_WARNING, "Timeout connecting to the PRIMARY %s:%d after %lld ms: a new connect starts.", server.primary_host,
+              server.primary_port, ms);
+    undoConnectWithPrimary();
+    server.repl_state = REPL_STATE_CONNECT;
+    if (!mmClockAheadPrimaryWaits() && connectWithPrimary() == C_OK) server.repl_transfer_lastio = since;
+}
+
 /* Replication cron function, called 1 time per second. */
 void replicationCron(void) {
     static long long replication_cron_loops = 0;
@@ -55357,6 +55376,7 @@ void replicationCron(void) {
         serverLog(LL_WARNING, "Timeout connecting to the PRIMARY...");
         cancelReplicationHandshake(1);
     }
+    mmPrimaryConnectAgain();
 
     /* Bulk transfer I/O timeout? */
     if (server.primary_host && server.repl_state == REPL_STATE_TRANSFER &&

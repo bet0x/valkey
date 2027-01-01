@@ -2890,7 +2890,8 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       and a new connect starts at once (log "Timeout connecting multi-master peer link"). A merge session fails with
       "connect timeout" and starts again at the next cron. Before T-446 a forward link reconnected 16.5 s after the
       heal of a cut in the WAN lab. The backlog of the cut went to its peer only then. The connect of the primary link
-      keeps the upstream timeout (`repl-timeout`).
+      has the same timeout (log "Timeout connecting to the PRIMARY <host>:<port> after"). The same primary stays. Only
+      after `repl-timeout` can another upstream become the primary. Without multi-master the upstream rule stays.
     - Use client timeouts above the longest hold. Before the catch-up budget (note 21, T-412), the links did a
       catch-up after the heal of a cut of 25 s. This catch-up held the writes of all nodes. One write waited 13.5 s. With a budget that
       also counted the frames of other origins, one write waited 4.9 s. Also, 8 writes passed a client timeout of 15

@@ -307,6 +307,47 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# As above, for the primary link: the sync from a peer that is the primary waits for it. B runs again 24 s after the close:
+# with one connect the last SYN retry before repl-timeout (60 s) is then past, and the next one comes 10 s later or more. The
+# same primary stays, also with a second upstream.
+start_server {tags {"repl external:skip slow"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no tcp-backlog 0}} {
+    set A [srv -2 client]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {MM link down: a primary link whose connect starts while the peer drops SYNs connects soon after the peer can be reached} {
+        $A replicaof add $B_host $B_port
+        $A replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 200 100 {
+            [s -2 master_link_status] eq {up} && [s -2 active_upstream_runtime_links] == 2
+        } else {
+            fail "A did not connect to its upstreams"
+        }
+        assert_equal $B_port [s -2 master_port]
+        set pid [srv 0 pid]
+        pause_process $pid
+        set filler [socket $B_host $B_port]
+        $A client kill type primary
+        wait_for_condition 50 100 {[s -2 master_link_status] eq {down}} else {fail "the primary link of A did not stop"}
+        after 24000
+        assert_equal down [s -2 master_link_status]
+        assert_equal $B_port [s -2 master_port]
+        resume_process $pid
+        set t_heal [clock milliseconds]
+        wait_for_condition 450 100 {[s -2 master_link_status] eq {up}} else {fail "the primary link of A did not come back"}
+        set up_ms [expr {[clock milliseconds] - $t_heal}]
+        close $filler
+        assert_lessthan $up_ms 6000
+        assert_equal $B_port [s -2 master_port]
+        assert_morethan [count_log_message -2 "Timeout connecting to the PRIMARY $B_host:$B_port"] 3
+    }
+}
+}
+}
+
 # C has two upstreams: A (its primary, the first upstream runtime) and B. The links of C to A are down, and a write of
 # a client of C makes the queue of A pass rreplay-pending-max-entries: the queue drops a frame that it did not send and
 # stops (it frees all its frames). The first queue takes the encoded frame of the write, so the stop must not free the
