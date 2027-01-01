@@ -2164,9 +2164,11 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
     if (replicationMMFuncSaveAux(rdb) == -1) return -1;
     if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
-    if (server.mm_kept && rdbSaveAuxFieldStrInt(rdb, "mm-kept", 1) == -1) return -1;
-    if (rdbSaveMMNodeAuxFields(rdb, rdbflags) == -1) return -1;
-    return 1;
+    if (server.mm_kept && rdbSaveAuxFieldStrInt(rdb, "mm-kept", server.mm_mute ? 2 : 1) == -1) return -1;
+    if (server.mm_mute) replicationMMMuteBegin();
+    int ret = rdbSaveMMNodeAuxFields(rdb, rdbflags);
+    if (server.mm_mute) replicationMMMuteEnd();
+    return ret == -1 ? -1 : 1;
 }
 
 /* Save a few default AUX fields with information about the RDB generated. With a rdbSaveInfo, also the multi-master
@@ -4590,7 +4592,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-rules")) {
         if (rsi) rsi->mm_rules = atoi(objectGetVal(auxval)) == 1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-kept")) {
-        if (rsi) rsi->mm_kept = atoi(objectGetVal(auxval)) == 1;
+        if (rsi) rsi->mm_kept = atoi(objectGetVal(auxval));
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
         if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
             memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
@@ -6156,7 +6158,8 @@ void bgsaveCommand(client *c) {
  * pointer if the instance has a valid primary client; otherwise, NULL
  * is returned, and the RDB saving will not persist any replication related
  * information.
- * A multi-master node always gets a save info, for its MVCC AUX fields. Then repl_stream_db is -1, so the replication offset is not used. */
+ * A multi-master node, also one that keeps its states while multi-master is off (server.mm_mute), always gets a save info,
+ * for its MVCC AUX fields. Then repl_stream_db is -1, so the replication offset is not used. */
 rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
     if (server.mm_ops_pending && server.execution_nesting == 0) mmOpsFlushPending();
     rdbSaveInfo rsi_init = RDB_SAVE_INFO_INIT;
@@ -6206,7 +6209,7 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
         return rsi;
     }
 
-    if (replicationMMRules()) return rsi;
+    if (replicationMMRules() || server.mm_mute) return rsi;
     return NULL;
 }
 

@@ -101,12 +101,8 @@ void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serve
 void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy);
 void mmOpsDropSlots(const unsigned char *slots, int lazy);
 void mmOpsClear(int lazy);
-void mmOpsKeptPeek(serverDb *db, robj *key);
-void mmOpsKeptEvicted(serverDb *db, robj *key);
-void mmOpsKeptBegin(void);
-void mmOpsKeptResume(int own);
-unsigned long mmOpsOffCount(void);
 void mmOpsKeptChanged(struct serverDb *db, struct serverObject *key);
+void mmOpsMuteFed(void);
 void mmOpsKeptFlushed(int dbid, int lazy);
 
 int mmOpsHasState(const char *mvcc_key, size_t len);

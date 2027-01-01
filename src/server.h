@@ -1513,6 +1513,7 @@ typedef struct ClientReplicationData {
     mmFlowSource mm_flow;                           /* Multi-master flow control: the lag of this replica (a peer). */
     long long mm_write_end;                         /* Multi-master: the stream offset at the end of the bytes that the
                                                        last write to the socket tried to send. */
+    char mm_peer[CONFIG_RUN_ID_SIZE + 1];           /* The origin ID of a multi-master node that opened this link (replconfNotePeer()), or empty. */
     unsigned long long mm_skip_boot;                /* Replica: REPLCONF mm-echo-skip, the first replay id of its process. The
                                                        stream leaves out its own frames from this id on. 0: full stream. */
     struct mmSkipPlan *mm_skip_plan;                /* Replica with mm_skip_boot: the next write, stream bytes and markers. */
@@ -2190,7 +2191,7 @@ typedef struct rdbSaveInfo {
     sds mm_evicted_floors;                         /* mm-evicted-floors AUX value: the floors for late frames of evicted keys, by slot (mvccEvictedFloorsEncode(), NULL: none). */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
-    int mm_kept;                                   /* mm-kept AUX value: no one maintained the list states and logs of partial writes of the node. */
+    int mm_kept;                                   /* mm-kept AUX value: 1: no one maintained the list states and logs of partial writes of the node, 2: its writes kept their clocks (server.mm_mute). */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     uint64_t mm_frame_clock;                       /* mm-frame-clock AUX value: the highest clock of an own frame. */
@@ -2939,7 +2940,10 @@ struct valkeyServer {
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
     int mm_owner_timeout;                                        /* multi-master-owner-timeout in milliseconds. */
     int mm_owner_max_blocked;                                    /* multi-master-owner-max-blocked. */
-    int mm_kept;                                                 /* The list states and logs of partial writes stay, but no one maintains them (multi-master is off). */
+    int mm_kept;                                                 /* The list states and logs of partial writes stay, and multi-master is off. */
+    int mm_mute;                                                 /* mm_kept on a node that is no replica: its writes keep their clocks, and no peer or replica gets them (replicationMMMuteWrite()). */
+    int mm_mute_depth;                                           /* > 0: multi-master is on for the state of a write of mm_mute (replicationMMMuteBegin()). */
+    int mm_mute_skip;                                            /* > 0: what alsoPropagate() gets is no write for mm_mute: its state is done, or it is an expire or an eviction. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     unsigned long long mm_key_state_lookups;                     /* Lookups of the key state of multi-master: the key clock table and the pending epoch changes. */
     int mm_local_removes;                                        /* The call that runs now does not go to the replicas: its removes are no deletes (replicationMMKeyRemovedHere()). */
@@ -4417,9 +4421,26 @@ void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
 void replicationMMKeptKeyChanged(serverDb *db, robj *key, robj *val);
-void replicationMMKeptFlushed(int dbid, int lazy);
+void replicationMMKeptFlushNote(int dbid, int slot);
+void replicationMMKeptFlushed(int dbid, int slot, int lazy);
 void replicationMMKeptSwapped(int id1, int id2);
 void replicationMMKeptLoadDone(void);
+int replicationMMLoadKept(const rdbSaveInfo *rsi);
+void replicationMMLoadKeptStart(void);
+void replicationMMLoadKeptRdb(const rdbSaveInfo *rsi);
+void replicationMMLoadKeptAgain(void);
+void replicationMMMuteBegin(void);
+void replicationMMMuteEnd(void);
+int replicationMMMuteWrite(int dbid, robj **argv, int argc, int target, int slot);
+int replicationMMMuteTarget(int dbid, robj **argv, int argc, int target);
+void replicationMMMuteNoteKey(int dbid, robj *key);
+void replicationMMMuteExpired(int dbid, robj *key, long long when, int deleted);
+void replicationMMMuteRemoved(int dbid, robj *key, robj *val);
+int replicationMMMuteFeeds(void);
+unsigned long replicationMMMuteKeyCount(void);
+void replicationMMMuteFeedUntil(uint64_t deadline_us, int min_keys);
+void replicationMMMuteFeedKey(int dbid, robj *key);
+void replicationMMMuteSwapped(int id1, int id2);
 int replicationMMKeyHasClock(int dbid, robj *key);
 int replicationMMRules(void);
 int replicationMMAddWins(void);

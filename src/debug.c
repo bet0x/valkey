@@ -741,11 +741,16 @@ void debugCommand(client *c) {
         protectClient(c);
         int from_file = !save && flush;
         rdbSaveInfo file_rsi = RDB_SAVE_INFO_INIT;
-        int ret = rdbLoad(server.rdb_filename, from_file ? &file_rsi : NULL, flags);
-        if (from_file && ret == RDB_OK) replicationMMFileLoaded(&file_rsi);
-        rdbFreeSaveInfo(&file_rsi);
+        int ret = rdbLoad(server.rdb_filename, from_file || (server.mm_mute && flush) ? &file_rsi : NULL, flags);
+        if (replicationMMLoadKept(&file_rsi)) {
+            replicationMMLoadKeptRdb(&file_rsi);
+            replicationMMLoadKeptAgain();
+        } else {
+            if (from_file && ret == RDB_OK) replicationMMFileLoaded(&file_rsi);
+            if (!replicationMMLoadKeepsState() && (flush || !server.mm_mute)) replicationMMLoadDropState(0);
+        }
         if (!save) replicationMMKeyMissingNote();
-        if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(0);
+        rdbFreeSaveInfo(&file_rsi);
         unprotectClient(c);
         if (ret != RDB_OK) {
             addReplyError(c, "Error trying to load the RDB dump, check server logs.");
@@ -767,8 +772,11 @@ void debugCommand(client *c) {
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
         int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
+        if (replicationMMLoadKept(NULL))
+            replicationMMLoadKeptAgain();
+        else if (!replicationMMLoadKeepsState())
+            replicationMMLoadDropState(1);
         if (server.aof_state == AOF_OFF) replicationMMKeyMissingNote();
-        if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(1);
         replicationMMFrameClockFloor();
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {

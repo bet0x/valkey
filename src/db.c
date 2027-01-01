@@ -165,7 +165,6 @@ robj *lookupKeyRead(serverDb *db, robj *key) {
  * Returns the linked value object if the key exists or NULL if the key
  * does not exist in the specified DB. */
 robj *lookupKeyWriteWithFlags(serverDb *db, robj *key, int flags) {
-    if (server.mm_kept) mmOpsKeptPeek(db, key);
     return lookupKey(db, key, flags | LOOKUP_WRITE);
 }
 
@@ -555,11 +554,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL, async);
         if (server.mm_kept) replicationMMKeptKeyChanged(db, key, NULL);
-        if (server.mm_kept && (flags & DB_FLAG_KEY_EVICTED)) mmOpsKeptEvicted(db, key);
         if (flags & DB_FLAG_KEY_EXPIRED)
             replicationMMKeyExpiredHere(db->id, key);
         else if ((flags & DB_FLAG_KEY_EVICTED) || server.mm_local_removes)
-            replicationMMKeyRemovedHere(db->id, key, val);
+            server.mm_mute ? replicationMMMuteRemoved(db->id, key, val) : replicationMMKeyRemovedHere(db->id, key, val);
 
         /* Delete from keys and expires tables. This will not free the object.
          * (The expires table has no destructor callback.) */
@@ -886,7 +884,7 @@ void signalModifiedKey(client *c, serverDb *db, robj *key) {
 
 void signalFlushedDb(int dbid, int async) {
     int startdb, enddb;
-    if (server.mm_kept) replicationMMKeptFlushed(dbid, async);
+    if (server.mm_kept) replicationMMKeptFlushed(dbid, -1, async);
     if (dbid == -1) {
         startdb = 0;
         enddb = server.dbnum - 1;
@@ -972,6 +970,7 @@ void flushdbCommand(client *c) {
 
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
+    replicationMMKeptFlushNote(c->db->id, -1);
     /* flushdb should not flush the functions */
     server.dirty += emptyData(c->db->id, flags | EMPTYDB_NOFUNCTIONS, NULL);
 
@@ -996,6 +995,7 @@ void flushallCommand(client *c) {
     int flags;
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
+    replicationMMKeptFlushNote(-1, -1);
     /* flushall should not flush the functions */
     flushAllDataAndResetRDB(flags | EMPTYDB_NOFUNCTIONS);
 
@@ -1971,6 +1971,7 @@ int dbSwapDatabases(int id1, int id2) {
         replicationMVCCTombstonesStale(id1);
         replicationMVCCTombstonesStale(id2);
     }
+    if (server.mm_mute) replicationMMMuteSwapped(id1, id2);
 
     /* Swap uncommitted key tracking so it stays consistent with the key data. */
     db1->uncommitted_keys = db2->uncommitted_keys;
@@ -2190,11 +2191,17 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
         when = getExpireWithDictIndex(db, keyobj, dict_index);
         replicationMVCCKeyExpired(db->id, keyobj, when);
         replicationMMExpireSend(db->id, keyobj, when);
+    } else if (server.mm_mute) {
+        when = getExpireWithDictIndex(db, keyobj, dict_index);
+        replicationMMMuteExpired(db->id, keyobj, when, 0);
     }
     latencyStartMonitor(expire_latency);
     int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
     serverAssertWithInfo(NULL, keyobj, deleted);
-    if (server.active_replica && server.multi_master) replicationMVCCKeyExpireDeleted(db->id, keyobj, when);
+    if (server.active_replica && server.multi_master)
+        replicationMVCCKeyExpireDeleted(db->id, keyobj, when);
+    else if (server.mm_mute)
+        replicationMMMuteExpired(db->id, keyobj, when, 1);
     latencyEndMonitor(expire_latency);
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
@@ -2257,7 +2264,9 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
      * Even if module executed a command without asking for propagation. */
     int prev_replication_allowed = server.replication_allowed;
     server.replication_allowed = 1;
+    server.mm_mute_skip++;
     alsoPropagate(db->id, argv, 2, mmDeletionPropagateTarget(), slot);
+    server.mm_mute_skip--;
     server.replication_allowed = prev_replication_allowed;
 }
 
@@ -2285,7 +2294,9 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
         argv[argc++] = fields[i];
     }
 
+    server.mm_mute_skip++;
     alsoPropagate(db->id, argv, argc, mmDeletionPropagateTarget(), didx);
+    server.mm_mute_skip--;
     server.replication_allowed = prev_replication_allowed;
     for (int i = 0; i < argc; i++) {
         decrRefCount(argv[i]);

@@ -1317,7 +1317,7 @@ static void mmlLocalRemoved(sds mk, mmListState *st) {
     st->evicted = 1;
     st->pending = st->removed = 0;
     st->floor = 0;
-    if (server.active_replica && server.multi_master)
+    if ((server.active_replica && server.multi_master) || server.mm_mute)
         mmlPendingAdd(mk);
     else if (mml.pending)
         dictDelete(mml.pending, mk);
@@ -1417,7 +1417,7 @@ void mmListPendingRestore(void *saved) {
  * the key. A list that is gone without a frame is no delete (mmListLocalDeletes()). A replica waits for the base clock
  * from its primary. */
 void mmListUnitEnd(void) {
-    if (server.loading || !server.multi_master || mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    if (server.loading || (!server.multi_master && !server.mm_mute) || mml.pending == NULL || dictSize(mml.pending) == 0) return;
     client *cc = server.current_client;
     if (cc && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job)) return;
     mmListLocalDeletes();
@@ -4938,7 +4938,7 @@ char *mmListInfo(char *info) {
                         "mm_list_gc_state_resumes:%llu\r\n"
                         "mm_list_gc_big_states:%lu\r\n"
                         "mm_list_gc_lazy_frees:%llu\r\n",
-                        server.mm_kept && (mmListStateCount() || mmOpsKeyCount() || mmOpsOffCount() || mmOpsGcMarkCount()), mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
+                        server.mm_kept && (mmListStateCount() || mmOpsKeyCount() || mmOpsGcMarkCount() || replicationMMKeyClockCount(server.mvcc_key_clock)), mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
                         mml.gc_removed, mml.merge_removed, mml.merge_joined, mml.gc_visited, mml.gc_step_max, mml.gc_state_resumes,
                         mml.gc_big ? listLength(mml.gc_big) : 0UL, mml.gc_lazy_frees);
 }

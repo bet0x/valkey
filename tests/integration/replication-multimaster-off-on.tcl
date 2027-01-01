@@ -1,8 +1,8 @@
 # Multi-master goes off on a node and comes on again, or a plain replica becomes a primary before it becomes a
 # multi-master node. The node keeps its list states and logs of partial writes: a key that does not change keeps its exact
-# state, so the next merge loses no list element, makes no second copy and counts no write two times. A list that changes while
-# multi-master is off is joined by value, and the change of a counter, a string, a hash field or a score becomes one write of the
-# node when multi-master is on again.
+# state, so the next merge loses no list element, makes no second copy and counts no write two times. Each write of the node
+# while multi-master is off has its true clock in the states, as with multi-master on. Its plain replica gets the plain
+# commands then, and the states of the changed keys when multi-master is on again.
 
 # One partial write of n (a letter for a string) on each type of the keys mmk:w*.
 proc mmk_ops {r n letter} {
@@ -17,6 +17,12 @@ proc mmk_ops {r n letter} {
 
 proc mmk_ops_value {r} {
     list [$r get mmk:wcnt] [$r get mmk:wflt] [$r get mmk:wstr] [$r hget mmk:wh f] [$r hget mmk:wh d] [$r zscore mmk:wz m] [$r bitcount mmk:wbit]
+}
+
+# The time of node r in the unit of a clock.
+proc mmk_now {r} {
+    lassign [$r time] s us
+    expr {$s * 1000000 + $us}
 }
 
 proc mmk_wait_link {r} {
@@ -111,8 +117,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
         mmk_ops $S 10000 X
         $S expire mmk:wttl 1000
         wait_for_ofs_sync $S $R
-        assert_equal [status $S mm_list_ids] [status $R mm_list_ids]
-        assert_equal [status $S mm_ops_keys] [status $R mm_ops_keys]
+        assert_equal {9 4} [list [status $S mm_list_ids] [status $R mm_list_ids]]
         $S config set multi-master yes
     }
     assert_equal OK [$N debug mm-digest-check]
@@ -161,6 +166,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0 replica-read-only no
             wait_for_ofs_sync $S $R
             assert_equal [$S debug digest] [$R debug digest]
             assert_equal [status $S mm_digest] [status $R mm_digest]
+            assert_equal [status $S mm_list_ids] [status $R mm_list_ids]
+            assert_equal [status $S mm_ops_keys] [status $R mm_ops_keys]
             assert_equal OK [$R debug mm-digest-check]
             assert_equal 0 [status $R mm_list_resyncs]
             assert_equal [mmk_ops_value $S] [mmk_ops_value $R]
@@ -176,13 +183,13 @@ start_server {overrides {save {}}} {
     $R replicaof [srv -1 host] [srv -1 port]
     mmk_wait_link $R
 
-    # key type, a write that makes the state, and the writes that must remove it
+    # A write that makes the state of a key, and the writes of it while multi-master is off
     set cases {
         {{incrby K 1} {{incr K} {incrbyfloat K 1.5} {append K 1} {setrange K 0 9} {setbit K 1 1} {set K 5} {getset K 5} {del K} {unlink K} {pexpire K 1}}}
         {{hincrby K f 1} {{hincrby K f 2} {hincrbyfloat K f 1.5} {hset K g 1} {hdel K f}}}
         {{zincrby K 1 m} {{zincrby K 2 m} {zadd K 3 n} {zrem K m}}}
     }
-    test {MM off: each write of a key removes its log of partial writes, on the node and on its plain replica} {
+    test {MM off: each write of a key has its true clock on the node, and removes the log of partial writes on its plain replica} {
         set n 0
         set run {}
         foreach case $cases {
@@ -204,21 +211,31 @@ start_server {overrides {save {}}} {
         assert_equal [expr {$n + 4}] $keys
         $N config set multi-master no
         assert_equal $keys [status $N mm_ops_keys]
+        set from [mmk_now $N]
         foreach {how w} $run {
             if {$how eq {script}} {
                 $N eval {return redis.call(unpack(ARGV))} 1 [lindex $w 1] {*}$w
             } else {
                 $N {*}$w
             }
-            incr keys -1
             if {[lindex $w 0] eq {pexpire}} {after 5; $N exists [lindex $w 1]}
-            assert_equal $keys [status $N mm_ops_keys] $w
         }
         $N rename mmk:from mmk:to
         $N copy mmk:stays mmk:copyto replace
-        assert_equal 1 [status $N mm_ops_keys]
+        set to [mmk_now $N]
         wait_for_ofs_sync $N $R
         assert_equal 1 [status $R mm_ops_keys]
+        after 20
+        $N config set multi-master yes
+        foreach {how w} $run {
+            assert_range [dict get [$N multimaster keyinfo [lindex $w 1]] clock] $from $to
+        }
+        foreach k {mmk:from mmk:to mmk:copyto} {assert_range [dict get [$N multimaster keyinfo $k] clock] $from $to}
+        assert_morethan $from [dict get [$N multimaster keyinfo mmk:stays] clock]
+        wait_for_condition 100 50 {[status $N mm_ops_off_keys] == 0} else {fail "[status $N mm_ops_off_keys] keys wait"}
+        wait_for_ofs_sync $N $R
+        foreach f {mm_digest mm_ops_keys mm_ops_entries} {assert_equal [status $N $f] [status $R $f] $f}
+        foreach r [list $N $R] {assert_equal OK [$r debug mm-ops-check]; assert_equal OK [$r debug mm-digest-check]}
     }
 
     test {MM off: the plain replica and the AOF get the changes of counters, strings, fields and scores when multi-master is on again} {
@@ -256,7 +273,7 @@ start_server {overrides {save {}}} {
         foreach r [list $N $R] {assert_equal OK [$r debug mm-ops-check]; assert_equal OK [$r debug mm-digest-check]}
     }
 
-    test {MM off: each write of a list removes its list IDs, on the node and on its plain replica} {
+    test {MM off: a list write keeps the list IDs of the node, and the plain replica gets them when multi-master is on again} {
         $N config set multi-master yes
         set writes {{rpush K x} {lpush K x} {lset K 0 x} {linsert K before a x} {lpop K} {lrem K 0 a} {ltrim K 1 -1} {lmove K K left right} {del K} {set K x} {sort K alpha store K}}
         set n 0
@@ -274,13 +291,17 @@ start_server {overrides {save {}}} {
                 } else {
                     $N {*}$c
                 }
-                incr ids -3
-                assert_equal $ids [status $N mm_list_ids] $c
             }
         }
-        assert_equal 3 $ids
         wait_for_ofs_sync $N $R
         assert_equal 3 [status $R mm_list_ids]
+        assert_morethan [status $N mm_list_ids] 3
+        $N config set multi-master yes
+        wait_for_condition 100 50 {[status $N mm_ops_off_keys] == 0} else {fail "[status $N mm_ops_off_keys] keys wait"}
+        wait_for_ofs_sync $N $R
+        foreach f {mm_digest mm_list_ids mm_list_keys} {assert_equal [status $N $f] [status $R $f] $f}
+        assert_equal [$N debug digest] [$R debug digest]
+        foreach r [list $N $R] {assert_equal OK [$r debug mm-digest-check]}
     }
 
     test {MM off: an AOF load and multi-master on again give the states of the node} {
@@ -314,7 +335,7 @@ start_server {overrides {save {}}} {
         $N config set multi-master no
         assert_equal 1 [status $N mm_states_kept]
         $N flushall
-        assert_equal {0 0} [list [status $N mm_states_kept] [status $N mm_list_keys]]
+        assert_equal {0 0} [list [status $N mm_ops_keys] [status $N mm_list_keys]]
         $N config set multi-master yes
         assert_equal OK [$N debug mm-digest-check]
     }

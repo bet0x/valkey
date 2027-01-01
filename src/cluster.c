@@ -1727,6 +1727,8 @@ void clusterCommandFlushslot(client *c) {
             return;
         }
     }
+    replicationMMKeptFlushNote(-1, slot);
+    if (server.mm_kept) replicationMMKeptFlushed(-1, slot, lazy);
     delKeysInSlot(slot, lazy, false, true);
     addReply(c, shared.ok);
 }

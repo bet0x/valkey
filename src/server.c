@@ -4220,12 +4220,22 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  *
  * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. An item for
  * the replication stream of a multi-master node only (the delete of a key that the payload found expired) goes to the
- * replicas at once: it is before the write, and the frame goes to the replicas before the end of the execution unit. */
+ * replicas at once: it is before the write, and the frame goes to the replicas before the end of the execution unit.
+ *
+ * While multi-master is off on a node that keeps its states (server.mm_mute), a write gets its clocks here
+ * (replicationMMMuteWrite()). The replicas get the command as it is, as from upstream. The AOF gets what it gets with
+ * multi-master on. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     if (server.mm_content_tracking) mmContentPropagated(dbid, argv, argc);
     if (server.active_replica && server.multi_master && dbid >= 0 && (target & PROPAGATE_REPL) &&
         (mmListNativePropagate(dbid, argv, argc, target, slot) || replicationMMDerivedPropagate(dbid, argv, argc, target, slot)))
         return;
+    if (server.mm_mute_depth) {
+        target = replicationMMMuteTarget(dbid, argv, argc, target);
+        if (target == PROPAGATE_NONE) return;
+    } else if (server.mm_mute && !server.mm_mute_skip && dbid >= 0 && (target & PROPAGATE_REPL) && replicationMMMuteWrite(dbid, argv, argc, target, slot)) {
+        target &= ~PROPAGATE_AOF;
+    }
     propagateToBgIteration(dbid, argc, argv, target);
 
     robj **argvcopy;
@@ -4354,6 +4364,15 @@ static void propagatePendingCommands(void) {
     if (server.active_replica && server.multi_master_config) {
         multi_target = 0;
         for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target & ~PROPAGATE_MM_LOCAL;
+    }
+    if (server.mm_mute && transaction) {
+        int aof = 0, repl = 0;
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            aof += (server.also_propagate.ops[j].target & PROPAGATE_AOF) != 0;
+            repl += (server.also_propagate.ops[j].target & PROPAGATE_REPL) != 0;
+        }
+        multi_target = (aof > 1 ? PROPAGATE_AOF : 0) | (repl > 1 ? PROPAGATE_REPL : 0);
+        transaction = multi_target != 0;
     }
     int rreplay_batch = transaction && server.active_replica && server.multi_master;
 
@@ -4610,17 +4629,22 @@ void call(client *c, int flags) {
 
     mmListCall mm_list_call;
     mmOpsCall mm_ops_call;
+    int mute = server.mm_mute && !server.mm_mute_depth && !server.loading && (c->cmd->flags & CMD_WRITE);
+    if (mute) replicationMMMuteBegin();
     int mm_list = server.active_replica && server.multi_master && mmListBeforeCall(c, &mm_list_call);
     int mm_ops = server.active_replica && server.multi_master && mmOpsBeforeCall(c, &mm_ops_call);
     if (server.active_replica && server.multi_master && !server.in_exec && !scriptIsRunning() && server.rreplay_exec_depth == 0)
         replicationMMTtlWriteNote(c->cmd, c->argv, c->argc, c->db->id);
+    if (mute) replicationMMMuteEnd();
     int mm_content = server.mm_content_tracking && mmContentBeforeCall(c);
 
     c->cmd->proc(c);
 
     if (mm_content) mmContentAfterCall(c);
+    if (mute && (mm_list || mm_ops)) replicationMMMuteBegin();
     if (mm_list) mmListAfterCall(c, &mm_list_call);
     if (mm_ops) mmOpsAfterCall(c, &mm_ops_call);
+    if (mute && (mm_list || mm_ops)) replicationMMMuteEnd();
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4772,12 +4796,22 @@ void call(client *c, int flags) {
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) {
+            int mute_state = mute && (mm_list || (mm_ops && mm_ops_call.entry));
+            if (mute_state) replicationMMMuteBegin();
             if (mm_list)
                 mmListPropagate(&mm_list_call, propagate_flags, c->slot);
             else if (mm_ops && mm_ops_call.entry)
                 mmOpsPropagate(&mm_ops_call, propagate_flags, c->slot);
             else
                 alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+            if (mute_state) {
+                replicationMMMuteEnd();
+                if (mm_ops) replicationMMMuteNoteKey(c->db->id, mm_ops_call.key);
+                for (int i = 0; mm_list && i < mm_list_call.nkeys; i++) replicationMMMuteNoteKey(c->db->id, mm_list_call.keys[i]);
+                server.mm_mute_skip++;
+                if (propagate_flags & PROPAGATE_REPL) alsoPropagate(c->db->id, c->argv, c->argc, PROPAGATE_REPL, c->slot);
+                server.mm_mute_skip--;
+            }
         }
     }
     if (mm_list) mmListCallRelease(&mm_list_call);
@@ -8780,6 +8814,9 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
     return 1;
 }
 
+/* The start of a node with multi-master off keeps the states of the loaded file (replicationMMLoadKept()). */
+static int mm_kept_start = 0;
+
 /* Function called at startup to load RDB or AOF file in memory.
  * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
  * After an AOF load, the MVCC state comes from the AOF (replicationMMFileLoaded() and MVCCSTATE records), the
@@ -8800,7 +8837,8 @@ void loadDataFromDisk(void) {
             replicationApplyRdbConfiguredUpstreams(NULL);
             replicationMMAofShutdownLoad(&rsi, ret);
         }
-        if (!mm_keep) replicationMMLoadDropState(1);
+        mm_kept_start = replicationMMLoadKept(NULL);
+        if (!mm_keep && !mm_kept_start) replicationMMLoadDropState(1);
 
         /* Restore the replication ID / offset recorded in the AOF. */
         int rsi_is_valid = restoreReplicationInfo(&rsi);
@@ -8832,7 +8870,10 @@ void loadDataFromDisk(void) {
         if (rdb_load_ret == RDB_OK) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
-            if (mm_keep) {
+            mm_kept_start = replicationMMLoadKept(&rsi);
+            if (mm_kept_start) {
+                replicationMMLoadKeptRdb(&rsi);
+            } else if (mm_keep) {
                 replicationMMRdbShutdownSaveUse(&rsi);
                 replicationApplyRdbConfiguredUpstreams(&rsi);
                 replicationApplyRdbUpstreamRuntimeState(&rsi);
@@ -9322,8 +9363,12 @@ __attribute__((weak)) int main(int argc, char **argv) {
         if (!server.multi_master_config) replicationMMNodeRead();
         aofLoadManifestFromDisk();
         loadDataFromDisk();
-        replicationInitOrigin();
-        replicationMMStartupRepair();
+        if (mm_kept_start) {
+            replicationMMLoadKeptStart();
+        } else {
+            replicationInitOrigin();
+            replicationMMStartupRepair();
+        }
         aofOpenIfNeededOnServerStart();
         replicationMMAofMarkConsume();
         aofDelHistoryFiles();

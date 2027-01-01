@@ -1897,9 +1897,11 @@ static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
 
 static void freeOwnedArgvVector(robj **argv, int argc);
 
+static robj **mmMuteFullKeyArgv(int dbid, robj *key, int *argc);
+
 static void mmDerivedPropagateFullKey(int dbid, robj *key, uint64_t ts, int target, int slot) {
     int argc;
-    robj **argv = replicationMMFullKeyArgv(dbid, key, &argc);
+    robj **argv = mmMuteFullKeyArgv(dbid, key, &argc);
     server.mm_op_ts = ts;
     alsoPropagate(dbid, argv, argc, target, slot);
     freeOwnedArgvVector(argv, argc);
@@ -4790,11 +4792,29 @@ static void mmMergedReset(void);
 static int mmMergedIdMatch(client *c, const char *id, long long psync_offset);
 static int mmMergedPsyncRefused(client *c, long long psync_offset);
 static int mmMergedAnnounce(void);
-static void mmKeptUpdate(int own);
+static void mmKeptUpdate(void);
 static int mmKeptAnnounce(void);
 static int mmKeptPsyncRefused(client *c, long long psync_offset);
 static void mvccAofRules(int rules);
 static int mm_kept_aof;
+#define MM_MUTE_WAYS_OUT "Ways out: CONFIG SET multi-master yes, or MULTIMASTER CLEARSTATE to give up the states and the clocks of this node."
+static void mmMuteStart(void);
+static void mmKeptUpdate(void);
+static void mmLoadAsOn(void);
+static void mmLoadAsOnEnd(void);
+static int mmMutePeerRefused(client *c);
+
+/* A start with multi-master no: the AOF says that the writes at its end keep their clocks (MVCCSTATE OFFKEEPS). */
+static int mm_load_offkeeps;
+
+/* The AOF load of a node with multi-master off runs as with multi-master on (mmLoadAsOn()). */
+static int mm_load_as_on;
+static void mmMuteKeysClear(void);
+static void mmMuteGcCutoff(void);
+static void mmMuteGc(long long budget);
+static void mmMuteNote(sds mk);
+static void mmClocksClear(int lazy);
+static dict *mm_mute_keys = NULL;
 static int mmSwitchFrameIsCopy(client *c, sds origin);
 static void replicationMMKeptReplicaRestart(client *c, sds value);
 static int mvccIsSequenceObject(robj *o);
@@ -5056,6 +5076,8 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
     replicationMMUpdateContentTracking();
     server.mm_kept = 0;
+    server.mm_mute = 0;
+    mmMuteKeysClear();
     mmListKeptCleared(0);
     mmListClear(lazy);
     mmOpsClear(lazy);
@@ -5068,7 +5090,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
     mmSeenLoad(rsi);
-    mmKeptUpdate(1);
+    mmKeptUpdate();
     mvccDigestRecompute();
 }
 
@@ -21875,6 +21897,7 @@ void replicationMVCCGcCron(void) {
     if (!server.mm_kept) mmLatencyRun("mm-list-check", mmListKeptCheck(ustime() + budget));
     mmLatencyRun("mm-away", mmAwayCron(server.hz > 200 ? 1000 : 5000));
     if (!server.active_replica || !server.multi_master || (server.primary_host && mmClusterProto())) mvcc_feed_gen++;
+    if (server.mm_mute && !paused) mmLatencyRun("mm-gc-mute", mmMuteGc(budget));
     if (!server.active_replica || !server.multi_master) return;
     mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
     if (!paused) mmLatencyRun("mm-marks-merged", mmMarksMergedFeed(ustime() + budget));
@@ -22063,7 +22086,10 @@ void replicationMVCCTombstoneCron(void) {
         server.mvcc_gc_progress_clock = 0;
         mm_cluster_unknown = 0;
         if (mm_aged) dictEmpty(mm_aged, NULL);
-        mvccGcReset();
+        if (server.mm_mute)
+            mmMuteGcCutoff();
+        else
+            mvccGcReset();
         return;
     }
     mmAgedUpdate();
@@ -22986,6 +23012,10 @@ static dictType mvccNameSetDictType = {
  *   OPSTTL <mvcc-key> <ms>: the TTL of a key after a rewind that applied INCREX again or that gave the key the TTL of a
  *   TTL write again, -1 is no TTL
  *   OPSFLOOR <clock>: the GC floor of the node, without a GC of the logs (AOF, replicas)
+ *   KEYCLEAR ALL: remove all key clocks and element clocks (MULTIMASTER CLEARSTATE)
+ *   OFFKEEPS <0|1>: 1: multi-master goes off, and the writes that follow keep their clocks; 0: no more (AOF)
+ *   FLUSHSTATE <db> <slot>: a flush of the database (-1: all) or of a slot of it (-1: all) while multi-master is off
+ *     comes: the state of its keys goes (AOF)
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark()). The AOF load and a plain replica remove the entries of
  *     its log up to ts
@@ -23031,9 +23061,10 @@ static unsigned long long mvcc_gc_psync_refused = 0; /* Partial syncs of plain r
 static int mvcc_aof_paused = 0;
 
 /* The MVCC state goes into the AOF on a node with the multi-master rules: a multi-master node, and a replica of one. A
- * replica can continue with a partial sync after a restart, and a replica can become a multi-master node. */
+ * replica can continue with a partial sync after a restart, and a replica can become a multi-master node. Also on a node
+ * whose writes keep their clocks while multi-master is off (server.mm_mute). */
 static int mvccAofTracking(void) {
-    return server.aof_state != AOF_OFF && !server.loading && mvcc_aof_paused == 0 && replicationMMRules();
+    return server.aof_state != AOF_OFF && !server.loading && mvcc_aof_paused == 0 && (replicationMMRules() || server.mm_mute);
 }
 
 static void mvccMarkIn(dict **set, sds mvcc_key) {
@@ -23053,6 +23084,7 @@ static void mvccMarkComposed(sds mvcc_key) {
 
 /* mvccMarkComposed() for a key that the merge can leave as it is: the changes make the note for the plain replicas. */
 static void mvccMarkForFeeds(sds mvcc_key) {
+    if (server.mm_mute) mmMuteNote(mvcc_key);
     if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_dirty, mvcc_key);
     if (server.cluster_enabled && !server.loading && server.active_replica && server.multi_master &&
         clusterIsAnySlotExporting() && clusterIsSlotExporting(mvccComposedKeySlot(mvcc_key)))
@@ -23061,7 +23093,7 @@ static void mvccMarkForFeeds(sds mvcc_key) {
 
 static void mvccMarkKey(int dbid, robj *keyobj) {
     if (dbid < 0 || keyobj == NULL) return;
-    if (!mm_merged_notes && !mvccAofTracking() && !(server.cluster_enabled && clusterIsAnySlotExporting())) return;
+    if (!mm_merged_notes && !server.mm_mute && !mvccAofTracking() && !(server.cluster_enabled && clusterIsAnySlotExporting())) return;
     mvccMarkComposed(mvccLookupKey(dbid, keyobj));
 }
 
@@ -23380,6 +23412,10 @@ void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *fed_elems
  * in each mode. A plain replica does not remove MVCC state itself. Only when the stream gets the GC items
  * (mvccGcFeedUpdate()). */
 static void mvccGcMarkForReplicas(sds mvcc_key) {
+    if (server.mm_mute) {
+        mmMuteNote(mvcc_key);
+        return;
+    }
     if (!mvcc_gc_feed) {
         mvccGcNoteUnfed();
         return;
@@ -23389,6 +23425,10 @@ static void mvccGcMarkForReplicas(sds mvcc_key) {
 
 /* This node removed a key without a delete (replicationMMKeyRemovedHere()): the plain replicas of this node get its state. */
 static void mvccPartialAnnounce(sds mvcc_key, uint64_t since) {
+    if (server.mm_mute) {
+        mmMuteNote(mvcc_key);
+        return;
+    }
     if (!mvcc_gc_feed) {
         mvccGcNoteUnfed();
         return;
@@ -24711,6 +24751,7 @@ void mvccstateCommand(client *c) {
         addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
         return;
     }
+    if (c->id == CLIENT_ID_AOF) mmLoadAsOn();
     replicationMMNoteFrameReceived(c, 0);
     if (c->id == CLIENT_ID_AOF) mm_frame_clock_needed = 1;
     int j = 1, partial_at = 0, list_drops = 0, merged = c->flag.primary && c->argc > 3 && !strcasecmp(objectGetVal(c->argv[c->argc - 2]), "REPLID");
@@ -24791,13 +24832,23 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "OPSCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
             if (!(server.active_replica && server.multi_master) || (c->id == CLIENT_ID_AOF && mm_kept_aof)) mmOpsClear(server.lazyfree_lazy_user_flush);
             j += 2;
+        } else if (!strcasecmp(item, "KEYCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
+            if (!(server.active_replica && server.multi_master) || c->id == CLIENT_ID_AOF) mmClocksClear(server.lazyfree_lazy_user_flush);
+            j += 2;
+        } else if (!strcasecmp(item, "OFFKEEPS") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
+            mm_load_offkeeps = (int)ts;
+            j += 2;
+        } else if (!strcasecmp(item, "FLUSHSTATE") && j + 2 < c->argc && c->id == CLIENT_ID_AOF && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
+                   dbid >= -1 && dbid < server.dbnum && getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts >= -1 && ts < (server.cluster_enabled ? CLUSTER_SLOTS : 0)) {
+            replicationMMKeptFlushed((int)dbid, (int)ts, server.lazyfree_lazy_user_flush);
+            j += 3;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             if (c->id == CLIENT_ID_AOF && !replicationFollowsPrimaryFrames())
                 mm_kept_aof = ts == 0;
             else
                 server.mm_primary_rules = (int)ts;
             replicationMMUpdateContentTracking();
-            mmKeptUpdate(0);
+            mmKeptUpdate();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "MERGED") && j + 4 < c->argc && c->flag.primary && !(server.active_replica && server.multi_master)) {
@@ -25310,12 +25361,20 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges, int held, int floors)
 void replicationMMFileLoaded(const rdbSaveInfo *rsi) {
     int mm = server.active_replica && server.multi_master;
     replicationMMNoteLoadedOrigin(rsi);
-    if (rsi == NULL || (!mm && !rsi->mm_rules)) return;
-    if (mm && server.rreplay_boot_seq == 0)
+    if (rsi == NULL) return;
+    if (!mm && (rsi->mm_rules || rsi->mm_kept)) mmLoadAsOn();
+    if (!mm && !rsi->mm_rules && !rsi->mm_kept) return;
+    if (rsi->mm_kept == 2) mm_load_offkeeps = 1;
+    if (!mm && rsi->mm_kept != 2) {
+        mm_kept_aof = rsi->mm_kept == 1;
+        replicationApplyRdbMVCCState(rsi, 0);
+        return;
+    }
+    if (server.rreplay_boot_seq == 0)
         replicationApplyRdbOrigin(rsi);
-    else if (mm)
+    else
         mmFrameClockLoadRdb(rsi);
-    mm_kept_aof = rsi->mm_kept;
+    mm_kept_aof = rsi->mm_kept == 1;
     replicationApplyRdbMVCCState(rsi, 0);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);
@@ -25347,6 +25406,7 @@ static int mm_aof_mark_written = 0;
 
 /* An AOF load starts: the MVCC state comes only from the AOF. */
 void replicationMMAofLoadStart(void) {
+    mm_load_offkeeps = 0;
     sdsfree(mm_aof_mark);
     mm_aof_mark = NULL;
     mm_aof_mark_last = 0;
@@ -25565,7 +25625,7 @@ static int mmAofSeenTake(void) {
 /* The MVCCSTATE SHUTDOWN record of the AOF load. With multi-master off the AOF has the data of the multi-master node of
  * the mark: only its origin ID is noted (replicationMMNoteLoadedOrigin()). */
 static void mmAofMarkSeen(sds state) {
-    if (!server.active_replica || !server.multi_master) {
+    if (!server.active_replica || !server.multi_master || mm_load_as_on) {
         rdbSaveInfo m = RDB_SAVE_INFO_INIT;
         if (rdbMMShutdownStateDecode(state, &m) == C_OK) replicationMMNoteLoadedOrigin(&m);
         rdbFreeSaveInfo(&m);
@@ -41908,7 +41968,8 @@ static int mmFlushSlotOf(struct serverCommand *cmd, robj **argv, int argc) {
  * a slot does not go to its owners. As FLUSHALL, it stops the slot migrations in progress: the snapshot of the slot can
  * have the removed keys.
  * With mm-set-conflict add-wins a SREM goes as MVCCSREM (mvccBuildSeenRemove()): the clocks of the commands before it in
- * the same batch are already set, so it sees their adds. */
+ * the same batch are already set, so it sees their adds.
+ * While multi-master is off (replicationMMMuteWrite()) the write gets its replay id and its clocks, and no frame goes out. */
 static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
@@ -41926,6 +41987,11 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
         payload_argv[0] = createStringObject("FLUSHALL", 8);
         payload_owned = 1;
         payload_cmd = lookupCommandOriginalFirst(payload_argv, payload_argc);
+    }
+
+    if (server.mm_mute_depth && (payload_cmd == NULL || !(payload_cmd->flags & CMD_WRITE) || mvccIsFlushCommand(payload_cmd))) {
+        if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
+        return;
     }
 
     if (payload_cmd && (payload_cmd->proc == publishCommand || payload_cmd->proc == spublishCommand)) {
@@ -42028,9 +42094,13 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
         else
             mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, epoch_ts);
     }
-    mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, stamped.result.keys, stamped.numkeys);
+    if (!server.mm_mute_depth) mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, stamped.result.keys, stamped.numkeys);
     mvccStampKeysFree(&stamped);
     if (mmFuncIsPayload(payload_cmd)) mmFuncStampLocal(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
+    if (server.mm_mute_depth) {
+        if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
+        return;
+    }
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
         mvccAofFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, 0);
@@ -42779,6 +42849,8 @@ void syncCommand(client *c) {
         return;
     }
 
+    if (mmMutePeerRefused(c)) return;
+
     /* Refuse SYNC requests if we are a replica but the link with our primary
      * is not ok, except in active-replica multi-master mode where peers may
      * need to synchronize while another upstream link is temporarily down. */
@@ -43450,6 +43522,14 @@ static void replconfMMCapa(client *c, const char *capa) {
         c->repl_data->mm_keeps = 1;
 }
 
+/* Note the origin ID of a multi-master node that opens a link (REPLCONF uuid <id> mm-echo-skip <n>, only an active
+ * multi-master node sends both), also on a node that refuses these options because multi-master is off. */
+static void replconfNotePeer(client *c) {
+    if (c->argc < 5 || strcasecmp(objectGetVal(c->argv[1]), "uuid") || strcasecmp(objectGetVal(c->argv[3]), "mm-echo-skip")) return;
+    if (!isValidReplicationUUID(objectGetVal(c->argv[2]))) return;
+    valkey_strlcpy(c->repl_data->mm_peer, objectGetVal(c->argv[2]), sizeof(c->repl_data->mm_peer));
+}
+
 /* REPLCONF <option> <value> <option> <value> ...
  * This command is used by a replica in order to configure the replication
  * process before starting it with the SYNC command.
@@ -43551,6 +43631,8 @@ void replconfCommand(client *c) {
     }
 
     initClientReplicationData(c);
+
+    replconfNotePeer(c);
 
     /* Process every option-value pair. */
     for (j = 1; j < c->argc; j += 2) {
@@ -48455,6 +48537,61 @@ int replicationMMLoadKeepsState(void) {
     return (server.active_replica && server.multi_master_config) || !iAmPrimary();
 }
 
+/* A node with multi-master off loads an AOF that has multi-master state: the commands and the states of the file fit only
+ * with the code of a multi-master node, so the rest of the load runs as with multi-master on. A file without such a state
+ * loads as upstream does. */
+static void mmLoadAsOn(void) {
+    if (mm_load_as_on || !server.loading || (server.active_replica && server.multi_master) || replicationFollowsPrimaryFrames()) return;
+    mm_load_as_on = 1;
+    replicationMMMuteBegin();
+    server.mm_list_tracking = 1;
+}
+
+static void mmLoadAsOnEnd(void) {
+    if (!mm_load_as_on) return;
+    mm_load_as_on = 0;
+    replicationMMMuteEnd();
+}
+
+/* Return 1 if the start of a node with multi-master off keeps the states of the file (rsi: the RDB, NULL: the AOF): the node
+ * that wrote it had multi-master off and kept the clocks of its writes (server.mm_mute). */
+int replicationMMLoadKept(const rdbSaveInfo *rsi) {
+    if (replicationMMLoadKeepsState()) return 0;
+    return rsi ? rsi->mm_kept == 2 : mm_load_offkeeps;
+}
+
+/* Take the state of the RDB of replicationMMLoadKept() as a start with multi-master on does. A node that runs already (DEBUG
+ * RELOAD) keeps its origin. */
+void replicationMMLoadKeptRdb(const rdbSaveInfo *rsi) {
+    replicationMMMuteBegin();
+    if (server.rreplay_boot_seq == 0)
+        replicationApplyRdbOrigin(rsi);
+    else
+        mmFrameClockLoadRdb(rsi);
+    replicationApplyRdbMVCCState(rsi, 0);
+    replicationMMCoverLoad(rsi, 0, 1);
+    replicationApplyRdbRReplaySeen(rsi);
+    replicationMMMuteEnd();
+}
+
+/* The states of replicationMMLoadKept() are loaded: the writes of this process keep their clocks too. Its origin ID, its first
+ * replay id and its restart repair are as at a start with multi-master on. Not before replicationInitOrigin(). The base of an
+ * AOF gives the origin ID here, because its load does not know yet that the states stay (MVCCSTATE OFFKEEPS). The process
+ * gets its gen and its chain at the first CONFIG SET multi-master yes (replicationMMEnableAtRuntime()), before any peer sees it. */
+void replicationMMLoadKeptStart(void) {
+    replicationMMMuteBegin();
+    if (mm_rdb_origin[0] == '\0' && mm_loaded_origin[0] != '\0') {
+        memcpy(mm_rdb_origin, mm_loaded_origin, sizeof(mm_rdb_origin));
+        memcpy(server.mm_origin_id, mm_node_origin[0] != '\0' ? mm_node_origin : mm_loaded_origin, sizeof(server.mm_origin_id));
+    }
+    replicationInitOrigin();
+    replicationMMStartupRepair();
+    replicationMMMuteEnd();
+    mmKeptUpdate();
+    if (server.mm_kept && !server.mm_mute) mmMuteStart();
+    serverLog(LL_NOTICE, "Multi-master is off, and the writes of this node keep their clocks as before the start. " MM_MUTE_WAYS_OUT);
+}
+
 /* Return 1 if this node has multi-master state that a load can make. */
 static int mmLoadedStateFound(void) {
     return server.mvcc_clock != 0 || server.mm_frame_clock != 0 || mm_gc_high != 0 ||
@@ -48483,6 +48620,7 @@ void replicationMMLoadDropState(int aof) {
     server.mm_ops_tracking = 0;
     if (server.rreplay_seen_order) listEmpty(server.rreplay_seen_order);
     if (server.rreplay_seen) dictEmpty(server.rreplay_seen, NULL);
+    if (rreplay_seen_ranges) dictEmpty(rreplay_seen_ranges, NULL);
     if (aof && server.aof_state == AOF_ON) server.aof_rewrite_scheduled = 1;
     serverLog(LL_NOTICE, "Multi-master is off: the loaded data has multi-master state. It is removed, the data stays%s.",
               aof && server.aof_state == AOF_ON ? " (an AOF rewrite removes it from the AOF)" : "");
@@ -53069,14 +53207,20 @@ static void replicationMMFeedRules(int rules) {
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
 }
 
-/* server.mm_kept: this node has list states, logs of partial writes or key clocks, and its writes have no clocks, because
- * multi-master is off here, or on the primary of this replica. The states stay: a key that does not change keeps its exact
- * state, so a later merge loses no element and counts no write two times. The first change of a key removes its log and
- * replaces its list state (replicationMMKeptKeyChanged()). No GC works on the states, and nothing of them goes to a peer.
- * A replica does the same with the same stream, so its states stay the states of its primary. */
+/* server.mm_kept: this node has list states, logs of partial writes or key clocks, and multi-master is off here, or on the
+ * primary of this replica. The states stay, so a later merge loses no element and counts no write two times.
+ * A node that is no replica does for its own writes all that it does with multi-master on, without the frames
+ * (server.mm_mute, replicationMMMuteWrite()): each write has its clock in the state, and a merge sees it.
+ * A replica gets the plain commands of upstream, without clocks. The first change of a key removes its log there and
+ * replaces its list state (replicationMMKeptKeyChanged()). When multi-master is on again, its primary sends the state of each
+ * changed key (replicationMMMuteFeedUntil()). The same rule is for a primary after MULTIMASTER CLEARSTATE. */
 
 /* The offset of the stream where the last time with mm_kept ended, or -1. */
 static long long mm_kept_end = -1;
+
+/* Plain replicas wait for the states of mm_mute_keys, and the limits of the node go before them. */
+static int mm_mute_feed = 0;
+static int mm_mute_limits = 0;
 
 /* Return 1 if the writes that this node does or applies maintain the list states and logs of partial writes. In an AOF load
  * the config says nothing about it: the records of the file need the states until its RULES 0, also on a node that drops
@@ -53123,81 +53267,551 @@ static void mmKeptCloseOld(void) {
     }
 }
 
-/* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. own 0: an item
- * of the primary or of the AOF changes the rules (mmOpsKeptResume()). A forkless save that runs stops when the states are no
- * longer maintained: it gets the changes of the keys only with the multi-master rules. */
-static void mmKeptUpdate(int own) {
-    int maintained = mmStatesMaintained();
+/* The replay id of the last own frame before multi-master went off. */
+static unsigned long long mm_mute_seq = 0;
+
+/* The origin IDs of the peers that this node refuses while multi-master is off, for one log line for each peer. */
+static dict *mm_mute_refused = NULL;
+
+static void mmMuteRefusedClear(void) {
+    if (mm_mute_refused) dictRelease(mm_mute_refused);
+    mm_mute_refused = NULL;
+}
+
+/* Multi-master is off on this node, and it keeps its states (server.mm_mute). Return 1 if the client c is a multi-master
+ * node that asks for the stream: it gets an error that it takes as a temporary one. The stream has no clocks now, so the peer
+ * would make new writes of the plain commands, and the merge after it would bring the same writes again: double list elements
+ * and deletes that are lost. The peer gets the writes in that merge. A node without states from before, and a node after
+ * MULTIMASTER CLEARSTATE, accepts each link as upstream does. A plain replica always gets its stream.
+ * A peer that told its origin ID while multi-master was off, and asks for the stream when it is on again, connects again too:
+ * this node refused the ID, so it would be a replica without an origin. */
+static int mmMutePeerRefused(client *c) {
+    if (!c->repl_data->mm_peer[0]) return 0;
+    if (server.active_replica && server.multi_master) {
+        if (c->repl_data->mm_skip_boot) return 0;
+        addReplyError(c, "-NOMASTERLINK Multi-master went on after this link told its origin ID. Connect again");
+        return 1;
+    }
+    if (!server.mm_mute) return 0;
+    sds id = sdsnew(c->repl_data->mm_peer);
+    if (mm_mute_refused == NULL || dictFind(mm_mute_refused, id) == NULL) {
+        mvccMarkIn(&mm_mute_refused, id);
+        serverLog(LL_WARNING, "The link of the multi-master peer %s (origin %s) is refused while multi-master is off on this node: the stream has no clocks now. "
+                              "The peer gets the writes of this node when multi-master is on again. " MM_MUTE_WAYS_OUT,
+                  replicationGetReplicaName(c), id);
+    }
+    sdsfree(id);
+    addReplyError(c, "-NOMASTERLINK Multi-master is off on this node, and it keeps its multi-master states. It accepts multi-master peers again after CONFIG SET multi-master yes or MULTIMASTER CLEARSTATE");
+    return 1;
+}
+
+/* Multi-master goes off: close the links of the peers that get the stream of this node, before a command without a clock
+ * goes to them (mmMutePeerRefused()). */
+static void mmMuteClosePeers(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->repl_data->mm_peer[0] == '\0' || clientIsRReplayPeerLink(c)) continue;
+        sds id = sdsnew(c->repl_data->mm_peer);
+        mvccMarkIn(&mm_mute_refused, id);
+        sdsfree(id);
+        serverLog(LL_WARNING, "The link of the multi-master peer %s (origin %s) closes: multi-master is off on this node, and the stream has no clocks now. "
+                              "The peer gets the writes of this node when multi-master is on again. " MM_MUTE_WAYS_OUT,
+                  replicationGetReplicaName(c), c->repl_data->mm_peer);
+        c->flag.protected_rdb_channel = 0;
+        freeClient(c);
+    }
+}
+
+/* Multi-master goes off in a transaction: the writes before it in the transaction are not sent yet, so they have no clock
+ * (rreplayFeedPayload()). They get it now. */
+static void mmMuteStampPending(void) {
+    for (int j = 0; j < server.also_propagate.numops; j++) {
+        serverOp *op = &server.also_propagate.ops[j];
+        if (op->dbid < 0 || !(op->target & PROPAGATE_REPL)) continue;
+        replicationMMMuteBegin();
+        server.mm_feed_ts = op->mm_ts;
+        replicationFeedPrimaryWithRReplay(op->dbid, op->argv, op->argc);
+        server.mm_feed_ts = 0;
+        replicationMMMuteEnd();
+    }
+}
+
+/* Write to the AOF if the writes that follow keep their clocks with multi-master off, so a start with multi-master no keeps the
+ * states of the file (replicationMMLoadKept()). */
+static void mmMuteAof(int on) {
+    if (server.aof_state == AOF_OFF || server.loading) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("OFFKEEPS", 8));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong(on));
+    mvccStateRecordWrite(&r, 1);
+    zfree(r.argv);
+}
+
+/* The writes of this node keep their clocks while multi-master is off. */
+static void mmMuteStart(void) {
+    server.mm_mute = 1;
+    mm_mute_seq = server.rreplay_seq;
+    server.mm_list_tracking = 1;
+    server.mm_ops_tracking = mmOpsKeyCount() != 0;
+    mmMuteStampPending();
+    mmMuteClosePeers();
+    mmMuteAof(1);
+    mm_mute_feed = 0;
+    mvccGcReset();
+    mmOpsMuteFed();
+}
+
+/* Multi-master is on again. No frame has the writes of this node from the off time, but a forward link can have stayed up
+ * all the time: its next claims would say that the peer has all own writes. So the link lost own frames, as when its queue
+ * drops them: the peer gets the new start of the frames and the clock, and it merges from this node. */
+static void mmMuteLinksLost(void) {
+    if (server.rreplay_seq == mm_mute_seq || server.upstream_runtime == NULL) return;
+    replicationMMMuteBegin();
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        runtime->replay_fullsync_required = 1;
+        upstreamRuntimeEndCoverRuns(runtime);
+        upstreamRuntimeOwnDataLost(runtime, server.mm_frame_clock);
+        upstreamRuntimeOwnFramesLost(runtime);
+        if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+    }
+    replicationMMMuteEnd();
+}
+
+/* Multi-master is on again: the plain replicas get the state of the keys that changed. */
+static void mmMuteStop(void) {
+    mmMuteLinksLost();
+    server.mm_mute = 0;
+    mmMuteRefusedClear();
+    mmMuteAof(0);
+    mvccGcReset();
+    server.mm_ops_tracking = mmOpsKeyCount() != 0;
+    if (server.repl_backlog == NULL) mmMuteKeysClear();
+    if (mm_mute_keys == NULL) return;
+    mm_mute_feed = 1;
+    mm_mute_limits = 1;
+    server.mm_ops_pending = 1;
+}
+
+/* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. A forkless save
+ * that runs stops when the states are no longer maintained: it gets the changes of the keys only with the multi-master rules. */
+static void mmKeptUpdate(void) {
+    int maintained = mmStatesMaintained(), own = !replicationFollowsPrimaryFrames();
     if (!maintained && !server.mm_kept) {
         if (mmListStateCount() == 0 && mmOpsKeyCount() == 0 && mmOpsGcMarkCount() == 0 &&
             replicationMMKeyClockCount(server.mvcc_key_clock) == 0)
             return;
         server.mm_kept = 1;
         mmSnapCancel("multi-master goes off");
+        if (own && !server.loading) {
+            mmMuteStart();
+            return;
+        }
         mmListKeptBegin();
-        mmOpsKeptBegin();
         server.mm_ops_tracking = 0;
-        if (server.primary_host == NULL) mvccAofRules(0);
+        if (own) mvccAofRules(0);
         return;
     }
+    if (server.mm_mute && !maintained && !own) {
+        server.mm_mute = 0;
+        mmMuteRefusedClear();
+        mmMuteKeysClear();
+        mmListKeptBegin();
+        server.mm_ops_tracking = 0;
+    }
     if (!maintained || !server.mm_kept) return;
-    mmListKeptResume();
     server.mm_kept = 0;
-    server.mm_ops_tracking = mmOpsKeyCount() != 0;
-    mmOpsKeptResume(own && !replicationFollowsPrimaryFrames());
-    if (server.primary_host == NULL && !server.loading) {
+    if (server.mm_mute) {
+        mmMuteStop();
+    } else {
+        mmListKeptResume();
+        server.mm_ops_tracking = mmOpsKeyCount() != 0;
+    }
+    if (own && !server.loading) {
         mvccAofRules(1);
         mmKeptCloseOld();
     }
 }
 
+/* The states of replicationMMLoadKept() are loaded in a process that runs already (DEBUG RELOAD, DEBUG LOADAOF): the load ended
+ * the off time, so it starts again. The writes from before the load still count as writes of it (mm_mute_seq), and the
+ * plain replicas get the state of each key when multi-master is on again. */
+void replicationMMLoadKeptAgain(void) {
+    unsigned long long seq = mm_mute_seq;
+    mmKeptUpdate();
+    if (server.mm_kept && !server.mm_mute) mmMuteStart();
+    mm_mute_seq = seq;
+    if (!server.mm_mute || server.repl_backlog == NULL || server.mvcc_key_clock == NULL) return;
+    dictIterator *di = dictGetIterator(server.mvcc_key_clock);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mmMuteNote(dictGetKey(de));
+    dictReleaseIterator(di);
+}
+
 /* The end of an AOF load: the AOF can end while multi-master was off. */
 void replicationMMKeptLoadDone(void) {
     mm_kept_aof = 0;
-    mmKeptUpdate(1);
+    mmLoadAsOnEnd();
+    mmKeptUpdate();
 }
 
 /* A key changed (val: its value now, NULL if it is gone) while server.mm_kept. A frame of a peer on a node without
- * multi-master, and a merge, maintain the states that they write. */
+ * multi-master, and a merge, maintain the states that they write. With server.mm_mute the write does it. */
 void replicationMMKeptKeyChanged(serverDb *db, robj *key, robj *val) {
-    if (server.rreplay_exec_depth > 0 || server.mm_merging > 0) return;
+    if (server.mm_mute || server.rreplay_exec_depth > 0 || server.mm_merging > 0) return;
     mmListKeptChanged(db, key, val);
     mmOpsKeptChanged(db, key);
 }
 
-void replicationMMKeptFlushed(int dbid, int lazy) {
+/* FLUSHALL, FLUSHDB or CLUSTER FLUSHSLOT of this node comes while multi-master is off: the AOF load removes the same states
+ * (replicationMMKeptFlushed()). Another way to empty the data (a reload) writes no such command, so it does not call this. */
+void replicationMMKeptFlushNote(int dbid, int slot) {
+    if (!server.mm_mute || server.loading) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("FLUSHSTATE", 10));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong(dbid));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong(slot));
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_AOF, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+}
+
+/* A flush of the database dbid (-1: all), or of one slot of it (slot -1: all), while server.mm_kept is no delete for the
+ * peers: an operator can empty a node and fill it again from them. So the state of each key that the flush removes goes, also
+ * its clocks. Call it before the keys go. The clocks of the keys that were deleted before stay. */
+void replicationMMKeptFlushed(int dbid, int slot, int lazy) {
+    for (int d = dbid < 0 ? 0 : dbid; d <= (dbid < 0 ? server.dbnum - 1 : dbid); d++) {
+        serverDb *db = server.db[d];
+        if (db == NULL || kvstoreSize(db->keys) == 0) continue;
+        kvstoreIterator *it = slot < 0 ? kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE) : NULL;
+        kvstoreHashtableIterator *slot_it = slot < 0 ? NULL : kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (it ? kvstoreIteratorNext(it, &next) : kvstoreHashtableIteratorNext(slot_it, &next)) {
+            robj keyobj;
+            initStaticStringObject(keyobj, objectGetKey(next));
+            sds mk = mvccComposeKey(d, &keyobj);
+            mvccRemoveKeyClock(mk);
+            mvccKeyElemsDelete(mk, lazy);
+            mvccPartialDrop(d, &keyobj);
+            sdsfree(mk);
+        }
+        if (it) kvstoreIteratorRelease(it);
+        if (slot_it) kvstoreReleaseHashtableIterator(slot_it);
+    }
+    if (slot >= 0) {
+        unsigned char slots[CLUSTER_SLOTS / 8] = {0};
+        slots[slot / 8] = 1 << (slot % 8);
+        mmListDropSlots(slots);
+        mmOpsDropSlots(slots, lazy);
+        return;
+    }
     mmListKeptFlushed(dbid, lazy);
     mmOpsKeptFlushed(dbid, lazy);
 }
 
 void replicationMMKeptSwapped(int id1, int id2) {
+    if (server.mm_mute) return;
     mmListKeptSwapped(id1, id2);
     mmOpsKeptFlushed(id1, 1);
     mmOpsKeptFlushed(id2, 1);
 }
 
-/* MULTIMASTER CLEARSTATE: free the states that this node keeps while multi-master is off. Its replicas and its AOF do the
- * same (MVCCSTATE LISTCLEAR ALL OPSCLEAR ALL). Until multi-master is on again, no list gets a state for data of unknown
- * origin (mmListKeptCleared()), so the memory does not grow again. */
+/* ---- The writes of a node while multi-master is off (server.mm_mute) ---- */
+
+static struct {
+    int active_replica;
+    int multi_master;
+} mm_mute_saved;
+
+/* The code of the states works only with multi-master on: turn it on for a part of a write that keeps the state of its keys,
+ * and never for the command itself. Meanwhile nothing goes to a peer or a replica (replicationMMMuteTarget()). */
+void replicationMMMuteBegin(void) {
+    if (server.mm_mute_depth++) return;
+    mm_mute_saved.active_replica = server.active_replica;
+    mm_mute_saved.multi_master = server.multi_master;
+    server.active_replica = server.multi_master = 1;
+}
+
+void replicationMMMuteEnd(void) {
+    if (--server.mm_mute_depth) return;
+    server.active_replica = mm_mute_saved.active_replica;
+    server.multi_master = mm_mute_saved.multi_master;
+}
+
+/* The state of this key changed: the plain replicas get it when multi-master is on again. Without a backlog there is none
+ * that can continue, and a new one gets the states with its RDB. */
+static void mmMuteNote(sds mk) {
+    if (server.repl_backlog) mvccMarkIn(&mm_mute_keys, mk);
+}
+
+void replicationMMMuteNoteKey(int dbid, robj *key) {
+    if (key) mmMuteNote(mvccLookupKey(dbid, key));
+}
+
+/* What alsoPropagate() sends in a part of replicationMMMuteBegin(): a write for the peers gets its clocks and goes only to
+ * the AOF. A delete of an expired key goes to the replicas as it is, as from upstream. A state for the replicas does not
+ * go out: they get it later. */
+int replicationMMMuteTarget(int dbid, robj **argv, int argc, int target) {
+    if (target & PROPAGATE_REPL) {
+        uint64_t ts = server.mm_op_ts ? server.mm_op_ts : mvccNextLocalClock();
+        mmListAlsoPropagated(ts);
+        server.mm_op_ts = 0;
+        server.mm_feed_ts = ts;
+        replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+        server.mm_feed_ts = 0;
+        return server.aof_state == AOF_OFF ? PROPAGATE_NONE : target & PROPAGATE_AOF;
+    }
+    if ((target & PROPAGATE_MM_LOCAL) && dbid >= 0) return (target & PROPAGATE_AOF) | PROPAGATE_REPL;
+    return target & PROPAGATE_AOF;
+}
+
+/* A write of this node goes out (alsoPropagate()): its keys get their clocks. Return 1 if the AOF got the effects of the
+ * write in place of the command (replicationMMDerivedPropagate()). */
+int replicationMMMuteWrite(int dbid, robj **argv, int argc, int target, int slot) {
+    if (server.loading || server.rreplay_exec_depth > 0) return 0;
+    replicationMMMuteBegin();
+    int effects = mmListNativePropagate(dbid, argv, argc, target, slot) || replicationMMDerivedPropagate(dbid, argv, argc, target, slot);
+    if (!effects) replicationMMMuteTarget(dbid, argv, argc, PROPAGATE_REPL);
+    replicationMMMuteEnd();
+    return effects;
+}
+
+/* replicationMMFullKeyArgv(), without the value if only the clocks of the write are necessary. */
+static robj **mmMuteFullKeyArgv(int dbid, robj *key, int *argc) {
+    if (!server.mm_mute_depth || server.aof_state != AOF_OFF) return replicationMMFullKeyArgv(dbid, key, argc);
+    int exists = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key)) != NULL;
+    robj **argv = mvccArgv(exists ? 5 : 2, exists ? "RESTORE" : "DEL", key);
+    *argc = exists ? 5 : 2;
+    if (!exists) return argv;
+    argv[2] = createStringObjectFromLongLong(0);
+    argv[3] = createStringObject("", 0);
+    argv[4] = createStringObject("REPLACE", 7);
+    return argv;
+}
+
+/* The TTL of a key removes it, before and after the delete (deleteExpiredKeyAndPropagateWithDictIndex()). */
+void replicationMMMuteExpired(int dbid, robj *key, long long when, int deleted) {
+    replicationMMMuteBegin();
+    if (deleted)
+        replicationMVCCKeyExpireDeleted(dbid, key, when);
+    else
+        replicationMVCCKeyExpired(dbid, key, when);
+    replicationMMMuteEnd();
+    replicationMMMuteNoteKey(dbid, key);
+}
+
+/* An eviction removes a key. */
+void replicationMMMuteRemoved(int dbid, robj *key, robj *val) {
+    replicationMMMuteBegin();
+    replicationMMKeyRemovedHere(dbid, key, val);
+    replicationMMMuteEnd();
+}
+
+static void mmMuteSwapNames(serverDb *db, dict **names) {
+    kvstoreIterator *it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
+    void *next;
+    while (kvstoreIteratorNext(it, &next)) mvccMarkIn(names, objectGetKey(next));
+    kvstoreIteratorRelease(it);
+}
+
+/* SWAPDB changed two databases: each of their keys is a write of the full key in both of them. */
+void replicationMMMuteSwapped(int id1, int id2) {
+    dict *names = NULL;
+    mmMuteSwapNames(server.db[id1], &names);
+    mmMuteSwapNames(server.db[id2], &names);
+    mmListKeptFlushed(id1, 1);
+    mmListKeptFlushed(id2, 1);
+    mmOpsKeptFlushed(id1, 1);
+    mmOpsKeptFlushed(id2, 1);
+    if (names == NULL) return;
+    dictIterator *di = dictGetIterator(names);
+    dictEntry *de;
+    replicationMMMuteBegin();
+    while ((de = dictNext(di)) != NULL) {
+        for (int i = 0; i < 2; i++) {
+            int dbid = i ? id2 : id1;
+            robj *key = createStringObject(dictGetKey(de), sdslen(dictGetKey(de)));
+            robj *argv[3] = {dbFind(server.db[dbid], objectGetVal(key)) ? shared.set : shared.del, key, key};
+            int argc = argv[0] == shared.set ? 3 : 2;
+            replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+            mmMuteNote(mvccLookupKey(dbid, key));
+            decrRefCount(key);
+        }
+    }
+    replicationMMMuteEnd();
+    dictReleaseIterator(di);
+    dictRelease(names);
+}
+
+/* The GC of the states while multi-master is off: only mvcc-tombstone-max-age and mvcc-tombstone-max-memory give the cutoff,
+ * because the peers get nothing now. */
+static void mmMuteGcCutoff(void) {
+    long long now = ustime();
+    uint64_t cutoff = 0;
+    if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
+        cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    uint64_t limit = mvccLimitCutoff(cutoff, now);
+    if (limit > cutoff) cutoff = limit;
+    if (cutoff == 0) {
+        mvccGcReset();
+        return;
+    }
+    mvcc_gc.active = 1;
+    mvcc_gc.tomb_cutoff = mvcc_gc.cutoff = mvcc_gc.age_cutoff = cutoff;
+    mvcc_gc.slot_cutoffs = NULL;
+    if (cutoff > mm_gc_high) mm_gc_high = cutoff;
+}
+
+/* The steps of replicationMVCCGcCron(), without the items for the replicas. */
+static void mmMuteGc(long long budget) {
+    replicationMMMuteBegin();
+    mmOpsFold(ustime() + budget);
+    if (!server.debug_mm_gc_pause) mvccEvictedTrim(0, ustime() + budget);
+    if (mvcc_gc.active && !server.debug_mm_gc_pause) {
+        if (server.mvcc_key_clock) mvccGcKeyClockStep(0, ustime() + budget);
+        if (mvccElemsTable()) mvccGcElemsStep(ustime() + budget);
+        if (mvccElemsTable() == NULL || mvcc_gc.elems_cursor == 0) mmOpsHoldsElemsEnd();
+        if (mvcc_partial) mvccPartialGc(mvcc_gc.cutoff, ustime() + budget);
+        mmListGc(mvcc_gc.cutoff, ustime() + budget);
+        mmOpsGc(mvccOpsCutoff(), mvcc_gc.cutoff, ustime() + budget);
+    }
+    replicationMMMuteEnd();
+}
+
+static void mmMuteKeysClear(void) {
+    if (mm_mute_keys) dictRelease(mm_mute_keys);
+    mm_mute_keys = NULL;
+    if (mm_mute_feed) {
+        mm_mute_feed = 0;
+        mmOpsMuteFed();
+    }
+}
+
+/* Return 1 while plain replicas wait for states (mmMuteStop()): the links of the peers wait, because a frame for a key
+ * without its state can give another value on a replica. */
+int replicationMMMuteFeeds(void) {
+    return mm_mute_feed;
+}
+
+/* Send the whole state of the keys to the plain replicas. */
+static void mmMuteFeed(sds *keys, int n) {
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    mvccStateRecord r = {0};
+    if (mm_mute_limits) mvccStateRecordAddLimits(&r);
+    mm_mute_limits = 0;
+    for (int i = 0; i < n; i++) {
+        mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcClock(server.mvcc_key_clock, keys[i]) : NULL;
+        mvccStateRecordAddKey(&r, keys[i], e ? e->clock : 0);
+        mvccStateRecordAddList(&r, keys[i], sdslen(keys[i]));
+        mvccStateRecordAddOps(&r, keys[i], sdslen(keys[i]));
+        mvccStateRecordAddOpsOrigins(&r, keys[i]);
+        dictDelete(mm_mute_keys, keys[i]);
+        sdsfree(keys[i]);
+    }
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    if (dictSize(mm_mute_keys) == 0) mmMuteKeysClear();
+}
+
+/* The keys that changed while multi-master was off and whose state the plain replicas do not have yet. */
+unsigned long replicationMMMuteKeyCount(void) {
+    return mm_mute_keys ? dictSize(mm_mute_keys) : 0;
+}
+
+void replicationMMMuteFeedKey(int dbid, robj *key) {
+    if (!mm_mute_feed) return;
+    sds mk = mvccLookupKey(dbid, key);
+    if (dictFind(mm_mute_keys, mk) == NULL) return;
+    mk = sdsdup(mk);
+    mmMuteFeed(&mk, 1);
+}
+
+static void mmMuteFeedScan(void *privdata, void *entry) {
+    listAddNodeTail(privdata, sdsdup(dictGetKey((dictEntry *)entry)));
+}
+
+#define MM_MUTE_FEED_KEYS 16
+
+/* Send the states that wait, at least min_keys and then until the monotonic time deadline_us (UINT64_MAX: all). */
+void replicationMMMuteFeedUntil(uint64_t deadline_us, int min_keys) {
+    static unsigned long cursor = 0;
+    int done = 0;
+    list *found = listCreate();
+    listSetFreeMethod(found, sdsfreeVoid);
+    while (mm_mute_feed && (done < min_keys || getMonotonicUs() < deadline_us)) {
+        while (listLength(found) < MM_MUTE_FEED_KEYS) {
+            cursor = hashtableScan(mm_mute_keys, cursor, mmMuteFeedScan, found);
+            if (cursor == 0) break;
+        }
+        sds keys[MM_MUTE_FEED_KEYS];
+        int n = 0;
+        while (n < MM_MUTE_FEED_KEYS && listLength(found)) {
+            listNode *ln = listFirst(found);
+            if (dictFind(mm_mute_keys, listNodeValue(ln))) keys[n++] = sdsdup(listNodeValue(ln));
+            listDelNode(found, ln);
+        }
+        if (n) mmMuteFeed(keys, n);
+        done += n;
+    }
+    listRelease(found);
+}
+
+/* Remove all key clocks and element clocks. The clocks of the flushes stay. */
+static void mmClocksClear(int lazy) {
+    if (server.mvcc_key_clock == NULL) return;
+    mmSnapCancel("the clocks are cleared");
+    if (!lazy || !mvccStateTablesFree()) {
+        mvccKcEmpty(server.mvcc_key_clock);
+        mvccElemsEmptyTable();
+    }
+    mvccPartialClear();
+    mvccDigestRecompute();
+}
+
+/* MULTIMASTER CLEARSTATE: free the states and the clocks that this node keeps while multi-master is off. Its replicas and its
+ * AOF do the same (MVCCSTATE LISTCLEAR ALL OPSCLEAR ALL KEYCLEAR ALL). Until multi-master is on again, no write gets a clock
+ * and no list gets a state (mmListKeptCleared()), so the memory does not grow again. In a later merge, a value of a peer with
+ * a clock then wins against the value of this node. */
 static void mmClearStateCommand(client *c) {
     if (server.active_replica && server.multi_master_config) {
         addReplyError(c, "MULTIMASTER CLEARSTATE is valid only while multi-master is off. This node needs its states.");
         return;
     }
-    if (server.primary_host) {
+    if (replicationFollowsPrimaryFrames()) {
         addReplyError(c, "MULTIMASTER CLEARSTATE is not valid on a replica. Run it on the primary, and its replicas do the same.");
         return;
     }
     unsigned long lists = mmListStateCount(), logs = mmOpsKeyCount(), marks = mmOpsGcMarkCount();
+    server.mm_mute = 0;
+    mmMuteRefusedClear();
+    mmMuteAof(0);
+    mmMuteKeysClear();
     mmListClear(server.lazyfree_lazy_server_del);
+    mmListKeptBegin();
     mmListKeptCleared(1);
     mmOpsClear(server.lazyfree_lazy_server_del);
     if (mm_marks_merged.wait) dictRelease(mm_marks_merged.wait);
     mm_marks_merged.wait = NULL;
-    robj *argv[5] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3),
-                     createStringObject("OPSCLEAR", 8), createStringObject("ALL", 3)};
-    alsoPropagate(-1, argv, 5, PROPAGATE_AOF | PROPAGATE_REPL, -1);
-    for (int i = 0; i < 5; i++) decrRefCount(argv[i]);
+    mmClocksClear(server.lazyfree_lazy_server_del);
+    server.mm_ops_tracking = 0;
+    mvccGcReset();
+    mvccAofRules(0);
+    robj *argv[7] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3),
+                     createStringObject("OPSCLEAR", 8), createStringObject("ALL", 3), createStringObject("KEYCLEAR", 8), createStringObject("ALL", 3)};
+    alsoPropagate(-1, argv, 7, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    for (int i = 0; i < 7; i++) decrRefCount(argv[i]);
     serverLog(LL_NOTICE, "MULTIMASTER CLEARSTATE: the kept states of %lu lists, %lu logs of partial writes and %lu GC marks go.", lists, logs, marks);
     addReply(c, shared.ok);
 }
@@ -53232,7 +53846,7 @@ void replicationMMUpdateActive(void) {
     replicationMMUpdateContentTracking();
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
-    mmKeptUpdate(1);
+    mmKeptUpdate();
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config;
     if (server.cluster_enabled)
@@ -55022,6 +55636,14 @@ int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync) {
 #define PSYNC_NOT_SUPPORTED 4
 #define PSYNC_TRY_LATER 5
 #define PSYNC_FULLRESYNC_DUAL_CHANNEL 6
+
+static void mmPrimaryAttemptFailed(const char *what, const char *error);
+static int mmPrimaryStepLevel(void);
+
+/* The last PSYNC got the refusal of a primary with multi-master off (mmMutePeerRefused()): the handshake before the next PSYNC
+ * does not show that the primary accepts this node. */
+static int mm_primary_off = 0;
+
 int replicaSendPsyncCommand(connection *conn) {
     char *psync_replid;
     char psync_offset[32];
@@ -55047,7 +55669,7 @@ int replicaSendPsyncCommand(connection *conn) {
     } else if (server.cached_primary) {
         psync_replid = server.cached_primary->repl_data->replid;
         snprintf(psync_offset, sizeof(psync_offset), "%lld", server.cached_primary->repl_data->reploff + 1);
-        serverLog(LL_NOTICE, "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
+        serverLog(mmPrimaryStepLevel(), "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
         mm_switch = replicationMMSwitchProgress();
         if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover(server.primary_host, server.primary_port, MM_COVER_HELD_MAX);
         mm_psync_dlost_seq = mm_dlost_seq;
@@ -55249,6 +55871,12 @@ int replicaProcessPsyncReply(connection *conn) {
      * of falling back to the legacy SYNC command, because a SYNC full resync
      * does not carry the +FULLRESYNC offset baseline, which would leave the
      * replica in pre_psync mode (no ACKs, breaking WAIT / psync / failover). */
+    if (server.multi_master && !strncmp(reply, "-NOMASTERLINK Multi-master is off", 33)) {
+        mm_primary_off = 1;
+        mmPrimaryAttemptFailed("The primary refuses this node, its multi-master is off", reply + 1);
+        sdsfree(reply);
+        return PSYNC_TRY_LATER;
+    }
     if (!strncmp(reply, "-NOMASTERLINK", 13) || !strncmp(reply, "-LOADING", 8) || !strncmp(reply, "-BUSY", 5)) {
         serverLog(LL_NOTICE,
                   "Primary is currently unable to PSYNC "
@@ -55412,7 +56040,7 @@ static void mmPrimaryAttemptFailed(const char *what, const char *error) {
 
 /* The primary accepted the handshake. */
 static void mmPrimaryAttemptAccepted(void) {
-    if (!server.multi_master) return;
+    if (!server.multi_master || mm_primary_off) return;
     mmRetryLog *r = mmPrimaryRetry();
     if (r->error)
         serverLog(LL_NOTICE, "PRIMARY %s:%d accepts this node again.", server.primary_host ? server.primary_host : "?", server.primary_port);
@@ -56039,7 +56667,7 @@ int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
         return C_ERR;
     }
     if (err[0] == '-') {
-        serverLog(LL_NOTICE,
+        serverLog(mmPrimaryStepLevel(),
                   "(Non critical) Primary does not understand "
                   "REPLCONF uuid or mm-echo-skip: %s",
                   err);
@@ -56344,6 +56972,10 @@ void syncWithPrimary(connection *conn) {
     if (psync_result == PSYNC_TRY_LATER) {
         syncWithPrimaryHandleError(&conn);
         return;
+    }
+    if (mm_primary_off) {
+        mm_primary_off = 0;
+        mmPrimaryAttemptAccepted();
     }
 
     /* Note: if PSYNC does not return WAIT_REPLY, it will take care of
