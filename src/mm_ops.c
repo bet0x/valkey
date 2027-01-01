@@ -127,7 +127,7 @@ typedef struct mmoEntry {
     uint8_t flags;
     uint8_t additive : 1;
     uint8_t late : 2;   /* In a merge: MMO_LATE_* (mmOpsMergeLate()). */
-    uint8_t shared : 1; /* In a merge: the logs of both nodes have the entry (mmOpsMergeShared()). */
+    uint8_t shared : 1; /* In a merge: the logs of both nodes have the entry (mmOpsMergeElemWritesNew()). */
     uint8_t cmd;
     uint32_t charge : 31;
     uint32_t peer_had : 1; /* mmOpsMergePeerHad() */
@@ -7018,13 +7018,22 @@ uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb) {
     return en->ts;
 }
 
-/* Return 1 if the logs of both nodes of the current merge have a partial write of the element elem of the key mk. */
-int mmOpsMergeShared(sds mk, sds elem) {
+/* Return 1 if the log of this node (local) or of the peer of the current merge has partial writes of the element elem of the
+ * key mk, and the base value of the element on the other node has none of them: each one is in both logs, or it is proved that
+ * the other node never had it (replicationMMOpNeverHad()). The GC of the other node can have removed a write from its log:
+ * the write is then in the base value, and the sum of the base value and the log would have it two times. */
+int mmOpsMergeElemWritesNew(sds mk, sds elem, int local) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
     mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL;
-    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev)
-        if (en->shared) return 1;
-    return 0;
+    int found = 0;
+    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev) {
+        if (!en->shared) {
+            if (((en->flags & MMO_LOCAL_KEPT) != 0) != (local != 0)) continue;
+            if (replicationMMOpNeverHad(mk, !local, en->ts, en->tb) <= 0) return 0;
+        }
+        found = 1;
+    }
+    return found;
 }
 
 /* As mmOpsMergeNewestWrite(), for the oldest kept entry. */

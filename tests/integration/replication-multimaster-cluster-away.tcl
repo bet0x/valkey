@@ -1442,7 +1442,8 @@ mm_start_cluster_chain {{3 0} {1 0} {2 0} {1 0}} {{0 1} {0 2} {1 2} {1 3}} {tags
 
 # One cluster removes a field, a member or a key. The other one has a newer partial write of it, and its frame comes before the
 # merge: the log of both nodes has the write. The element or the key then keeps its old value with the write on both
-# nodes, as with a frame that was lost. The same if the cluster that removed it does the partial write (the names with w).
+# nodes, as with a frame that was lost. The same if the cluster that removed it does the partial write (the names with w). In
+# the names with l, it does the write after the other node started to save its RDB: that RDB has the old value without the write.
 mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
     test "MM cluster away: a partial write of a removed element gives the same value if its frame comes before the merge" {
         foreach i {0 1} {
@@ -1455,7 +1456,7 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the merges of the first contact do not end"
         }
-        foreach w {{} w} {
+        foreach w {{} w l} {
             R 0 HSET h$w f 1 keep 1
             R 0 ZADD z$w 1 f 1 keep
             R 0 SET c$w 1
@@ -1465,7 +1466,7 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         mmca_wait_claimed 0 1
         mmca_wait_clocks_gone 1
         mmca_cut 0 1
-        foreach w {{} w} {
+        foreach w {{} w l} {
             R 0 HDEL h$w f
             R 0 ZREM z$w f
             R 0 DEL c$w
@@ -1480,10 +1481,16 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
             R $i ZINCRBY z$w 5 f
             R $i INCRBY c$w 5
         }
+        R 1 CONFIG SET rdb-key-save-delay 200000
         mmca_heal 0 1
+        wait_for_condition 200 50 {[s -1 rdb_bgsave_in_progress] == 1} else {fail "node 1 does not save its RDB for node 0"}
+        R 0 HINCRBY hl f 5
+        R 0 ZINCRBY zl 5 f
+        R 0 INCRBY cl 5
+        R 1 CONFIG SET rdb-key-save-delay 0
         mmca_converged 0 1
         foreach i {0 1} {
-            foreach w {{} w} {
+            foreach w {{} w l} {
                 assert_equal [list $i $w 6 6 6] [list $i $w [R $i HGET h$w f] [R $i ZSCORE z$w f] [R $i GET c$w]]
             }
             assert_equal 0 [R $i EXISTS gone]
