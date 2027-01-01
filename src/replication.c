@@ -268,6 +268,10 @@ static sds mm_aof_mark_key = NULL;      /* The key of the last GC mark of the AO
 static uint64_t mm_aof_ops_gone = 0;    /* mvcc_ages.ops_gone of the last MVCCSTATE OPSGONE item in the AOF. */
 static int mm_unshown_known = 0;        /* The load has it: AUX mm-away-unshown or MVCCSTATE UNSHOWN. */
 static int mm_ops_gone_known = 0;       /* The load has it: AUX mm-away-ages or MVCCSTATE OPSGONE. */
+static uint64_t mm_aof_list_gone = 0;   /* mmListSetsGone() of the last MVCCSTATE LISTGONE item in the AOF. */
+static int mm_aof_list_told = 0;        /* This process wrote such an item to the INCR file of now. */
+static int mm_list_gone_needed = 0;     /* The AOF load had a LIST or LISTBASE item. */
+static int mm_list_gone_known = 0;      /* The AOF load had a LISTGONE item. */
 
 #define MM_DCOVER_EPOCH_LEN (CONFIG_RUN_ID_SIZE + 24)
 #define MM_DATA_CLOCK_MS 10         /* Shortest time between two REPLCONF mm-data-clock on a link. */
@@ -5706,14 +5710,16 @@ static void mmFrameClockLoadRdb(const rdbSaveInfo *rsi) {
 
 /* After a load of the data (at startup, DEBUG LOADAOF): if the loaded data does not have its frame clock (an RDB, an
  * AOF base or an AOF of a version before the field), the own writes in the data can have each clock up to the clock of
- * the data. The same applies to the partial writes without a GC mark (replicationMMOpMarkGone()). The frame clock goes
- * to it, and so does the data-from clock of each link (each own frame up to it is lost
- * for the links). */
+ * the data. The same applies to the partial writes without a GC mark (replicationMMOpMarkGone()), and to the LSET clocks
+ * that the GC removed, if the AOF has list states but no LISTGONE item (mmListSetsGone()). The frame clock goes to it, and
+ * so does the data-from clock of each link (each own frame up to it is lost for the links). */
 void replicationMMFrameClockFloor(void) {
     int unknown = mm_frame_clock_needed && !mm_frame_clock_known;
     if (mm_frame_clock_needed && !mm_ops_gone_known) replicationMMOpsGoneRaise(server.mvcc_clock);
     if (mm_frame_clock_needed && !mm_unshown_known) mmUnshownRaise(server.mvcc_clock);
+    if (mm_list_gone_needed && !mm_list_gone_known) mmListSetsGoneRaise(server.mvcc_clock);
     mm_frame_clock_needed = mm_frame_clock_known = mm_ops_gone_known = mm_unshown_known = 0;
+    mm_list_gone_needed = mm_list_gone_known = 0;
     if (!unknown || !server.active_replica || !server.multi_master || server.mvcc_clock <= server.mm_frame_clock) return;
     server.mm_frame_clock = mm_dcover.own_old = server.mvcc_clock;
     serverLog(LL_NOTICE, "Multi-master: the loaded data has no frame clock (a save of an older version): the frame clock goes to the clock of the data, %llu.",
@@ -22604,7 +22610,7 @@ static dictType mvccNameSetDictType = {
  *     its log up to ts
  *   OPSORIGINS <mvcc-key> <origins>: the GC mark of a key with its origins (mmOpsGcMarkOriginsPack()), empty is no mark. It
  *     replaces the mark (only from the primary)
- *   LISTGONE <ts>: mmListSetsGone() of the primary
+ *   LISTGONE <ts>: mmListSetsGone() of the node (from the primary or in the AOF)
  *   OPSGONE <ts>: the newest partial write whose GC mark is gone (replicationMMOpMarkGone())
  *   UNSHOWN <ts>: the clock unshown of mm_unclocked, in the AOF and in a record of merged keys
  *   MERGED <db> <key> <ttl> <payload>: the value of a key after a merge of the primary, before the items of its state (to
@@ -23154,6 +23160,25 @@ static void mvccStateRecordWrite(mvccStateRecord *r, int queued) {
     mvccStateRecordReset(r);
 }
 
+/* Add mmListSetsGone() (LISTGONE item). */
+static void mvccStateRecordAddListGone(mvccStateRecord *r) {
+    if (r->argc == 0) mvccStateRecordAddClock(r);
+    mvccStateRecordAdd(r, createStringObject("LISTGONE", 8));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mmListSetsGone()));
+}
+
+/* Write mmListSetsGone() to the AOF if it changed, or if this INCR file does not have it yet: a LIST item does not tell
+ * which LSET clocks the GC removed. It is a record of its own, because an older version stops at the item. */
+static void mvccAofWriteListGone(int queued) {
+    if (!server.mm_list_tracking || (mm_aof_list_told && mmListSetsGone() <= mm_aof_list_gone)) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAddListGone(&r);
+    mvccStateRecordWrite(&r, queued);
+    zfree(r.argv);
+    mm_aof_list_gone = mmListSetsGone();
+    mm_aof_list_told = 1;
+}
+
 /* Write the state of each marked key to the AOF, MVCC_STATE_KEYS_PER_RECORD keys in each record. A list key also gets
  * its base clock, before the KEY item: a write of the full key in the AOF waits for it at load time, and a KEY item
  * gives the key clock to a list key that still waits (mmListResolveKey()). A list that this node removed without a
@@ -23161,6 +23186,7 @@ static void mvccStateRecordWrite(mvccStateRecord *r, int queued) {
  * that has no such state yet. */
 static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
+    mvccAofWriteListGone(queued);
     if (mmOpsGcFloor() != mm_aof_ops_floor) {
         if (r->argc == 0) mvccStateRecordAddClock(r);
         mvccStateRecordAddOpsFloor(r);
@@ -23214,13 +23240,14 @@ static void mvccStateRecordAddLimits(mvccStateRecord *r);
 static void mmAofSeenFeed(void);
 
 /* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF, then the
- * frame clock, the clock of OPSGONE and the clock of UNSHOWN if they changed. The own writes in the AOF after its base raise the
+ * frame clock, and the clocks of OPSGONE, LISTGONE and UNSHOWN if they changed. The own writes in the AOF after its base raise the
  * frame clock at the load (an AOF that a crash cut has no mark of a clean shutdown with the frame clock). */
 static void mmAofFeedState(void) {
     int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
     int gone = mvccAofTracking() && mvcc_ages.ops_gone > mm_aof_ops_gone;
     int unshown = mvccAofTracking() && mm_unclocked.changed;
     mvccAofWriteMarks();
+    if (mvccAofTracking()) mvccAofWriteListGone(0);
     if (!frame && !gone && !unshown && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
     if (server.aof_state == AOF_OFF) {
         dictEmpty(mvcc_aof_dirty, NULL);
@@ -23983,10 +24010,7 @@ static void mvccStateRecordAddLimits(mvccStateRecord *r) {
     mvccStateRecordAddOpsFloor(r);
     mvccStateRecordAddOpsGone(r);
     mvccStateRecordAddEvictFloor(r, NULL);
-    if (mmListSetsGone()) {
-        mvccStateRecordAdd(r, createStringObject("LISTGONE", 8));
-        mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mmListSetsGone()));
-    }
+    if (mmListSetsGone()) mvccStateRecordAddListGone(r);
     if (mvcc_removed_clock) {
         sds none = sdsempty();
         mvccStateRecordAddPartial(r, none, mvcc_removed_clock);
@@ -24296,7 +24320,7 @@ static int mvccStateClock(robj *o, uint64_t *ts, int zero_ok) {
  * atomic slot migration, and from the primary link. The state that a slot import sets also goes into the AOF of this
  * node (marked keys, FLUSH and DROP records).
  * LIST and LISTBASE: the node that wrote the state can have removed the clock of an LSET, and the item does not tell it
- * (mmListSetsGone()).
+ * (mmListSetsGone()). In an AOF the LISTGONE item tells it (replicationMMFrameClockFloor()).
  * ELEMREM <db> <command> <key> ...: a command that removes elements of a key (mmAwayFeed()), the last item of its record.
  * The AOF gets the command itself. An AOF of an older version also has the item after the command, and the load ignores it.
  * MERGED and REPLID: the keys that a merge of the primary changed (mvccStateRecordAddMerged(), mmMergedSend()). A plain
@@ -24357,7 +24381,10 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "LIST") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) && sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]);
-            if (sdslen(enc) && !merged) mmListSetsGoneRaise(server.mvcc_clock);
+            if (c->id == CLIENT_ID_AOF)
+                mm_list_gone_needed = 1;
+            else if (sdslen(enc) && !merged)
+                mmListSetsGoneRaise(server.mvcc_clock);
             if (sdslen(enc) == 0)
                 mmListDropState(mk, sdslen(mk));
             else if (mmListLoadItem(mk, sdslen(mk), enc, sdslen(enc)) != C_OK)
@@ -24367,7 +24394,10 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "LISTBASE") && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 1) && sdsEncodedObject(c->argv[j + 3])) {
             sds mk = objectGetVal(c->argv[j + 1]);
-            mmListSetsGoneRaise(server.mvcc_clock);
+            if (c->id == CLIENT_ID_AOF)
+                mm_list_gone_needed = 1;
+            else
+                mmListSetsGoneRaise(server.mvcc_clock);
             mmListApplyBase(mk, sdslen(mk), clk, objectGetVal(c->argv[j + 3]));
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
@@ -24479,8 +24509,9 @@ void mvccstateCommand(client *c) {
             mmOpsSetGcMarkOrigins(mk, sdslen(mk), o, n);
             if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_marks, mk);
             j += 3;
-        } else if (c->flag.primary && !strcasecmp(item, "LISTGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
+        } else if ((c->flag.primary || c->id == CLIENT_ID_AOF) && !strcasecmp(item, "LISTGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
             mmListSetsGoneRaise(clk);
+            if (c->id == CLIENT_ID_AOF) mm_list_gone_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
@@ -24794,6 +24825,10 @@ int replicationMMRewriteAof(rio *aof) {
     }
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccListRio lr = {aof, NULL, &r};
+    if (ret == C_OK && server.mm_list_tracking) {
+        mvccStateRecordAddListGone(&r);
+        if (mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    }
     if (ret == C_OK) ret = mmListForEach(mvccListRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsForEach(mvccOpsRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
@@ -40334,8 +40369,10 @@ long long replicationMMMergeNotInAofSec(void) {
 }
 
 /* An AOF rewrite started, with a new INCR file. The next data cover record goes to that file also if the data covers
- * did not change (mmAofDataCoverRecord()): a base without the RDB preamble has no AUX field mm-data-cover. */
+ * did not change (mmAofDataCoverRecord()): a base without the RDB preamble has no AUX field mm-data-cover. The same
+ * for the LISTGONE item (mvccAofWriteListGone()). */
 void replicationMMAofRewriteStarted(void) {
+    mm_aof_list_told = 0;
     if (mm_merge_aof_wait == 1) mm_merge_aof_wait = 2;
     mmAofDataCoverRecordAgain();
 }
@@ -47995,6 +48032,7 @@ void replicationMMLoadDropState(int aof) {
     mm_gc_high = 0;
     server.mm_frame_clock = mm_dcover.own_old = 0;
     mm_frame_clock_needed = mm_frame_clock_known = mm_ops_gone_known = 0;
+    mm_list_gone_needed = mm_list_gone_known = 0;
     mm_unshown_known = 0;
     memset(&mm_unclocked, 0, sizeof(mm_unclocked));
     mvcc_ages.ops_gone = 0;

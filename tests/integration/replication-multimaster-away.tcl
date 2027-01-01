@@ -725,12 +725,11 @@ proc mma_state_bytes {n} {
 
 # The GC of the node that was away also passes its own writes of the outage. The keys incr:only and incr:zonly have only
 # partial writes in the outage, and the GC removed their element entries before it, as all nodes had them. Keys incr:
-# a partial write (HINCRBY, ZINCRBY, INCR) has no clock of its element or key, and it must not get lost. A list state from
-# an AOF does not tell the LSET clocks that are gone, so a list is not in the case with an AOF.
+# a partial write (HINCRBY, ZINCRBY, INCR) has no clock of its element or key, and it must not get lost.
 if {[mm_net_supported]} {
 foreach {conflict how restart types} {
     lww max-age no {hash set zset stream list pathhash}
-    lww max-memory aof {hash set zset stream pathhash}
+    lww max-memory aof {hash set zset stream list pathhash}
     lww max-age rdb {hash set zset stream list pathhash}
     add-wins max-age no set
 } {

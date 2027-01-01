@@ -1566,7 +1566,7 @@ In doubt, the key stays on all nodes:
   The records use at most half of `mvcc-tombstone-max-memory`, or 64 MB if it is 0. Above that, keys get no record, and their old elements stay
   (`mvcc_element_records_refused`). The same is true while the node is above `mvcc-tombstone-max-memory` and the writes
   are faster than the GC for more than 3 seconds. Both nodes need a version with these records.
-  For a list, only elements that an `LSET` can have changed stay. On a node that started from an AOF without an RDB part,
+  For a list, only elements that an `LSET` can have changed stay. On a node that started from an AOF of an older version,
   all old elements of such a list stay. Consumer groups of a deleted stream that got a new entry stay too.
 - A partial write (`INCR`, `APPEND`, `HINCRBY`, `ZINCRBY`) that only the returning node has: the key or the element stays,
   with its full value. The other elements of the key can go. If the peer deleted all of the key, the value has also the part
