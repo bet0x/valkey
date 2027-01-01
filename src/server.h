@@ -2926,7 +2926,7 @@ struct valkeyServer {
     int mm_unit_work;                                            /* A multi-master step waits for the end of the execution unit (mmEpochSettle(), mmListUnitEnd(), replicationMMModuleRemovesEnd()). */
     int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
-    dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
+    dict *mvcc_elems_table;                                      /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
     unsigned long long mm_stream_group_clocks;                   /* Clocks of XGROUP CREATE that this node keeps (mvccStreamGroupChanged()). */
     unsigned long long mm_stream_last_ids;                       /* Writes in the last-ID registers of the streams (mvccStreamLastAdd()). */
@@ -4553,6 +4553,7 @@ int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
 unsigned long long mvccGcElemsKeyResumes(void);
+unsigned long mvccElemsCount(void);
 unsigned long long mvccKeyElemsLazyFrees(void);
 unsigned long long mvccGcElemsRemoved(void);
 unsigned long mvccGcElemsBigKeys(void);

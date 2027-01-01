@@ -381,13 +381,13 @@ static void mmSnapEmitField(int t, const_sds mk, sds out) {
 static mmSnapEncoder *mmSnapEncoderOf(int t, dictEntry *de) {
     if (t == MM_SNAP_OPS) return mmOpsSnapEncoder(dictGetVal(de));
     if (t == MM_SNAP_LISTS) return mmListSnapEncoder(dictGetVal(de));
-    return replicationMMElemsSnapEncoder(dictGetKey(de), dictGetVal(de));
+    return replicationMMElemsSnapEncoder(de);
 }
 
 static size_t mmSnapWeight(int t, dictEntry *de) {
     if (t == MM_SNAP_OPS) return mmOpsSnapWeight(dictGetVal(de));
     if (t == MM_SNAP_LISTS) return mmListSnapWeight(dictGetVal(de));
-    return t == MM_SNAP_ELEMS ? replicationMMElemsSnapWeight(dictGetVal(de)) : 0;
+    return t == MM_SNAP_ELEMS ? replicationMMElemsSnapWeight(de) : 0;
 }
 
 /* Add the entry de of a table with small entries to the batch *buf, and the origins of a mark to *origins. */
@@ -482,9 +482,8 @@ static void mmSnapJobEnd(listNode *ln) {
 }
 
 /* The entry of the key mk in the table t, or NULL. */
-static void *mmSnapStateOf(int t, sds mk) {
-    dictEntry *de = snap.tables[t] ? dictFind(snap.tables[t], mk) : NULL;
-    return de ? dictGetVal(de) : NULL;
+static dictEntry *mmSnapEntryOf(int t, sds mk) {
+    return snap.tables[t] ? dictFind(snap.tables[t], mk) : NULL;
 }
 
 /* Decide if the RDB has the key mk. The key is not in the set "done", so its states are those of T0. With steps, return
@@ -584,7 +583,8 @@ static void mmSnapTakeKey(sds mk, int steps) {
         dictSetUnsignedIntegerVal(dictFind(snap.done, key), decision);
         if (decision == MM_SNAP_NOT_DECIDED) {
             mmSnapJob *job = zmalloc(sizeof(*job));
-            mmSnapEncoder *enc = replicationMMRdbFilterDecider(snap.rdb_filter, mmSnapStateOf(MM_SNAP_ELEMS, mk), mmSnapStateOf(MM_SNAP_OPS, mk));
+            dictEntry *log = mmSnapEntryOf(MM_SNAP_OPS, mk);
+            mmSnapEncoder *enc = replicationMMRdbFilterDecider(snap.rdb_filter, mmSnapEntryOf(MM_SNAP_ELEMS, mk), log ? dictGetVal(log) : NULL);
             *job = (mmSnapJob){MM_SNAP_DECIDE, sdsdup(mk), enc, 0, unsaved};
             listAddNodeTail(snap.jobs, job);
         } else {
@@ -866,7 +866,7 @@ void mmSnapStart(bgIterator *it, mmSnapOwner owner) {
     snap.tables[MM_SNAP_MARKS] = mmOpsSnapTable(MM_SNAP_MARKS);
     snap.tables[MM_SNAP_LISTS] = mmListSnapTable();
     snap.tables[MM_SNAP_CLOCKS] = server.mvcc_key_clock;
-    snap.tables[MM_SNAP_ELEMS] = server.mvcc_key_elems;
+    snap.tables[MM_SNAP_ELEMS] = mvccElemsTable();
     snap.tables[MM_SNAP_PARTIAL] = replicationMMPartialTable();
     snap.jobs = listCreate();
     snap.done = dictCreate(&mmSnapKeySetType);

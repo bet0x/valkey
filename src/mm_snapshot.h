@@ -73,11 +73,12 @@ void mmSnapDebugCommand(struct client *c);
 
 /* The tables and the encoders of the modules that own them. */
 dict *replicationMMPartialTable(void);
+dict *mvccElemsTable(void);
 sds replicationMMLookupKeySwap(sds buf);
 uint64_t replicationMMKeyClockSnapTerm(dictEntry *de);
 void replicationMMKeyClockSnapAppend(sds *buf, dictEntry *de);
-size_t replicationMMElemsSnapWeight(void *elems);
-mmSnapEncoder *replicationMMElemsSnapEncoder(sds mk, void *elems);
+size_t replicationMMElemsSnapWeight(const dictEntry *de);
+mmSnapEncoder *replicationMMElemsSnapEncoder(const dictEntry *de);
 dict *mmListSnapTable(void);
 uint64_t mmListSnapTerm(void *state);
 size_t mmListSnapWeight(void *state);
@@ -92,7 +93,7 @@ struct mmRdbFilter;
 struct mmRdbFilter *replicationMMRdbFilterTake(void);
 void replicationMMRdbFilterFree(struct mmRdbFilter *f);
 int replicationMMRdbFilterDecideKey(const struct mmRdbFilter *f, sds mvcc_key, int steps);
-mmSnapEncoder *replicationMMRdbFilterDecider(const struct mmRdbFilter *f, void *elems, void *log);
+mmSnapEncoder *replicationMMRdbFilterDecider(const struct mmRdbFilter *f, const dictEntry *elems, void *log);
 void replicationMMRdbFilterCount(struct mmRdbFilter *f, int keep);
 int replicationMMRdbFilterSaveAuxOf(const struct mmRdbFilter *f, rio *rdb);
 
