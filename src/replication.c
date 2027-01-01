@@ -1177,6 +1177,37 @@ static int loadConfiguredUpstreamsState(void) {
  * other shards (008 C15 point 9). They are not in server.upstream_runtime: they are not links to peer nodes. */
 static list *mm_writer_moved_links = NULL;
 
+/* The time between two log lines for attempts to connect that fail for the same reason, in ms. */
+#define MM_RETRY_LOG_MS 60000
+
+/* An attempt to connect failed with error: write the line text. A link tries again each second, so the next attempts that
+ * fail with the same error write one line each MM_RETRY_LOG_MS, with the number of the attempts that are not in the log.
+ * The level of the other lines is verbose. */
+static void mmRetryLogFailed(mmRetryLog *r, const char *error, const char *text) {
+    long long now = (long long)(getMonotonicUs() / 1000);
+    if (r->error && !strcmp(r->error, error) && now - r->logged_ms < MM_RETRY_LOG_MS) {
+        r->more++;
+        serverLog(LL_VERBOSE, "%s", text);
+        return;
+    }
+    if (r->more)
+        serverLog(LL_WARNING, "%s (%llu more attempts failed after the last line)", text, r->more);
+    else
+        serverLog(LL_WARNING, "%s", text);
+    sds last = r->error;
+    r->error = sdsnew(error);
+    sdsfree(last);
+    r->logged_ms = now;
+    r->more = 0;
+}
+
+/* An attempt succeeded: the next failed attempt writes its line. */
+static void mmRetryLogReset(mmRetryLog *r) {
+    sdsfree(r->error);
+    r->error = NULL;
+    r->more = 0;
+}
+
 static valkeyUpstreamRuntime *findUpstreamRuntimeByLinkClient(const client *link_client) {
     if (link_client == NULL) return NULL;
     list *lists[2] = {server.upstream_runtime, mm_writer_moved_links};
@@ -2576,6 +2607,9 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     sdsfree(runtime->mm_flow_peer);
     sdsfree(runtime->mm_prev_origin_id);
     sdsfree(runtime->mm_node_id);
+    sdsfree(runtime->ask_line);
+    mmRetryLogReset(&runtime->link_retry);
+    mmRetryLogReset(&runtime->sync_retry);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
         runtime->replay_pending_frames = NULL;
@@ -3087,15 +3121,24 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         upstreamRuntimeOwnFramesLost(runtime);
         upstreamRuntimeAppliedReset(runtime);
     }
-    serverLog(first_contact ? LL_NOTICE : LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): %s%s.",
-              runtime->host ? runtime->host : "?", runtime->port, request, host, port,
-              first_contact   ? "it is a new upstream and does not have the writes of this node from before the link"
-              : restart_merge ? "its new process can lack frames of this node that it acknowledged"
-              : push          ? "it can lack the writes that a merge brought to this node (merge push)"
-                              : "it can miss frames of this node",
-              !session               ? ""
-              : runtime->links_to_us ? " (a merge session: the upstream keeps its primary)"
-                                     : " (a one-way link: the upstream does not have this node as upstream)");
+    sds line = sdscatprintf(sdsempty(), "Asked upstream %s:%d to merge from this node (%s %s %d): %s%s.",
+                            runtime->host ? runtime->host : "?", runtime->port, request, host, port,
+                            first_contact   ? "it is a new upstream and does not have the writes of this node from before the link"
+                            : restart_merge ? "its new process can lack frames of this node that it acknowledged"
+                            : push          ? "it can lack the writes that a merge brought to this node (merge push)"
+                                            : "it can miss frames of this node",
+                            !session               ? ""
+                            : runtime->links_to_us ? " (a merge session: the upstream keeps its primary)"
+                                                   : " (a one-way link: the upstream does not have this node as upstream)");
+    int level = first_contact ? LL_NOTICE : LL_WARNING;
+    if (runtime->link_refused) {
+        sdsfree(runtime->ask_line);
+        runtime->ask_line = line;
+        runtime->ask_line_level = level;
+        return;
+    }
+    serverLog(level, "%s", line);
+    sdsfree(line);
 }
 
 /* A new upstream (REPLICAOF ADD, MULTIMASTER ADD, REPLICAOF <host> <port> with multi-master, also the repair request of a
@@ -3400,12 +3443,32 @@ static int upstreamRuntimeRefusalInactive(valkeyUpstreamRuntime *runtime, const 
     return 1;
 }
 
+/* The upstream accepted the forward link after it refused the links before: write the log lines of this link that
+ * waited. */
+static void upstreamRuntimeLinkAccepted(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->link_refused) return;
+    runtime->link_refused = 0;
+    mmRetryLogReset(&runtime->link_retry);
+    if (runtime->ask_line) serverLog(runtime->ask_line_level, "%s", runtime->ask_line);
+    sdsfree(runtime->ask_line);
+    runtime->ask_line = NULL;
+    serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
+}
+
+/* An attempt of the forward link failed with error (what: the start of the log line). */
+static void upstreamRuntimeLinkFailed(valkeyUpstreamRuntime *runtime, const char *what, const char *error) {
+    sds text = sdscatprintf(sdsempty(), "%s %s:%d: %s", what, runtime->host ? runtime->host : "?", runtime->port, error);
+    mmRetryLogFailed(&runtime->link_retry, error, text);
+    sdsfree(text);
+}
+
 /* The upstream told its origin ID on the forward link: it accepted the link. The delay of one second between two connects
  * (ensureUpstreamForwardLink()) is for an upstream that cannot be reached or that refuses the link, so it ends here. Else a
  * link that stops in the second of its connect misses the next replicationCron() and comes back up to 2 seconds later.
  * Not for a writer link: each routed frame tries its connect, and the node can still refuse it (mmWriterRefused()). */
 static void upstreamRuntimeOriginTold(valkeyUpstreamRuntime *runtime) {
     runtime->mm_origin_told = 1;
+    upstreamRuntimeLinkAccepted(runtime);
     if (!runtime->mm_writer) runtime->last_connect_attempt_sec = -1;
 }
 
@@ -3542,6 +3605,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_relay_unsupported = 1;
                 } else if (strstr(line, "mm-origin")) {
                     runtime->mm_origin_flow_ask = 0;
+                    upstreamRuntimeLinkAccepted(runtime);
                     serverLog(LL_NOTICE, "Upstream %s:%d did not give its origin ID (REPLCONF mm-origin): %s",
                               runtime->host ? runtime->host : "?", runtime->port, line);
                 } else if (strstr(line, "mm-merged")) {
@@ -3674,9 +3738,10 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else {
                     if (runtime->mm_writer && !runtime->mm_writer_accepted)
                         mmWriterRefused(runtime, line);
-                    else
-                        serverLog(LL_WARNING, "Error reply on multi-master peer link %s:%d: %s",
-                                  runtime->host ? runtime->host : "?", runtime->port, line);
+                    else {
+                        upstreamRuntimeLinkFailed(runtime, "Error reply on multi-master peer link", line);
+                        runtime->link_refused = !runtime->mm_writer;
+                    }
                     should_disconnect = 1;
                 }
                 sdsfree(line);
@@ -3728,6 +3793,7 @@ static void discardUpstreamForwardReplies(connection *conn) {
             continue;
         }
         if (nread == 0 || connGetState(conn) != CONN_STATE_CONNECTED) {
+            if (runtime) runtime->link_refused = 0;
             freeClientAsync(c);
         }
         return;
@@ -3825,14 +3891,17 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->forward_conn = NULL;
     runtime->repl_state = REPL_STATE_NONE;
     runtime->active_link = 0;
-    serverLog(LL_WARNING, "Error condition on multi-master peer link %s:%d: %s",
-              runtime->host ? runtime->host : "?", runtime->port, connGetLastError(conn));
+    runtime->link_refused = 0;
+    upstreamRuntimeLinkFailed(runtime, "Error condition on multi-master peer link", connGetLastError(conn));
     connClose(conn);
 }
 
 /* The connection conn to the upstream is up: make it the forward link of runtime. */
 static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connection *conn) {
     runtime->forward_conn = NULL;
+    sdsfree(runtime->ask_line);
+    runtime->ask_line = NULL;
+    if (!runtime->link_refused) mmRetryLogReset(&runtime->link_retry);
     if (runtime->link_client) disconnectUpstreamForwardingLink(runtime, 1);
 
     client *link_client = createClient(conn);
@@ -3914,7 +3983,8 @@ static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connect
     mmClusterSendMerged(runtime);
     mmRelayRecordsSend(runtime);
     upstreamRuntimeFlushPendingReplayQueue(runtime);
-    serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
+    if (!runtime->link_refused)
+        serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
 }
 
 /* The connect timeout of the outgoing multi-master connections (forward links, writer links, links to the nodes of a
@@ -3972,8 +4042,8 @@ static void ensureUpstreamForwardLink(valkeyUpstreamRuntime *runtime) {
                     connectConfiguredUpstreamForwardLink) == C_ERR) {
         runtime->forward_conn = NULL;
         runtime->repl_state = REPL_STATE_NONE;
-        serverLog(LL_WARNING, "Unable to connect multi-master peer forwarding link to %s:%d: %s",
-                  runtime->host, runtime->port, connGetLastError(conn));
+        runtime->link_refused = 0;
+        upstreamRuntimeLinkFailed(runtime, "Unable to connect multi-master peer forwarding link to", connGetLastError(conn));
         connClose(conn);
     }
 }
@@ -39575,7 +39645,7 @@ static void mmMergeSessionStart(const char *host, int port) {
         return;
     }
     s->tmpfile = zstrdup(tmpfile);
-    serverLog(LL_NOTICE, "MM merge from peer %s:%d: connecting.", host, port);
+    serverLog(LL_VERBOSE, "MM merge from peer %s:%d: connecting.", host, port);
     s->conn = connCreate(connTypeOfReplication());
     if (s->conn == NULL) {
         mmMergeSessionFail("cannot create the connection");
@@ -39795,7 +39865,7 @@ static void mmMergeSessionLoad(void) {
     uint64_t proof_clock = server.mvcc_clock;
     mm_merge_session_load = 1;
     replicationMMBeforeMerge();
-    serverLog(LL_NOTICE, "MM merge from peer %s:%d: merging the keys of the slots of this node into the local data.", s->host, s->port);
+    serverLog(LL_VERBOSE, "MM merge from peer %s:%d: merging the keys of the slots of this node into the local data.", s->host, s->port);
     int retval = rdbLoad(s->tmpfile, &rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
     if (retval == RDB_OK) {
         replicationMergeRdbMVCCState(&rsi);
@@ -53294,8 +53364,43 @@ void dualChannelSetupMainConnForPsync(connection *conn) {
 }
 
 
+/* The failed attempts of the link to the current primary. A primary that is not in the upstream list (a replica of a
+ * cluster node) uses one entry for all addresses. */
+static mmRetryLog *mmPrimaryRetry(void) {
+    static mmRetryLog other;
+    valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
+    return runtime ? &runtime->sync_retry : &other;
+}
+
+/* The log level of a step of the connect to the primary. With multi-master, the steps of an attempt after a failed one are
+ * not in the log at the level notice. */
+static int mmPrimaryStepLevel(void) {
+    return server.multi_master && mmPrimaryRetry()->error ? LL_VERBOSE : LL_NOTICE;
+}
+
+/* An attempt to connect to the primary failed with error (what: the start of the log line). */
+static void mmPrimaryAttemptFailed(const char *what, const char *error) {
+    if (!server.multi_master) {
+        serverLog(LL_WARNING, "%s: %s", what, error);
+        return;
+    }
+    sds text = sdscatprintf(sdsempty(), "%s: %s (primary %s:%d)", what, error, server.primary_host ? server.primary_host : "?",
+                            server.primary_port);
+    mmRetryLogFailed(mmPrimaryRetry(), text, text);
+    sdsfree(text);
+}
+
+/* The primary accepted the handshake. */
+static void mmPrimaryAttemptAccepted(void) {
+    if (!server.multi_master) return;
+    mmRetryLog *r = mmPrimaryRetry();
+    if (r->error)
+        serverLog(LL_NOTICE, "PRIMARY %s:%d accepts this node again.", server.primary_host ? server.primary_host : "?", server.primary_port);
+    mmRetryLogReset(r);
+}
+
 int syncWithPrimaryHandleConnectingState(connection *conn) {
-    serverLog(LL_NOTICE, "Non blocking connect for SYNC fired the event.");
+    serverLog(server.multi_master ? LL_VERBOSE : LL_NOTICE, "Non blocking connect for SYNC fired the event.");
     /* Delete the writable event so that the readable event remains
      * registered and we can wait for the PONG reply. */
     connSetReadHandler(conn, syncWithPrimary);
@@ -53621,12 +53726,14 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
      * both. */
     if (err[0] != '+' && strncmp(err, "-NOAUTH", 7) != 0 && strncmp(err, "-NOPERM", 7) != 0 &&
         strncmp(err, "-ERR operation not permitted", 28) != 0) {
-        serverLog(LL_WARNING, "Error reply to PING from primary: '%s'", err);
+        sds quoted = sdscatprintf(sdsempty(), "'%s'", err);
+        mmPrimaryAttemptFailed("Error reply to PING from primary", quoted);
+        sdsfree(quoted);
         if (server.multi_master && !strncmp(err, "-LOADING", 8)) mm_primary_loading_reply = 1;
         sdsfree(err);
         return C_ERR;
     } else {
-        serverLog(LL_NOTICE, "Primary replied to PING, replication can continue...");
+        serverLog(server.multi_master ? LL_VERBOSE : LL_NOTICE, "Primary replied to PING, replication can continue...");
     }
     sdsfree(err);
     return C_OK;
@@ -53799,7 +53906,7 @@ int syncWithPrimaryHandleReceiveAuthReplyState(connection *conn) {
         sds err = receiveSynchronousResponse(conn);
         if (err == NULL) return C_ERR;
         if (err[0] == '-') {
-            serverLog(LL_WARNING, "Unable to AUTH to PRIMARY: %s", err);
+            mmPrimaryAttemptFailed("Unable to AUTH to PRIMARY", err);
             sdsfree(err);
             return C_ERR;
         }
@@ -54067,7 +54174,7 @@ void syncWithPrimary(connection *conn) {
     /* Check for errors in the socket: after a non blocking connect() we
      * may find that the socket is in error state. */
     if (connGetState(conn) != CONN_STATE_CONNECTED) {
-        serverLog(LL_WARNING, "Error condition on socket for SYNC: %s", connGetLastError(conn));
+        mmPrimaryAttemptFailed("Error condition on socket for SYNC", connGetLastError(conn));
         syncWithPrimaryHandleError(&conn);
         return;
     }
@@ -54167,6 +54274,7 @@ void syncWithPrimary(connection *conn) {
      * reconnection attempt. */
     case REPL_STATE_SEND_PSYNC:
     case_send_psync:
+        mmPrimaryAttemptAccepted();
         if (syncWithPrimaryHandleSendPsyncState(conn) == C_ERR) {
             syncWithPrimaryHandleError(&conn);
             return;
@@ -54328,7 +54436,7 @@ int connectWithPrimary(void) {
     connSetPriority(server.repl_transfer_s, true);
     if (connConnect(server.repl_transfer_s, server.primary_host, server.primary_port, server.bind_source_addr,
                     server.repl_mptcp, syncWithPrimary) == C_ERR) {
-        serverLog(LL_WARNING, "Unable to connect to PRIMARY: %s", connGetLastError(server.repl_transfer_s));
+        mmPrimaryAttemptFailed("Unable to connect to PRIMARY", connGetLastError(server.repl_transfer_s));
         connClose(server.repl_transfer_s);
         server.repl_transfer_s = NULL;
         return C_ERR;
@@ -54338,7 +54446,7 @@ int connectWithPrimary(void) {
     server.repl_transfer_lastio = server.unixtime;
     mm_primary_connect_ms = (long long)(getMonotonicUs() / 1000);
     server.repl_state = REPL_STATE_CONNECTING;
-    serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync started");
+    serverLog(mmPrimaryStepLevel(), "PRIMARY <-> REPLICA sync started");
     return C_OK;
 }
 
@@ -54532,7 +54640,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
     server.repl_state = REPL_STATE_CONNECT;
     /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
      * support dual-channel-replication, we will set to 0 afterwards. */
-    serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
+    serverLog(mmPrimaryStepLevel(), "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
     connectWithPrimary();
 }
 
@@ -56749,7 +56857,7 @@ void replicationCron(void) {
         selectConfiguredUpstreamAsPrimary(0);
     }
     if (server.repl_state == REPL_STATE_CONNECT && server.primary_host != NULL && !mmClockAheadPrimaryWaits()) {
-        serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
+        serverLog(mmPrimaryStepLevel(), "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
         connectWithPrimary();
     }
 

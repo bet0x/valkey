@@ -1222,7 +1222,11 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
 - `mm-eventloop-blocked`: the whole time of such a turn
 - `mm-log-write`: the time of one turn in writes to the server log. The node writes the log in the event loop, also
   without multi-master. On a busy disk one line can stop the node for a second or more. Put `logfile` on another disk
-  than the disk with the heavy writes.
+  than the disk with the heavy writes. A link that fails tries again each second. With multi-master, the attempts that
+  fail for the same reason write one line, then one line each minute with the number of the other attempts ("... more
+  attempts failed after the last line"). The first line after the peer accepts the links again is "Connected
+  multi-master peer forwarding link to ..." for a forward link and "PRIMARY ... accepts this node again" for the link to
+  the primary. `loglevel verbose` shows each attempt.
 - `mm-link-input`: the input of the peer and primary links in one turn
 - `mm-pending-slice`: the pending keys at the start of a turn
 - `mm-pending-client`: the pending frames that a client command applies first
@@ -2948,8 +2952,8 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       standalone node. The map read sends `MULTIMASTER MYID` and `ROLE` to it. `ROLE` only reads the role. With owned
       keys, add `+hello +select +client|id +client|unblock` and the commands that the clients run on the owned keys. Also add the key patterns of
       the owned keys (`~id:*`). The owner runs these commands as this user. A command that the user cannot run gets
-      `-NOPERM`. The link logs "Error reply on multi-master peer link" and connects again. `ACL LOG` of the peer shows
-      the command.
+      `-NOPERM`. The link logs "Error reply on multi-master peer link" (one time each minute for the same error) and
+      connects again. `ACL LOG` of the peer shows the command.
     - The `val-lab` configurations have no `requirepass`. Test a setup with passwords before production.
     - TLS with a post-quantum key exchange. With `tls-replication yes` (and `tls-cluster yes` in cluster mode) all links
       between nodes use the TLS settings of the node. These settings permit only TLS 1.3 with the group X25519MLKEM768:

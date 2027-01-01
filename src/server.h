@@ -1949,6 +1949,13 @@ typedef struct rreplayPendingFrame {
 /* Runtime state holder for configured upstreams. */
 #define MM_WALL_SAMPLES 8
 
+/* The log of the attempts to connect that fail one after the other for the same reason (mmRetryLogFailed()). */
+typedef struct mmRetryLog {
+    sds error;               /* The reason of the last failed attempt, NULL after an attempt that succeeded. */
+    long long logged_ms;     /* Monotonic time (ms) of the last line in the log. */
+    unsigned long long more; /* Failed attempts after that line. */
+} mmRetryLog;
+
 typedef struct valkeyUpstreamRuntime {
     sds host;
     int port;
@@ -1962,6 +1969,11 @@ typedef struct valkeyUpstreamRuntime {
     time_t down_since;                           /* Unix time when the forward link stopped, 0 while it is up or before it was up. */
     time_t input_at;                             /* Unix time of the last input (a reply of the peer) on the forward link, 0 if none. */
     long long last_connect_attempt_sec;          /* Last outbound connect attempt timestamp. */
+    mmRetryLog link_retry;                       /* The failed attempts of the forward link. */
+    mmRetryLog sync_retry;                       /* The failed attempts of the link to this upstream as the primary. */
+    int link_refused;                            /* 1 if this upstream closed the last forward link with an error reply: the log lines of a new link wait until it accepts that link. */
+    sds ask_line;                                /* The log line of a merge request on a link that waits for that, or NULL. */
+    int ask_line_level;                          /* The log level of ask_line. */
     long long forward_conn_ms;                   /* Monotonic ms when the pending forward_conn started to connect. */
     unsigned long long replay_last_sent_id;      /* Last replay-id sent to this peer. */
     unsigned long long replay_last_acked_id;     /* Last replay-id acked by this peer. */

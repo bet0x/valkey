@@ -462,3 +462,30 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM link down: the links that a peer refuses each second write one line to the log, and a line when the peer accepts them} {
+        set a [srv -1 client]
+        set b [srv 0 client]
+        set a_addr "[srv -1 host]:[srv -1 port]"
+        $b replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[s 0 master_link_status] eq {up} && [s 0 active_upstream_runtime_links] == 1} else {fail "no link of B"}
+        set patterns [list "Error reply on multi-master peer link $a_addr: -WRONGPASS" "Unable to AUTH to PRIMARY" \
+            "Connected multi-master peer forwarding link to $a_addr" "PRIMARY <-> REPLICA sync started" "PRIMARY $a_addr accepts this node again"]
+        $b config set primaryauth wrong loglevel notice
+        set before [lmap p $patterns {count_log_message 0 $p}]
+        $a config set requirepass mmtestpass
+        $a client kill type normal skipme yes
+        $b client kill type master
+        set rejected [s -1 acl_access_denied_auth]
+        wait_for_condition 200 100 {[s -1 acl_access_denied_auth] >= $rejected + 8} else {fail "B did not try its links again"}
+        set during [lmap p $patterns b0 $before {expr {[count_log_message 0 $p] - $b0}}]
+        assert_equal {1 1 1 1 0} $during
+        $b config set primaryauth mmtestpass
+        wait_for_condition 200 100 {[s 0 master_link_status] eq {up} && [s 0 active_upstream_runtime_links] == 1} else {fail "the links of B did not come back"}
+        wait_for_condition 50 100 {[count_log_message 0 [lindex $patterns 2]] == [lindex $before 2] + 2} else {fail "no line for the new forward link"}
+        assert_equal [expr {[lindex $before 4] + 1}] [count_log_message 0 [lindex $patterns 4]]
+    }
+}
+}

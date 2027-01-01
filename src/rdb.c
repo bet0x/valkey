@@ -5303,10 +5303,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             } else if (!strcasecmp(objectGetVal(auxkey), "ctime")) {
                 time_t age = time(NULL) - strtol(objectGetVal(auxval), NULL, 10);
                 if (age < 0) age = 0;
-                serverLog(LL_NOTICE, "RDB age %ld seconds", (unsigned long)age);
+                serverLog(rdbflags & RDBFLAGS_MM_MERGE ? LL_VERBOSE : LL_NOTICE, "RDB age %ld seconds", (unsigned long)age);
             } else if (!strcasecmp(objectGetVal(auxkey), "used-mem")) {
                 long long usedmem = strtoll(objectGetVal(auxval), NULL, 10);
-                serverLog(LL_NOTICE, "RDB memory usage when created %.2f Mb", (double)usedmem / (1024 * 1024));
+                serverLog(rdbflags & RDBFLAGS_MM_MERGE ? LL_VERBOSE : LL_NOTICE, "RDB memory usage when created %.2f Mb", (double)usedmem / (1024 * 1024));
                 server.loading_rdb_used_mem = usedmem;
             } else if (!strcasecmp(objectGetVal(auxkey), "aof-preamble")) {
                 long long haspreamble = strtoll(objectGetVal(auxval), NULL, 10);
