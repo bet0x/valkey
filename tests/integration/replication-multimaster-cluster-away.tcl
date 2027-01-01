@@ -894,6 +894,52 @@ mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
     }
 }
 
+# Clusters R0 R1, R2 R3 and R4 R5 with the same slots. R4 had no link to R1 before. A slot moves from R0 to R1 while R4 is removed, so
+# R1 is a new peer of R4 and of R2. R1 wrote nothing that R4 has, so R4 must not keep the keys that R0 and R2 deleted for a write of R1.
+mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: deleted keys stay deleted when a slot moves to a node that the returning cluster did not know" {
+        set all {0 1 2 3 4 5}
+        foreach i $all {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        wait_for_condition 300 100 {
+            [mmca_sum $all mm_cluster_claim_frozen] == 0 && [mmca_sum $all mm_repair_queue] == 0 && [mmca_sum $all mm_cluster_synced_origins] >= 12
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        lassign [mmca_tags 0 2] tag moved
+        for {set i 0} {$i < 20} {incr i} {R 0 SET "{$tag}old:$i" v}
+        R 0 SET "{$moved}k" v
+        wait_for_condition 100 100 {[mmca_count $all *old:*] == 60} else {fail "the keys did not reach all clusters"}
+        after 2100
+        set peers [lmap i $all {lindex [R $i CONFIG GET multi-master-peers] 1}]
+        foreach i {0 1} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -2 port]"}
+        foreach i {2 3} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"}
+        foreach i {4 5} {R $i CONFIG SET multi-master-peers ""}
+        wait_for_condition 100 100 {[mmca_sum $all active_upstream_runtime_links] == 4} else {fail "cluster R4 R5 has links"}
+        foreach k [R 0 KEYS *old:*] {R 0 DEL $k}
+        R 4 SET "{$tag}new" v
+        mmca_pad $all
+        mmca_gc {0 1}
+        foreach i {2 3 4 5} {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[mmca_count {0 1 2 3} *old:*] == 0 && [mmca_sum $all mvcc_tombstones] == 0} else {fail "the GC did not pass the deletes"}
+        set slot [R 0 CLUSTER KEYSLOT "{$moved}"]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {[R 1 CLUSTER COUNTKEYSINSLOT $slot] == 1 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {fail "the slot did not move"}
+        foreach i $all p $peers {R $i CONFIG SET multi-master-peers $p}
+        wait_for_condition 400 100 {
+            [mmca_count $all *new] == 3 && [mmca_sum $all mm_repair_queue] == 0 && [mmca_sum $all mm_away_keys_pending] == 0 &&
+            [mmca_equal {0 1} {2 3}] && [mmca_equal {2 3} {4 5}]
+        } else {
+            fail "no convergence: old keys [lmap i $all {mmca_count $i *old:*}]"
+        }
+        assert_equal 0 [mmca_count $all *old:*]
+        assert_equal 3 [mmca_count $all "{$moved}k"]
+    }
+}
+
 # R1 gets a write of an origin that no other node knows, and loses its proof table: it starts from an AOF after kill -9, so
 # its base is new. R2 merges from R1. R0 deleted the keys and has all writes that it can see in the clocks of R2, but it
 # did not merge from R1 after that base. So it cannot know that write, and no key of R2 is a delete.

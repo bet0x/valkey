@@ -50557,6 +50557,12 @@ static int mmProofBasesKnown(const mmProof *lacks, const mmProof *has, const mmP
     return 1;
 }
 
+/* No write of the origin of o in the data is newer than this clock: max, or 0 if the data has no write of the origin (live). A new
+ * progress entry starts at the clock floor of the node, so max is also set for a peer node that is new and wrote nothing here. */
+static uint64_t mmProofLastWrite(const mmProofOrigin *o) {
+    return o->live == UINT64_MAX ? 0 : o->max;
+}
+
 /* Set the side of the keys that the node has holds and the node lacks does not have, as mmAwaySideSet() in standalone
  * mode. The data of has can have a partial write or a removed element clock of an origin that lacks never got. So:
  * - lacks merged a full RDB of has after base of has: each write of an origin that has does not list was in it. Also after
@@ -50581,7 +50587,7 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
     for (int i = 0; i < lacks->n; i++) {
         const mmProofOrigin *o = &lacks->o[i];
         int own = !strcasecmp(o->id, lacks->own);
-        uint64_t need = o->max < lacks->gc ? o->max : lacks->gc;
+        uint64_t need = mmProofLastWrite(o) < lacks->gc ? mmProofLastWrite(o) : lacks->gc;
         uint64_t top = mmProofTop(mmProofFind(has, o->id));
         if (top >= need || (top == 0 && !own)) continue;
         passed = 1;
@@ -50611,7 +50617,7 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         if (me && me != &has->o[i] && me->group && me->group == has->o[i].group) continue;
         if (same && strcasecmp(has->o[i].id, has->own) && has->o[i].frame_at < merged->merged_peer) continue;
         uint64_t top = mmProofTop(mmProofFind(lacks, has->o[i].id));
-        if (top >= has->o[i].max || top >= side->all) continue;
+        if (top >= mmProofLastWrite(&has->o[i]) || top >= side->all) continue;
         side->all = top;
         limited = has->o[i].id;
     }
@@ -50637,7 +50643,7 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
     side->unclocked = mm_away.ages && unshown <= side->limit && lacks->floor <= merged->merged_own && has->floor <= merged->merged_peer;
     for (int i = 0; i < has->n && side->unclocked; i++) {
         const mmProofOrigin *o = mmProofFind(lacks, has->o[i].id);
-        if (has->o[i].max <= merged->merged_peer || !strcasecmp(has->o[i].id, lacks->own)) continue;
+        if (mmProofLastWrite(&has->o[i]) <= merged->merged_peer || !strcasecmp(has->o[i].id, lacks->own)) continue;
         side->unclocked = 0;
         for (int j = 0; o && j < o->n; j++)
             if (o->r[j].hi == mmProofTop(o) && o->r[j].lo <= merged->merged_peer) side->unclocked = 1;
