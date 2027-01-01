@@ -4382,7 +4382,7 @@ void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
 int replicationMMRules(void);
 int replicationMMAddWins(void);
-void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj, long long when);
+void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj);
 void replicationMMUndoneKeyTtl(int dbid, robj *keyobj, long long when);
 void replicationMMUnblockClosingPrimary(client *c);
 int replicationMMFrameWaitsForSave(client *c);

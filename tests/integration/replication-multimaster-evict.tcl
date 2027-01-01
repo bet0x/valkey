@@ -632,6 +632,43 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 
+# The DEL of an eviction and the DEL of an expire are the same command for a plain replica. R does not use its clock to tell
+# them apart: here its clock is after the TTL when S evicts the keys, and right again at the end.
+if {[mm_skew_shim] ne ""} {
+set mme_skew_file [file normalize [tmpfile mme_skew]]
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
+    replica-ignore-maxmemory no mvcc-tombstone-max-age 1}} {
+start_server_with_clock_skew $mme_skew_file {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM evict: a plain replica with a clock after the TTL of an evicted key gives the key that comes back its TTL} {
+        set S [srv -1 client]
+        set R [srv 0 client]
+        mm_skew_set $mme_skew_file 700000000
+        $R replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "no link"}
+        set at [expr {[clock milliseconds] + 600000}]
+        set keys {t:h t:s t:z t:l}
+        $S hset t:h b 1
+        $S sadd t:s b
+        $S zadd t:z 1 b
+        $S rpush t:l b
+        foreach k $keys {$S pexpireat $k $at}
+        wait_for_condition 100 100 {[status $S mvcc_key_elems_entries] == 0} else {fail "the GC did not remove the entries"}
+        wait_for_ofs_sync $S $R
+        mme_remove $S eviction
+        $S hset t:h a 2
+        $S sadd t:s a
+        $S zadd t:z 2 a
+        $S rpush t:l a
+        wait_for_ofs_sync $S $R
+        mm_skew_set $mme_skew_file 0
+        set want [lmap k $keys {list $k $at}]
+        assert_equal $want [mme_ttls $S $keys]
+        assert_equal $want [mme_ttls $R $keys]
+    }
+}
+}
+}
+
 # P never had the keys: it takes them from S. Then S merges from P. The last TTL write is older than the GC cutoff of S,
 # the new partial write is not: S has the log of the key, and only the value has the TTL.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0

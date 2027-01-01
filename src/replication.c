@@ -16826,12 +16826,21 @@ static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
     }
 }
 
+/* The key gets a state in mvcc_partial, because an eviction removes it or a write that does not go to the peers changes it.
+ * If it is a collection or a list with a TTL, make its element entry if the GC removed it, so a write that makes the key
+ * again gives it the TTL (replicationMVCCKeyGoesWithTtl()). The plain replicas do the same for the PARTIAL item. */
+static void mvccPartialKeepTtl(int dbid, robj *keyobj) {
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (o && o->type != OBJ_STRING && objectGetExpire(o) != -1 && mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
+}
+
 /* This node removes the key with the value val (NULL: elements of it) without a delete (dbGenericDelete()): an eviction, or a
  * write that does not go to the replicas. The peers keep the key. A plain replica of this node gets the state before the DEL of the key. */
 void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
     if (!server.active_replica || !server.multi_master || server.loading || (server.mm_merging && !server.mm_merge_serving) || dbid < 0) return;
     uint64_t now = (uint64_t)ustime();
     if (server.mvcc_clock > now) now = server.mvcc_clock;
+    mvccPartialKeepTtl(dbid, key);
     mvccPartialForgetElems(dbid, key, val);
     if (now > mvcc_removed_clock) mvcc_removed_clock = now;
     sds mk = mvccComposeKey(dbid, key);
@@ -16984,6 +16993,7 @@ static int mvccPartialApply(sds mvcc_key, uint64_t since, int own, int after_key
     if (!own || after_key || old == since || server.loading) return 1;
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj));
+    mvccPartialKeepTtl((int)dbid, keyobj);
     if (o) mvccPartialForgetElems((int)dbid, keyobj, o);
     decrRefCount(keyobj);
     return 1;
@@ -42278,12 +42288,15 @@ typedef struct mmExpirePending {
  * (mvccApplyKeyTTLRegister(), mvccKeyTTLRegisterMissing()). The GC removes the entry of an existing key when its key
  * clock is older than the cutoff; then make the entry again now, with the TTL of the key, so the TTL of the new key
  * does not depend on the time of the GC of each node. A write of the full key then changes the key clock, and the new
- * entry goes as before. A plain replica has the state of its primary, so it does the same when it applies the write or
- * the DEL of an eviction. The DEL of an expire comes to it as a plain DEL too: when is the TTL of the key, and a key
- * whose TTL ended gets no entry on a node with a primary. */
-void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj, long long when) {
+ * entry goes as before.
+ * A replica that only applies the stream of its primary (also through another replica) has the state of the primary, so
+ * it makes the entry for the same removes. It knows them from the stream, not from its own clock: a write that empties a
+ * key comes as a frame with a clock. A bare DEL is an expire or an eviction of the primary. An expire makes no entry, and
+ * the PARTIAL item before the DEL of an eviction makes it (mvccPartialKeepTtl()). */
+void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj) {
     if (server.loading || dbid < 0) return;
-    if (server.primary_host ? !replicationMVCCHasKeyClocks() || when <= commandTimeSnapshot() : !server.active_replica || !server.multi_master) return;
+    int multi = server.active_replica && server.multi_master;
+    if (server.primary_host && (!multi || mmClusterProto()) ? server.rreplay_exec_depth == 0 : !multi) return;
     if (mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
 }
 
