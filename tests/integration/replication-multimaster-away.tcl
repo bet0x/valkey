@@ -3596,6 +3596,43 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# C has A as its upstream and A does not have C, so A gets the writes of C only as frames. They are in the AOF of A after its base. A
+# stops and starts again: the mark of the clean shutdown at the end of the AOF has the lists of A with these writes. When A then merges from
+# C, they must not apply again, and the write of C from before its join applies.
+mma_mesh 2 {mm-divergence-repair no appendonly yes} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+    test "MM away: the writes of a node in the AOF after its base do not apply again in a merge after a clean restart" {
+        lassign $nodes A B
+        set C [srv 0 client]
+        $A set cnt 10
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        mma_wait_covered $nodes
+        waitForBgrewriteaof $A
+        $C incrby cnt 5
+        set late [clock microseconds]
+        after 10
+        $A set last 1
+        wait_for_condition 300 100 {[status $A mm_ops_gc_floor] > $late} else {fail "the GC did not pass the first write"}
+        $C replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 100 100 {[status $C active_upstream_runtime_links] == 1} else {fail "C has no link"}
+        $C multi
+        $C incrby cnt 100
+        $C incrby cnt 200
+        $C append str z
+        $C exec
+        wait_for_condition 100 100 {[$A mget cnt str] eq {310 z}} else {fail "A did not get the writes: [$A mget cnt str]"}
+        restart_server -2 true false
+        set A [srv -2 client]
+        assert_equal {310 z} [$A mget cnt str]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 300 100 {[mma_equal [list $A $C]] && [$C get last] == 1} else {fail "A has [$A mget cnt str], C has [$C mget cnt str]"}
+        after 2000
+        foreach n [list $A $C] {assert_equal {315 z} [$n mget cnt str]}
+        assert_morethan [count_message_lines [srv -2 stdout] "the AOF ends with the mark of a clean shutdown"] 0
+    }
+}
+}
+
 # D starts from a copy of the RDB of X with its own origin ID: its data has a write of X that no list of D shows. E gets the data of D in
 # a merge. D and E forget X, so that their GC floor passes the writes of X. The write from before the copy must not apply again, and the write from
 # after the copy must apply.
