@@ -7021,15 +7021,19 @@ uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb) {
 /* Return 1 if the log of this node (local) or of the peer of the current merge has partial writes of the element elem of the
  * key mk, and the base value of the element on the other node has none of them: each one is in both logs, or it is proved that
  * the other node never had it (replicationMMOpNeverHad()). The GC of the other node can have removed a write from its log:
- * the write is then in the base value, and the sum of the base value and the log would have it two times. */
+ * the write is then in the base value, and the sum of the base value and the log would have it two times. Not for a write that is
+ * older than the floor from which the entries of the key apply (local_base or the GC floor): mmOpsMergeEnd() does not apply it,
+ * so only the base value of the other node has it, and without that value the write is lost. */
 int mmOpsMergeElemWritesNew(sds mk, sds elem, int local) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
     mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL;
     int found = 0;
+    uint64_t floor = newest ? ((mmoKey *)dictGetVal(de))->local_base : 0;
+    if (newest && floor == 0) floor = replicationMMMergeOpsFloor(mk);
     for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev) {
         if (!en->shared) {
             if (((en->flags & MMO_LOCAL_KEPT) != 0) != (local != 0)) continue;
-            if (replicationMMOpNeverHad(mk, !local, en->ts, en->tb) <= 0) return 0;
+            if (en->ts >= floor && replicationMMOpNeverHad(mk, !local, en->ts, en->tb) <= 0) return 0;
         }
         found = 1;
     }

@@ -4028,6 +4028,49 @@ mma_mesh 3 {mm-divergence-repair no} {
 }
 }
 
+# The delete of A is lost. A writes the element again, and P gets the write. The GC removes the write from the log of P and not yet from
+# the log of A, and A merges first: the write is older than the floor of P, so A must take it with the value of P.
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    lassign $nodes A P
+    test "MM away: a node does not lose its partial write of a removed element that is only in the value of the peer" {
+        $A hset h f 1 keep 1
+        $A zadd z 1 f 1 keep
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$P exists z]} else {fail "the keys did not reach P"}
+        mma_wait_settled $nodes
+        wait_for_condition 200 100 {[status $A mm_ops_entries] == 0 && [status $P mm_ops_entries] == 0} else {fail "the logs have entries"}
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        $A hdel h f
+        $A zrem z f
+        $A config set mvcc-tombstone-max-age 2
+        for {set i 0} {$i < 20} {incr i} {
+            $A set pad:$i [string repeat v 3000]
+            $P set padp:$i [string repeat v 3000]
+        }
+        wait_for_condition 200 100 {[status $A mvcc_element_clocks] == 0 && [status $A mvcc_tombstones] == 0} else {fail "A has tombstones"}
+        $A config set mvcc-tombstone-max-age 86400
+        $A debug mm-gc-pause 1
+        $A hincrby h f 5
+        $A zincrby z 5 f
+        $P config set rdb-key-save-delay 200000
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+        wait_for_condition 400 20 {[status $P rdb_bgsave_in_progress] == 1} else {fail "P does not save its RDB for A"}
+        mm_net_heal $net
+        wait_for_condition 100 50 {[$P exists pad:19] && [$P hget h f] == 6} else {fail "P did not merge"}
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 400 100 {[$A exists padp:19] && [status $P mm_ops_entries] == 0} else {fail "A did not merge, or P has log entries"}
+        assert_equal 2 [status $A mm_ops_entries]
+        $P debug mm-repair-pause 1
+        $P config set mm-divergence-repair yes
+        wait_for_condition 300 100 {[$A hget h f] != 5} else {fail "A did not merge from P"}
+        assert_equal {6 6} [list [$A hget h f] [$A zscore z f]]
+        $P debug mm-repair-pause 0
+        $A debug mm-gc-pause 0
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "no convergence: [lmap n $nodes {list [$n hgetall h] [$n zrange z 0 -1 withscores]}]"}
+        foreach n $nodes {assert_equal {6 1 6 1} [list [$n hget h f] [$n hget h keep] [$n zscore z f] [$n zscore z keep]]}
+    }
+}
+
 # A saves, deletes the keys and crashes; only C has the deletes, and their tombstones are gone. A starts from the save and
 # repairs with B alone. It must not tell B that it has all its own writes (mmAwayOwnLost()): A merges from C when the link comes
 # back, also if it learned the new process of A from B before, and A removes the keys. B merged from A before that: A makes it
