@@ -293,7 +293,7 @@ static unsigned long long mm_merge_changes = 0; /* Changes of the last merge to 
  * own_loaded: the own data cover of the save that this node loaded at startup (AUX mm-data-cover of the RDB or of the
  * AOF base, or the last MVCCSTATE DCOVER record of the AOF): each own write up to it is in the loaded data.
  * epoch: the data epoch of this node, in its stream claims. It changes when the data of this node can get writes that
- * its stream does not carry, without a new replication ID (multi-master-no-forward). primary_epoch: the data epoch of
+ * its stream does not carry, without a new replication ID (multi-master-no-forward, mmAwayOwnRemoved()). primary_epoch: the data epoch of
  * the primary whose data this node has at each point of the stream (a full sync from it, or a primary switch without a
  * full sync); empty if none. The data covers of a stream claim of the primary apply only with this epoch. */
 static struct {
@@ -510,6 +510,7 @@ static int mmAwayFromMissed(const mmAwayFrom *f) {
 }
 
 static int mmAwayOwnLost(uint64_t *base, uint64_t *floor);
+static int mm_own_lost_told = 0; /* A forward link told a data-from clock above the own writes that this node can lack. */
 
 /* Append the entries of mm_gaps.from (",<origin>:a<clock>") to the origins after ",+O" in the AUX value mm-data-cover, and
  * mmAwayOwnLost() (",<this node>:b<base>:<floor>"). The letters keep the other readers of the value from taking an entry
@@ -802,6 +803,7 @@ static void mmUpstreamRemovedNote(valkeyUpstreamRuntime *runtime);
 static void mmUpstreamReaddTake(valkeyUpstreamRuntime *runtime);
 static void mmUpstreamReaddCheck(valkeyUpstreamRuntime *runtime);
 static void upstreamRuntimeFromReply(valkeyUpstreamRuntime *runtime, char known, char hole);
+static int mmIsPrimaryAt(const char *host, int port);
 static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
 static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime);
 static int mmMergePushRelays(valkeyUpstreamRuntime *runtime, const char *sender);
@@ -2095,12 +2097,17 @@ static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, 
  * its data cover of this node with the clock heartbeats of the link only if its data cover is at that clock (spec 007 D15). Sent
  * on each new link and after own frames left the queue without an ACK, before the next frame or heartbeat. Not while the
  * own frames of the last process are not known (mm_dcover.floor_unknown), and not to an upstream that replied with an
- * error (an older version). */
+ * error (an older version). While this node can lack own writes of an earlier process (mmAwayOwnLost()), the clock is not
+ * below the start of this process: the link does not bring these writes. */
 static void upstreamRuntimeAnnounceDataFrom(valkeyUpstreamRuntime *runtime) {
     if (!runtime->own_data_from_announce || !server.active_replica || !server.multi_master || mmClusterProto() ||
         runtime->link_client == NULL || runtime->mm_data_from_unsupported || mm_dcover.floor_unknown)
         return;
-    uint64_t from = runtime->own_data_from > mm_dcover.floor ? runtime->own_data_from : mm_dcover.floor;
+    uint64_t from = runtime->own_data_from > mm_dcover.floor ? runtime->own_data_from : mm_dcover.floor, base, floor;
+    if (mmAwayOwnLost(&base, &floor) && floor > from) {
+        from = floor;
+        mm_own_lost_told = 1;
+    }
     char buf[32], boot[32];
     int len = ll2string(buf, sizeof(buf), (long long)from);
     int boot_len = ll2string(boot, sizeof(boot), (long long)runtime->mm_data_fresh_boot);
@@ -10536,7 +10543,8 @@ static void mmDataEpochPrimary(const char *epoch);
  * Then the data covers (spec 007 D15): an entry "+D=<data epoch>" and "<origin>:<data cover>,...", this node included.
  * An older replica stops at "+D=" (not a valid entry; an error of a stream claim is ignored). With
  * multi-master-no-forward only the data epoch and the data cover of this node: the stream does not carry the frames of
- * the peers. NULL if there is nothing to claim. */
+ * the peers. The data cover of this node stays below the own writes that it can lack (mmAwayOwnLost()). NULL if there is
+ * nothing to claim. */
 static sds mmCoverStreamClaim(void) {
     int no_forward = server.multi_master_no_forward;
     sds entries = no_forward ? sdsempty() : mmCoverClaimAdd(sdsempty(), server.mm_origin_id, mm_cover.own_run_from, mmCoverOwn());
@@ -10549,7 +10557,8 @@ static sds mmCoverStreamClaim(void) {
     dictReleaseIterator(di);
     if (!mmClusterProto()) {
         sds dentries = sdsempty();
-        uint64_t own = mmDataCoverOwn();
+        uint64_t own = mmDataCoverOwn(), base, floor;
+        if (mmAwayOwnLost(&base, &floor) && base < own) own = base;
         if (own)
             dentries = sdscatprintf(dentries, ",%.*s:%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)own);
         di = dictGetIterator(server.mm_origin_progress);
@@ -11067,8 +11076,9 @@ static const char *mmDataEpoch(void) {
     return mm_dcover.epoch;
 }
 
-/* The data of this node can get writes that its stream does not carry (multi-master-no-forward changed): a new data
- * epoch, so that the replicas do not take the data covers of the next stream claims. */
+/* The data of this node can get writes that its stream does not carry (multi-master-no-forward changed), or a
+ * multi-master replica does not take a change from it (mmAwayOwnRemoved()): a new data epoch, so that the replicas do not
+ * take the data covers of the next stream claims. */
 void replicationMMDataEpochNew(void) {
     mm_dcover.epoch[0] = '\0';
     mmDataEpoch();
@@ -11288,8 +11298,9 @@ static void mmDataOwnGenNext(void) {
  * Else a completed merge of a peer RDB (a full sync with merge, a merge session): the data has each write of the
  * RDB (also a filtered RDB: it leaves out only the keys whose writes this node has), so each origin keeps the higher
  * data cover. The entry of this node is not its own data cover, which is its clock: it goes to own_merged
- * (mmRestartCoverState()). from_primary: a full sync from the
- * primary, whose data epoch this node has now. */
+ * (mmRestartCoverState()). If the peer can lack own writes of an earlier process (the entry b, mmAwayFromCat()), its own data
+ * cover counts only up to them, if this node does not have them already. from_primary: a full sync from the primary, whose
+ * data epoch this node has now. */
 static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primary) {
     if (rsi == NULL || server.mm_origin_progress == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (replace) {
@@ -11339,6 +11350,9 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
     if (replace && sdslen(parts[0]) < MM_DCOVER_EPOCH_LEN && strcmp(parts[0], "-")) memcpy(mm_dcover.epoch, parts[0], sdslen(parts[0]) + 1);
     if (replace) mmDataEpochPrimary(parts[1]);
     if (from_primary) mmDataEpochPrimary(parts[0]);
+    mmAwayFrom peer_from;
+    uint64_t lost_base = 0, lost_floor = 0;
+    if (!replace) mmAwayFromParse(value, &peer_from, &lost_base, &lost_floor);
     int count = 0;
     sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
     int raised = 0;
@@ -11385,6 +11399,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
             if (!replace && p->dlost && p->dlost_seq <= mm_dcover.load_seq && clock >= p->dlost) mmDataLostEnd(origin, p);
             if (!replace) clock = mmDataCoverCapLost(p, clock);
+            if (!strcasecmp(origin, rsi->mm_origin_id) && p->dcover < lost_floor && clock > lost_base) clock = lost_base;
             if (replace || clock > p->dcover) {
                 if (!replace) {
                     raised++;
@@ -12007,7 +12022,7 @@ struct mmRepairRequest {
     long long hole_wait_ms; /* The peer is the primary and the origin has a hole: start of the wait for its stream (mmRepairCron()). */
     int restart;            /* Step 1 of the restart repair of this node: a merge from the upstream (mmRepairQueueHasLocal()). */
     int own;                /* Only this node needs the sync (restart, a hole of the link): no ask of the peer and no divergence repair. */
-    int primary_session;    /* The peer is the primary and its stream did not bring the frames of the hole: a merge session from it. */
+    int primary_session;    /* The peer is the primary and its stream did not bring the data (a hole, mmAwayOwnRemoved()): a merge session from it. */
     unsigned long long hole_hi; /* The end of the open hole of the origin when the last sync of the request started, 0 if none (mmRepairSyncStart()). */
     int reject;                 /* The peer is the primary, and this node skipped a frame of its stream that it rejects (mmStreamRejectRepair()): a sync is necessary. */
     int repair_only;            /* full: only a divergence repair needs the sync (no lost frames, hole, restart or reject). */
@@ -12245,6 +12260,20 @@ static void mmRestartRepairRequestPeers(void) {
     mmDataFromFloorResolve();
 }
 
+/* Each second: this node does not lack own writes of an earlier process any more (mmAwayOwnLost()). It merged from each node
+ * that it knows, or the others are forgotten for too long (mmAwayOriginCounts()). The forward links tell their
+ * data-from clock again. */
+static void mmDataOwnLostCron(void) {
+    uint64_t base, floor;
+    if (!mm_own_lost_told || mmAwayOwnLost(&base, &floor)) return;
+    mm_own_lost_told = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) ((valkeyUpstreamRuntime *)listNodeValue(ln))->own_data_from_announce = 1;
+    serverLog(LL_NOTICE, "MM data cover: this node merged from each node that can have its own writes of an earlier process. Its data cover is complete.");
+}
+
 static void mmRestartRepairCron(void) {
     if (server.mm_restart_repair == 1) {
         if (mmRepairQueueHasLocal())
@@ -12382,7 +12411,8 @@ static void mmFirstContactMergeAdd(const char *host, int port, sds origin, int r
     p->direct = 1;
     p->gap = 1;
     p->updated = server.unixtime;
-    mmRepairQueueAdd(host, port, origin, 0, 1, reason, 0);
+    mmRepairRequest *r = mmRepairQueueAdd(host, port, origin, 0, 1, reason, 0);
+    if (reason == MM_ASK_PUSH && mmIsPrimaryAt(host, port)) r->primary_session = 1;
     serverLog(LL_NOTICE, "Peer %s:%d (origin %s) has this node as upstream%s and %s. A merge session from it is queued.",
               host, port, origin, findConfiguredUpstreamNode(host, port) ? "" : " on a one-way link", mmAskReasonText(reason));
 }
@@ -12740,6 +12770,7 @@ static void mmRepairCron(void) {
         return;
     }
     mmRestartRepairCron();
+    if (server.upstream_runtime) mmDataOwnLostCron();
     mmOriginHoleCron();
     if (mmFirstContactMergeCron()) return;
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
@@ -40241,7 +40272,8 @@ static int mmMergeComes(const char *origin) {
 /* REPLCONF mm-restart-cover <origin>:<clock>,... from the peer origin: does this process have the data of the peer up to
  * these clocks? 1: yes, it merged an RDB of the peer, or its data covers are at the clocks (a merge session would leave
  * out these writes). For the own writes of an earlier process the cover is that of the loaded save and of the merged
- * RDBs; a clock from own_floor on is of this process, which has its own writes. 2: not yet, but a merge runs or comes
+ * RDBs, up to own_floor: this process has its own writes, but a peer with a later clock can have the writes before it too,
+ * also if this node did not count that peer any more (mmAwayMergedAll()). 2: not yet, but a merge runs or comes
  * (mmMergeComes()). 0: no. -1: the value is not valid. */
 static int mmRestartCoverState(const char *origin, const char *value) {
     int count = 0, has = 1;
@@ -40259,10 +40291,11 @@ static int mmRestartCoverState(const char *origin, const char *value) {
         e[CONFIG_RUN_ID_SIZE] = '\0';
         if (strcasecmp(e, server.mm_origin_id))
             mine = mmDataCoverOf(e);
-        else if (!mm_dcover.lost_start || mm_dcover.own_gen < 2 || clock >= mm_dcover.own_floor)
+        else if (!mm_dcover.lost_start || mm_dcover.own_gen < 2)
             continue;
         else
             mine = mm_dcover.own_loaded > mm_dcover.own_merged ? mm_dcover.own_loaded : mm_dcover.own_merged;
+        if (!strcasecmp(e, server.mm_origin_id) && clock > mm_dcover.own_floor) clock = mm_dcover.own_floor;
         if (has == 1 && mine < clock) {
             has = 0;
             serverLog(LL_VERBOSE, "Peer %s has writes of origin %s up to clock %llu, and the data of this node has them up to %llu.",
@@ -47100,7 +47133,14 @@ static uint64_t mmDataCoverOwnTo(const char *host, int port) {
 
 static int mmRdbFilterOriginKnown(const char *origin);
 
-/* Return 1 if this process merged an RDB of each other node that it knows (mmRdbFilterOriginKnown()). */
+/* Return 1 if origin (a progress or a forgotten entry) can have own writes of this node that this process did not get yet. A
+ * forgotten node counts for mvcc-tombstone-max-age from the start of this process: its last write can be much older. */
+static int mmAwayOriginCounts(const char *origin) {
+    if (mmRdbFilterOriginKnown(origin)) return 1;
+    return (uint64_t)ustime() < mm_dcover.own_floor + (uint64_t)server.mvcc_tombstone_max_age * 1000000ULL;
+}
+
+/* Return 1 if this process merged an RDB of each other node that can have own writes of this node (mmAwayOriginCounts()). */
 static int mmAwayMergedAll(void) {
     dict *known[] = {server.mm_origin_progress, mm_forgotten};
     int all = mm_dcover.merged_from && dictSize(mm_dcover.merged_from);
@@ -47110,7 +47150,7 @@ static int mmAwayMergedAll(void) {
         dictEntry *de;
         while (all && (de = dictNext(di)) != NULL) {
             sds origin = dictGetKey(de);
-            if (!strcasecmp(origin, server.mm_origin_id) || !mmRdbFilterOriginKnown(origin)) continue;
+            if (!strcasecmp(origin, server.mm_origin_id) || !mmAwayOriginCounts(origin)) continue;
             all = dictFind(mm_dcover.merged_from, origin) != NULL;
         }
         dictReleaseIterator(di);
@@ -49676,6 +49716,27 @@ int replicationMMAwaySaveDone(int ok) {
     return 1;
 }
 
+static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
+
+/* This node removed keys or elements that a peer deleted. If this process started without the last own writes, the deletes can
+ * be its own: the peers that merged from it before took its data cover without them, and no frame brings them. As after a
+ * merge with changes, the peers drop that cover (mmDataOwnGenNext()), and each upstream merges from this node, also a replica
+ * of this node: a multi-master node does not take the removal from the stream. So the stream claims get a new data epoch: else
+ * they raise the cover again before that merge. */
+static void mmAwayOwnRemoved(void) {
+    if (mmClusterProto() || !mm_dcover.lost_start || mm_dcover.floor_unknown || mm_dcover.own_gen < 2) return;
+    if (mm_away_job.removed_now + mm_away_job.elems_removed_now == 0) return;
+    mmDataOwnGenNext();
+    replicationMMDataEpochNew();
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->host) mmMergePushAsk(runtime);
+    }
+}
+
 /* Remove the keys that a merge found to be deleted on the peer (mmAwayCollect()), on each call of serverCron(): first a
  * save of an RDB with them, then the removal in steps of at most budget us. A write since the merge stays. In cluster
  * mode the removal waits while this node exports slots, and a key of a slot that another node owns now stays. */
@@ -49711,6 +49772,7 @@ static void mmAwayCron(long long budget) {
     mmAwayWrittenFree();
     serverLog(LL_WARNING, "MM merge: removed %llu keys and %llu elements of other keys that the peer deleted while this node was away. The RDB %s has them.",
               mm_away_job.removed_now, mm_away_job.elems_removed_now, mm_away_job.file);
+    mmAwayOwnRemoved();
 }
 
 /* The data cover of origin on this node moves from the clock from to the clock to. The missing keys of this node prove no

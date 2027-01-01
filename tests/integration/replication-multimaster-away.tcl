@@ -3958,3 +3958,55 @@ mma_mesh 3 {mm-divergence-repair no} {
     }
 }
 }
+
+# A saves, deletes the keys and crashes; only C has the deletes, and their tombstones are gone. A starts from the save and
+# repairs with B alone. It must not tell B that it has all its own writes (mmAwayOwnLost()): A merges from C when the link comes
+# back, also if it learned the new process of A from B before, and A removes the keys. B merged from A before that: A makes it
+# drop the data cover of A and merge again (mmAwayOwnRemoved()). C is removed for longer than the age limit, so A tells a
+# complete data cover before C learns it from B. Without this B keeps the keys for good, and the divergence
+# repair brings them back on all nodes.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test "MM away: a node that lost its own deletes does not bring the keys back after a repair with a part of the nodes" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        $A save
+        foreach {i j} {0 1 1 2} {mma_mark_link $net $i $j cut}
+        after 10
+        $A del {*}[$A keys old:*]
+        wait_for_condition 100 100 {[mma_count $C old:*] == 0} else {fail "C did not get the deletes"}
+        mma_mark_link $net 0 2 cut
+        after 10
+        $A replicaof remove {*}[mm_net_addr $net 2]
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $C mvcc_tombstones] == 0} else {fail "[status $C mvcc_tombstones] tombstones"}
+        after 1000
+        $A config rewrite
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        set A [srv -2 client]
+        assert_equal 20 [mma_count $A old:*]
+        catch {$A replicaof remove {*}[mm_net_addr $net 2]}
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[status $A mm_restart_repair] == 0} else {fail "no repair with B: [$A info multimaster]"}
+        after 4000
+        foreach n [list $B $C] {$n debug mm-repair-pause 1}
+        mma_mark_link $net 1 2 heal
+        after 4000
+        mma_mark_link $net 1 2 cut
+        foreach n [list $B $C] {$n debug mm-repair-pause 0}
+        set nodes [list $A $B $C]
+        assert_equal {20 20 0} [lmap n $nodes {mma_count $n old:*}]
+        $A replicaof add {*}[mm_net_addr $net 2]
+        mma_mark_link $net 0 2 heal
+        wait_for_condition 300 100 {[status $A mm_mesh_closed] == 1 || [status $C mm_mesh_closed] == 1 || [mma_count $A old:*] == [mma_count $C old:*]} else {fail "A did not merge from C"}
+        mm_net_heal $net
+        wait_for_condition 900 100 {
+            [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [status $B mm_away_keys_pending] == 0
+        } else {
+            fail "no convergence: [lmap n $nodes {lsort [$n keys *]}]"
+        }
+        assert_equal {0 0 0} [lmap n $nodes {mma_count $n old:*}]
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
