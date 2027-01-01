@@ -926,7 +926,8 @@ mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
 # Clusters R0 R1, R2 R3 and R4 R5 with the same slots. R4 had no link to R1 before. A slot moves from R0 to R1 while R4 is removed, so
 # R1 is a new peer of R4 and of R2. R4 merges from R1 first, before R0 and R2 merge. Orders:
 # - first: R1 wrote nothing that R4 has, so R4 must not keep the keys that R0 and R2 deleted for a write of R1
-# - again: the same, and after the merge the slot moves back to R0
+# - again: the same, and after the merge the slot moves back to R0. R1 sends a table with the slot only if it has no merge in
+#   its queue
 # - own: R1 wrote into the slot, and R2 does not have these writes when R4 merges from it. So R4 keeps its keys: it can have
 #   more writes that R2 lacks
 foreach ::mmca_order {first again own} {
@@ -976,7 +977,12 @@ mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
             foreach i {1 4 5} {R $i CONFIG SET multi-master-peers [lindex $peers $i]}
         }
         wait_for_log_messages -4 [list "*MM merge from peer 127.0.0.1:[srv -1 port] *completed*"] $from 300 50
-        if {$::mmca_order eq {again}} {mmca_move $moved 1 0}
+        if {$::mmca_order eq {again}} {
+            wait_for_condition 300 100 {[s -1 mm_repair_queue] == 0} else {fail "the merges of node 1 do not end"}
+            set moves [s 0 mm_cluster_known_moves]
+            mmca_move $moved 1 0
+            assert_equal [expr {$moves + 1}] [s 0 mm_cluster_known_moves]
+        }
         if {$::mmca_order eq {own}} {
             foreach i {4 5} {R $i CONFIG SET multi-master-peers [lindex $peers $i]}
             foreach i {2 3} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -4 port]"}
@@ -1207,6 +1213,68 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         set bad {}
         foreach g $got {if {[lindex $g 2] ne $want} {lappend bad $g}}
         assert_equal {} $bad
+    }
+}
+
+# Slots move while the links are up, before the first of two outages. The slot of once has the table of its last owner. The slot of
+# back moves two times, so it has no table for the keys from before the moves, and they stay in the first outage. The merges
+# after the first outage are later than the moves. So in the second outage the own tables prove the deletes of all these keys.
+# The table of a slot goes when the own table proves the same: that of the slot of back. The one of the slot of once stays:
+# only it proves the writes of node 0 from before its first merge with cluster B.
+mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: deleted keys stay deleted when their slot moved before the outage" {
+        set A {0 1}
+        set B 2
+        foreach i {0 1 2} {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+        }
+        lassign [mmca_tags 0 4] - once back stay
+        set tags [list $once $back $stay]
+        wait_for_condition 200 100 {
+            [mmca_sum {0 1 2} mm_cluster_claim_frozen] == 0 && [mmca_sum {0 1 2} mm_repair_queue] == 0 && [mmca_sum {0 1 2} mm_cluster_synced_origins] >= 4
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        foreach tag $tags {for {set i 0} {$i < 20} {incr i} {R 0 SET "{$tag}old:$i" v}}
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed $A $B
+        mmca_move $once 0 1
+        mmca_move $back 0 1
+        mmca_move $back 1 0
+        set moved [clock seconds]
+        mmca_maps_read {0 1 2}
+        wait_for_condition 300 100 {
+            [mmca_sum {0 1 2} mm_cluster_claim_frozen] == 0 && [mmca_sum {0 1 2} mm_repair_queue] == 0 && [mmca_sum {0 1 2} mm_cluster_synced_origins] >= 4
+        } else {
+            fail "the merges after the move do not end"
+        }
+        foreach round {1 2} from {0 10} {
+            mmca_wait_claimed $A $B
+            mmca_cut $A $B
+            foreach tag $tags i {1 0 0} {
+                for {set j $from} {$j < $from + 10} {incr j} {R $i DEL "{$tag}old:$j"}
+                for {set j 0} {$j < 10} {incr j} {R 2 SET "{$tag}new:$round:$j" v}
+            }
+            mmca_pad {0 1 2}
+            mmca_gc $A
+            foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+            wait_for_condition 700 100 {[clock seconds] > $moved + 62} else {fail "the time does not go on"}
+            mmca_heal $A $B
+            mmca_converged $A $B
+            foreach tag $tags old [lindex {{10 20 10} {0 10 0}} $round-1] {
+                foreach c [list $A $B] {
+                    assert_equal [list $round $tag $old [expr {10 * $round}]] [list $round $tag [mmca_count $c "{$tag}old:*"] [mmca_count $c "{$tag}new:*"]]
+                }
+            }
+        }
+        # The next merges show that no node has a key left that waits for its removal: then a table can go.
+        mmca_cut $A $B
+        foreach tag $tags {for {set j 0} {$j < 10} {incr j} {R 2 SET "{$tag}new:3:$j" v}}
+        mmca_pad {0 1 2}
+        mmca_heal $A $B
+        mmca_converged $A $B
+        assert_equal {0 1} [lmap i $A {s -$i mm_cluster_known_moves}]
     }
 }
 

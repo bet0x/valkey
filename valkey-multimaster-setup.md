@@ -1528,7 +1528,9 @@ back`. The hold ends when the node is back and its writes are here. If the node 
   (slots that this node got after its start).
   `mm_cluster_known_moves`: the number of slot migrations to this node for which the last owner also sent which writes it
   had. With it, the deleted keys of a moved slot stay deleted too (see the list below for the limits). A node keeps the last
-  16. One goes earlier when each peer node of the last owner merged with this node in both directions after the move.
+  16. One goes earlier when the node itself has the same proof. The node gets a proof with the full merges that come more than
+  60 seconds after the move, one with each peer node. This is also so for a slot that moved without that information: its
+  deleted keys can come back in the first outage after the move, but not in the later ones.
 
 In doubt, the key stays on all nodes:
 
