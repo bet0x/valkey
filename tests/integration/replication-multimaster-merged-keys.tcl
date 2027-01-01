@@ -350,13 +350,20 @@ start_server {overrides {save {} appendonly yes appendfsync always repl-diskless
         assert_equal [expr {$full + 1}] [mk_full]
         assert_equal $feeds [status $S mm_merged_feeds]
         assert_equal 1 [status $S mm_merged_fallbacks]
+        # The fixed limit of 10 MB applies with a larger backlog too, also to a value that is small in the stream.
+        $S config set repl-backlog-size 100mb
+        after 2500
+        mk_merge $S $P $paddr {$P setrange zeros 12000000 x}
+        mk_equal $S $R
+        assert_equal [expr {$full + 2}] [mk_full]
+        assert_equal 2 [status $S mm_merged_fallbacks]
         $S config set repl-backlog-size 1mb
         $R debug mm-merged-capa 0
         after 2500
         set applied [status $R mm_merged_applied]
         mk_merge $S $P $paddr {$P set old 1}
         mk_equal $S $R
-        assert_equal [expr {$full + 2}] [mk_full]
+        assert_equal [expr {$full + 3}] [mk_full]
         assert_equal $applied [status $R mm_merged_applied]
         $R debug mm-merged-capa 1
     }

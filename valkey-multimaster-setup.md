@@ -1232,6 +1232,8 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
 - `mm-sync-file-read`: a read of the temporary file of a full sync without a fork
 - `mm-forkless-claim`: the wait of an internal write for a key that a forkless save writes
 - `mm-merge-gap`: the time between two turns of the event loop in a full sync with merge
+- `mm-merged-keys`: the step at the end of a merge that sends the changed keys to the plain replicas, or finds that they are too
+  large for it
 - `mm-aof-manifest`: the write and the fsync of the AOF manifest at the start of an AOF rewrite, with and without a
   fork. On a busy disk it can stop the node for a second. The same fsync occurs without multi-master, but there it has
   no event. If this event or `aof-write` is high, give the AOF a disk that no other program uses. At the end of an AOF
@@ -2688,21 +2690,21 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       while the save runs, and from a fork child if the node loads a large RDB and the host does not have the memory for both.
     - A merge that changes the data of a node sends the changed keys to its plain replicas in the replication stream. An online
       plain replica does no full sync then (`mm_merged_feeds`). It applies all keys of the merge as one step, so a client sees all
-      of them or none, and it serves no other command in that time: about 3 ms for each MB of values. In a test, 10000 keys of 100
-      bytes (4.9 MB in the stream) took 16 ms, and 100000 keys (49 MB) took 171 ms. The keys of one merge can have at most half of
-      `repl-backlog-size`. With the default of 10mb this is 5 MB and less than 20 ms, with 1gb it is 512 MB and about 2 s. The size is
-      the size in the stream: values that compress well take more time for each MB of it. A small key takes about 400 bytes more
-      than its value.
+      of them or none, and it serves no other command in that time. The keys of one merge can have at most half of
+      `repl-backlog-size` (5 MB with the default of 10mb), and at most 10 MB. A larger backlog does not change the 10 MB, which also
+      apply to the memory of the values. In a test, 21000 keys of 100 bytes (10 MB in the stream) stopped the primary for 83 ms and
+      the plain replica for 33 ms, and 10000 keys (5 MB) for 37 ms and 17 ms. The latency event on the primary is `mm-merged-keys`. A
+      small key takes about 400 bytes more than its value.
     - The plain replicas still do a full sync after a merge (`mm_merged_fallbacks`) when the changed keys are above half of
-      `repl-backlog-size`, when the node had a small data set (at most 10000 keys, clocks and tombstones in total), while the
+      `repl-backlog-size` or above 10 MB, when the node had a small data set (at most 10000 keys, clocks and tombstones in total), while the
       replication is paused (a failover), after a merge during the first full sync of the replica, and a replica whose output buffer has no space for the keys (3/4 of
       `client-output-buffer-limit replica`). A plain replica of an older version always does it, and so does each replica behind
       it: update the plain replicas too.
     - A plain replica does a full sync again and again. What you see: on its primary `mm_merge_replid_changes` and `sync_full` grow
       together, and `mm_merged_fallbacks` too (or the replica has an older version). The cause: a merge that cannot go into the
       stream gives an online plain replica a full sync of all keys. Each of these syncs ends, but the data of the replica can be up to two full syncs old, and the replica does not
-      serve its data while it loads. What to do: read the reason in the log of the primary, set a larger `repl-backlog-size` if the
-      keys are too large for it, and make merges rare. A merge repairs a link that lost frames, so give the queues and the
+      serve its data while it loads. What to do: read the reason in the log of the primary, set a `repl-backlog-size` of 20mb if it is smaller and
+      the keys are too large, and make merges rare. A merge repairs a link that lost frames, so give the queues and the
       backlog the space for the longest outage of a link: a larger `rreplay-pending-max-memory` and `rreplay-pending-max-entries` (the lower
       limit counts) and a larger `repl-backlog-size`, on each multi-master node. Look for a link that goes up
       and down (`replay_pending_dropped` of the upstream lines in `INFO multimaster`).

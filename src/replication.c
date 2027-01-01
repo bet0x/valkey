@@ -22931,9 +22931,13 @@ static struct {
     const char *why;
 } mm_merged_set;
 
-/* The largest command with merged keys: half of the backlog, so a replica that lost its link can continue after it. */
+/* The largest command with merged keys: half of the backlog, so a replica that lost its link can continue after it, and at
+ * most MM_MERGED_BYTES_MAX, also for the memory of the values (the payload can be compressed): the node makes the command in
+ * one step, and the replica runs it in one step. */
+#define MM_MERGED_BYTES_MAX (10 * 1024 * 1024)
 static size_t mmMergedLimit(void) {
-    return server.repl_backlog_size > 0 ? (size_t)server.repl_backlog_size / 2 : 0;
+    size_t limit = server.repl_backlog_size > 0 ? (size_t)server.repl_backlog_size / 2 : 0;
+    return limit < MM_MERGED_BYTES_MAX ? limit : MM_MERGED_BYTES_MAX;
 }
 
 static void mmMergedSetFree(void) {
@@ -23026,9 +23030,9 @@ static void mmMergedNoteFuncs(void) {
     mm_merged_set.funcs = 1;
 }
 
-/* Return 1 if the value and the element state of the key are too large for a command of limit bytes, without making the
- * payload: a large value would stop the node for the time of its DUMP. */
-static int mmMergedKeyTooLarge(sds mvcc_key, size_t limit) {
+/* The estimated memory of the value and of the element state of the key, without making the payload: a large value would stop
+ * the node for the time of its DUMP. */
+static size_t mmMergedKeySize(sds mvcc_key) {
     uint64_t dbid_be;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
     int dbid = (int)ntohu64(dbid_be);
@@ -23038,13 +23042,13 @@ static int mmMergedKeyTooLarge(sds mvcc_key, size_t limit) {
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     if (ee) size += ((mvccKeyElems *)dictGetVal(ee))->charge;
     decrRefCount(key);
-    return size > limit;
+    return size;
 }
 
 /* Make the record of the keys that the merge changed, without the REPLID item. Return its size, or 0 if the merge cannot
  * go into the stream: a change without an item, or a record above the limit. The reason is in the log. */
 static size_t mmMergedBuild(mvccStateRecord *r) {
-    size_t limit = mmMergedLimit(), bytes = 0;
+    size_t limit = mmMergedLimit(), bytes = 0, memory = 0;
     if (!mm_merged_set.on) return 0;
     mm_merged_notes = 0;
     if (mm_merged_set.why == NULL && isPausedActions(PAUSE_ACTION_REPLICA)) mmMergedNoteOther("the replication is paused");
@@ -23062,7 +23066,9 @@ static size_t mmMergedBuild(mvccStateRecord *r) {
         dictIterator *di = mm_merged_set.keys ? dictGetIterator(mm_merged_set.keys) : NULL;
         dictEntry *de;
         while (di && bytes <= limit && (de = dictNext(di)) != NULL) {
-            if (mmMergedKeyTooLarge(dictGetKey(de), limit)) {
+            size_t size = mmMergedKeySize(dictGetKey(de));
+            memory += size;
+            if (size > limit || memory > MM_MERGED_BYTES_MAX) {
                 bytes = limit + 1;
                 break;
             }
@@ -23071,7 +23077,7 @@ static size_t mmMergedBuild(mvccStateRecord *r) {
         }
         if (di) dictReleaseIterator(di);
         for (; counted < r->argc && bytes <= limit; counted++) bytes += stringObjectLen(r->argv[counted]) + 16;
-        if (bytes > limit) mmMergedNoteOther("the changed keys are too large for the replication backlog");
+        if (bytes > limit) mmMergedNoteOther("the changed keys are too large");
     }
     if (mm_merged_set.why == NULL) return bytes;
     mvccStateRecordReset(r);
@@ -49487,6 +49493,7 @@ static void replicationMMAfterMerge(void) {
     mmMergePushPeers();
     mvccStateRecord r = {0};
     if (mmMergedOldLoads()) mmMergedNoteOther("a replica of an older version loads the RDB of a dual channel sync");
+    monotime start = getMonotonicUs();
     size_t bytes = mmMergedBuild(&r);
     if (mm_merged_set.why) {
         server.mm_merged_fallbacks++;
@@ -49541,6 +49548,7 @@ static void replicationMMAfterMerge(void) {
     mvccStateRecordReset(&r);
     zfree(r.argv);
     mmMergedSetFree();
+    latencyAddSampleIfNeeded("mm-merged-keys", (ustime_t)(getMonotonicUs() - start));
     if (bytes) serverLog(LL_NOTICE, "MM merge: %d plain replicas get the changes in the stream (%lu keys, %zu bytes).", taken, keys, bytes);
     serverLog(LL_NOTICE, "MM merge: %llu changes. New replication ID %s; %lu replicas must do a full sync.",
               mm_merge_changes, server.replid, disconnected);
