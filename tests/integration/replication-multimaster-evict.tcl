@@ -750,12 +750,17 @@ start_server [list overrides {save {} active-replica yes multi-master yes replic
 }
 
 # The memory of the tombstone counters is part of the memory of an eviction. It must be small: performEvictions() goes on
-# until the evictions free more memory than they use.
+# until the evictions free more memory than they use. The keys of the open epochs are in used_memory, but they do not count for
+# maxmemory: the limit of the test is below the memory that counts.
 start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
     test {MM eviction: the first evictions of a database remove only the keys that the memory limit needs} {
+        wait_for_condition 300 100 {[r set e:first:0 v] eq {OK} && [status r mm_epoch_keys] > 0} else {fail "no epoch has the key"}
         for {set i 0} {$i < 1000} {incr i} {r set e:first:$i [string repeat x 1000]}
         r config set maxmemory-policy allkeys-random
-        r config set maxmemory [expr {[s used_memory] - 100000}]
+        set info [r info memory]
+        set other [getInfoProperty $info mem_not_counted_for_evict]
+        assert_morethan $other 50000
+        r config set maxmemory [expr {[getInfoProperty $info used_memory] - $other - 100000}]
         assert_equal OK [r set e:first:new v]
         r config set maxmemory 0
         assert_morethan [status r mvcc_tombstones] 0
