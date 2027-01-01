@@ -1142,4 +1142,56 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         }
         assert {[mmca_move_merges {0 1 3 4}] > $merges}
     }
+
+    test "MM cluster away: the same after a clean restart of all primaries between the move of the slots and the return of the links" {
+        set both {}
+        foreach tag [mmca_tags 0 20] {
+            if {[mmca_slot_owners 3 [R 3 CLUSTER KEYSLOT "{$tag}"]] == [srv -3 port] && $tag ne $stay} {lappend both $tag}
+        }
+        lassign $both tb ta
+        # Cluster B starts from the AOF with the mark of a clean shutdown, cluster A from the RDB.
+        foreach i $B {
+            R $i CONFIG SET appendonly yes
+            waitForBgrewriteaof [srv -$i client]
+        }
+        # A restart reads the config without the passwords of the cut.
+        foreach i {0 1 3 4} {R $i CONFIG REWRITE}
+        mmca_cut {0 1 2} {3 4 5}
+        foreach tag [list $ta $tb] {
+            for {set i 0} {$i < 10} {incr i} {
+                R 0 SET "{$tag}c:$i" c
+                R 3 SET "{$tag}d:$i" d
+            }
+        }
+        mmca_move $ta 0 1
+        mmca_move $tb 3 4
+        mmca_pad [concat $A $B]
+        foreach i {0 1 3 4} pass {passa passa passb passb} {
+            restart_server -$i true false 1 save
+            R $i CONFIG SET primaryauth $pass
+            R $i CONFIG SET requirepass $pass
+            wait_for_condition 200 50 {[CI $i cluster_state] eq "ok"} else {fail "the cluster of node $i is not ok"}
+            assert_equal 0 [s -$i mm_restart_repair]
+            assert_equal [expr {$i in $B}] [count_log_message -$i "the AOF ends with the mark of a clean shutdown .*:"]
+            assert_equal 1 [count_log_message -$i "the owners of the slots of this node at the last clean shutdown are loaded"]
+        }
+        assert_equal 0 [mmca_sum {0 1 3 4} active_upstream_runtime_links]
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {20 20} [list [mmca_count $c "{$ta}\[cd\]:*"] [mmca_count $c "{$tb}\[cd\]:*"]]
+        }
+
+        # A restart without a move asks for no merge.
+        mmca_maps_read {0 1 3 4}
+        set merges [mmca_move_merges {0 1 3 4}]
+        # A merge with changes needs an AOF rewrite before the next mark.
+        R 4 BGREWRITEAOF
+        waitForBgrewriteaof [srv -4 client]
+        foreach i {0 4} {restart_server -$i true false 1 save}
+        wait_for_condition 200 100 {[mmca_sum {0 1 3 4} active_upstream_runtime_links] == 8} else {fail "the links are not up after the restart"}
+        assert_equal {0 0} [list [s 0 mm_restart_repair] [s -4 mm_restart_repair]]
+        mmca_maps_read {0 4}
+        assert_equal $merges [mmca_move_merges {0 1 3 4}]
+    }
 }

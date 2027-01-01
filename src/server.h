@@ -2151,6 +2151,7 @@ typedef struct rdbSaveInfo {
     sds mm_mesh_left_aux;                          /* mm-mesh-left AUX value: "*" or "<origin>:<drop-time>,...". */
     sds mm_dead_nodes_aux;                         /* mm-dead-nodes AUX value: "<node-id>:<clock>:<gc>,..." (cluster mode). */
     sds mm_peer_nodes_aux;                         /* mm-peer-nodes AUX value: the text of mm-peers.local. */
+    sds mm_slot_owners_aux;                        /* mm-slot-owners AUX value (replicationMMSlotOwnersAux()). */
     sds mm_slot_applied_aux;                       /* mm-slot-applied AUX value: the replay ids of each origin and slot. */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
@@ -4357,6 +4358,7 @@ void replicationMMSlotGained(int slot);
 sds replicationMMMeshLeftAux(void);
 sds replicationMMDeadNodesAux(void);
 sds replicationMMPeerNodesAux(void);
+sds replicationMMSlotOwnersAux(void);
 void replicationMMPeerNodesLoad(const rdbSaveInfo *rsi);
 sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);

@@ -1539,6 +1539,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_dead_nodes_aux = NULL;
     sdsfree(rsi->mm_peer_nodes_aux);
     rsi->mm_peer_nodes_aux = NULL;
+    sdsfree(rsi->mm_slot_owners_aux);
+    rsi->mm_slot_owners_aux = NULL;
     sdsfree(rsi->mm_slot_applied_aux);
     rsi->mm_slot_applied_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
@@ -2041,6 +2043,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         if (peers) {
             int ret = rdbSaveAuxField(rdb, "mm-peer-nodes", 13, peers, sdslen(peers));
             sdsfree(peers);
+            if (ret == -1) return -1;
+        }
+        sds owners = replicationMMSlotOwnersAux();
+        if (owners) {
+            int ret = rdbSaveAuxField(rdb, "mm-slot-owners", 14, owners, sdslen(owners));
+            sdsfree(owners);
             if (ret == -1) return -1;
         }
         if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0) {
@@ -4771,6 +4779,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_peer_nodes_aux);
             rsi->mm_peer_nodes_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-slot-owners")) {
+        if (rsi) {
+            sdsfree(rsi->mm_slot_owners_aux);
+            rsi->mm_slot_owners_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
         if (rsi) {

@@ -32171,6 +32171,7 @@ typedef struct mmSlotMove {
     char to[CLUSTER_NAMELEN + 1];
     char origin[CONFIG_RUN_ID_SIZE + 1];
     uint64_t time;
+    time_t since; /* The time of the change in seconds (pc->map_time). */
     int out_lost;
     int out_done;
     int in_lost;
@@ -32224,7 +32225,10 @@ typedef struct mmPeerCluster {
     long long relay_progress_ms;
     mmFlowSource mm_flow;
     list *gone;
-    list *moves;         /* mmSlotMove */
+    list *moves;    /* mmSlotMove */
+    int last_count; /* The owners of the slots of this node at the last clean shutdown (mmPeerClusterLastLoad()). */
+    mmPeerNode *last;
+    int16_t *last_owner;
     long long dead_read; /* Monotonic ms of the last read of CLUSTER NODES for mm-dead-node-timeout, 0: none. */
     int nodes_sent;
     sds nodes_reply;
@@ -32727,6 +32731,7 @@ sds replicationMMClusterSyncedAux(void) {
 }
 
 static void mmClusterDeadLoad(const rdbSaveInfo *rsi);
+static sds mm_slot_owners_loaded;
 
 /* Keep the synced origins of the RDB loaded at startup. mmClusterStartupRepair() uses them only if the RDB is the last
  * save before a shutdown. Also load the progress values of the convergence check of the RDB (mm-slot-applied) for the
@@ -32742,6 +32747,8 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     mmMeshLeftLoad(rsi);
     mmClusterDeadLoad(rsi);
     replicationMMPeerNodesLoad(rsi);
+    sdsfree(mm_slot_owners_loaded);
+    mm_slot_owners_loaded = mmClusterProto() && rsi && rsi->mm_slot_owners_aux && !mmRdbIsForeign(rsi) ? sdsdup(rsi->mm_slot_owners_aux) : NULL;
 }
 
 /* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
@@ -32763,6 +32770,8 @@ static void mmClusterStartupRepair(void) {
             if (isValidReplicationUUID(parts[i])) mmClusterSyncedAdd(parts[i]);
         if (parts) sdsfreesplitres(parts, count);
     } else if (server.multi_master_config && server.active_replica) {
+        sdsfree(mm_slot_owners_loaded);
+        mm_slot_owners_loaded = NULL;
         server.mm_restart_repair = 1;
         mm_restart_repair_since = time(NULL);
         serverLog(LL_WARNING, "Multi-master: the data was not loaded from the last save before a shutdown, so queued frames can be lost. "
@@ -37047,6 +37056,8 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
     mmPeerClusterFreeNodes(pc->saved, pc->saved_count);
+    mmPeerClusterFreeNodes(pc->last, pc->last_count);
+    zfree(pc->last_owner);
     mmPeerClusterFreeNodes(pc->check_missed, pc->check_missed_count);
     sdsfree(pc->saved_lineage);
     sdsfree(pc->saved_lost);
@@ -37505,6 +37516,7 @@ static mmSlotMove *mmPeerClusterMoveAdd(mmPeerCluster *pc, const char *from, con
     if (origin) valkey_strlcpy(m->origin, origin, sizeof(m->origin));
     m->time = (uint64_t)ustime();
     if (m->time < server.mvcc_clock) m->time = server.mvcc_clock;
+    m->since = server.unixtime;
     if (m->out_done) m->out_lost = m->out_done = 0;
     if (m->in_done) m->in_lost = m->in_done = 0;
     return m;
@@ -37568,6 +37580,108 @@ static void mmPeerClusterMoveNote(mmPeerCluster *pc, mmPeerNode *nodes, int coun
 /* The slots of this node at the last check of mmClusterMoveGained(). */
 static unsigned char mm_cluster_own_last[CLUSTER_SLOTS / 8];
 static int mm_cluster_own_last_known = 0;
+static sds mm_slot_owners_loaded = NULL; /* The mm-slot-owners AUX value of the last clean shutdown. */
+
+/* The first map of a peer cluster after a clean restart: note each node that now owns a slot of this node and did not own it at
+ * the shutdown, or for which a note was open then. This node did not see the move, so it does not know if the old owner lost
+ * frames: the two nodes merge. No nodes (the peer is a standalone node now): only forget the old owners. */
+static void mmPeerClusterMoveStart(mmPeerCluster *pc, mmPeerNode *nodes, int count, const int16_t *owner) {
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    unsigned char *seen = zcalloc(count + 1);
+    for (int slot = 0; count && slot < CLUSTER_SLOTS; slot++) {
+        int a = pc->last_owner[slot], b = owner[slot];
+        if (!(own[slot / 8] & (1 << (slot % 8))) || b < 0 || seen[b] || (a >= 0 && !strcmp(pc->last[a].id, nodes[b].id))) continue;
+        seen[b] = 1;
+        mmSlotMove *m = mmPeerClusterMoveAdd(pc, "", nodes[b].id, NULL);
+        m->out_lost = m->in_lost = 1;
+    }
+    zfree(seen);
+    mmPeerClusterFreeNodes(pc->last, pc->last_count);
+    zfree(pc->last_owner);
+    pc->last = NULL;
+    pc->last_count = 0;
+    pc->last_owner = NULL;
+}
+
+/* The mm-slot-owners AUX value, NULL if there is none: a line for each peer cluster, "<seed-host> <seed-port> <id>,<id>...
+ * <first>-<last>:<index of the id>,...", with the owners of the slots of this node. A slot has no owner here if its owner can
+ * lack frames or this node can lack frames of it: the slot has an open note (mmSlotMove), this node got it a moment ago,
+ * or frames wait for a map (pc->moved, they are not in the RDB) or for the repair (pc->repair). Before the first map of this
+ * process, the value is that of the last shutdown. An older version ignores this field. */
+sds replicationMMSlotOwnersAux(void) {
+    if (!mmClusterActive() || server.mm_peer_clusters == NULL) return NULL;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int i = 0; mm_cluster_own_last_known && i < CLUSTER_SLOTS / 8; i++) own[i] &= mm_cluster_own_last[i];
+    sds aux = sdsempty();
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        int lost = pc->repair || listLength(pc->moved) > 0;
+        int count = pc->owner ? pc->nodes_count : pc->last_count;
+        mmPeerNode *nodes = pc->owner ? pc->nodes : pc->last;
+        const int16_t *owner = pc->owner ? pc->owner : pc->last_owner;
+        if (pc->standalone_map || (owner == NULL && !lost)) continue;
+        sds ids = sdsempty(), ranges = sdsempty();
+        unsigned char *open = zcalloc(count + 1);
+        for (int i = 0; i < count; i++) {
+            ids = sdscatfmt(ids, "%s%s", i ? "," : "", nodes[i].id);
+            listIter mi;
+            listNode *mn;
+            listRewind(pc->moves, &mi);
+            while ((mn = listNext(&mi)) != NULL)
+                if (!strcmp(((mmSlotMove *)listNodeValue(mn))->to, nodes[i].id)) open[i] = 1;
+        }
+        for (int slot = 0; !lost && slot < CLUSTER_SLOTS; slot++) {
+            int idx = own[slot / 8] & (1 << (slot % 8)) ? owner[slot] : -1;
+            if (idx < 0 || open[idx]) continue;
+            int first = slot;
+            while (slot + 1 < CLUSTER_SLOTS && (own[(slot + 1) / 8] & (1 << ((slot + 1) % 8))) && owner[slot + 1] == idx) slot++;
+            ranges = sdscatfmt(ranges, "%s%i-%i:%i", sdslen(ranges) ? "," : "", first, slot, idx);
+        }
+        zfree(open);
+        aux = sdscatrepr(aux, pc->seed_host, sdslen(pc->seed_host));
+        aux = sdscatfmt(aux, " %i %s %s\n", pc->seed_port, sdslen(ids) ? ids : "-", sdslen(ranges) ? ranges : "-");
+        sdsfree(ids);
+        sdsfree(ranges);
+    }
+    if (sdslen(aux)) return aux;
+    sdsfree(aux);
+    return NULL;
+}
+
+/* A new entry of multi-master-peers after a start: take the owners of its slots from the last clean shutdown. No line for it (an
+ * older version wrote the RDB): a move is not known, as before. */
+static void mmPeerClusterLastLoad(mmPeerCluster *pc) {
+    if (mm_slot_owners_loaded == NULL) return;
+    int lines = 0;
+    sds *line = sdssplitlen(mm_slot_owners_loaded, sdslen(mm_slot_owners_loaded), "\n", 1, &lines);
+    for (int l = 0; l < lines && pc->last_owner == NULL; l++) {
+        int argc = 0;
+        sds *argv = sdssplitargs(line[l], &argc);
+        if (argv && argc >= 4 && !strcasecmp(argv[0], pc->seed_host) && atoi(argv[1]) == pc->seed_port) {
+            int ids = 0, ranges = 0;
+            sds *id = sdssplitlen(argv[2], sdslen(argv[2]), ",", 1, &ids);
+            for (int i = 0; i < ids && sdslen(id[i]) == CLUSTER_NAMELEN; i++) mmPeerNodeAdd(&pc->last, &pc->last_count, id[i], "", 0, 0);
+            pc->last_owner = zmalloc(sizeof(int16_t) * CLUSTER_SLOTS);
+            for (int slot = 0; slot < CLUSTER_SLOTS; slot++) pc->last_owner[slot] = -1;
+            sds *range = sdssplitlen(argv[3], sdslen(argv[3]), ",", 1, &ranges);
+            for (int i = 0; i < ranges; i++) {
+                int first, last, idx;
+                if (sscanf(range[i], "%d-%d:%d", &first, &last, &idx) != 3 || first < 0 || last >= CLUSTER_SLOTS || idx < 0 || idx >= pc->last_count) continue;
+                for (int slot = first; slot <= last; slot++) pc->last_owner[slot] = idx;
+            }
+            sdsfreesplitres(id, ids);
+            sdsfreesplitres(range, ranges);
+            serverLog(LL_NOTICE, "Peer cluster %s:%d: the owners of the slots of this node at the last clean shutdown are loaded.", pc->seed_host, pc->seed_port);
+        }
+        if (argv) sdsfreesplitres(argv, argc);
+    }
+    sdsfreesplitres(line, lines);
+}
 
 /* This node got slots from another node of its cluster. The last owner can have lost frames for the owners of the slots in
  * the peer clusters, and this node does not know it: see mmPeerClusterMoveCheck(). A promotion has its own repair
@@ -37596,13 +37710,14 @@ static void mmClusterMoveGained(const unsigned char *own) {
 
 /* The state of the frames of a note that is not lost yet:
  * - out: no frame is lost when the claim of this node passes the time of the note
- * - in: the same with the claim of the old owner, or the old owner left with all its frames sent (mm-unlink)
- * - slots that this node got: the link to the owner is up and has no loss, so there was no cut. A map that cannot be read
- *   shows a cut. */
+ * - in: the same with the claim of the old owner. If its progress is gone (mm-unlink), this node cannot know it: lost
+ * - slots that this node got: the link to the owner is up, and a map read that came later than the change was good, so there
+ *   was no cut at the change. A map that cannot be read shows a cut. The link alone does not show it: a cut that began a
+ *   moment ago is not detected yet, and if the slot moved in both clusters, the peer node does not know the loss either. */
 static void mmSlotMoveState(mmPeerCluster *pc, mmSlotMove *m, valkeyUpstreamRuntime *to) {
     if (m->from[0] == '\0') {
         if (pc->error) m->out_lost = m->in_lost = 1;
-        if (pc->error || !upstreamRuntimeLinkIsUp(to)) return;
+        if (pc->error || pc->map_time <= m->since || !upstreamRuntimeLinkIsUp(to)) return;
         if (!m->out_lost) m->out_done = 1;
         if (!m->in_lost) m->in_done = 1;
         return;
@@ -37616,8 +37731,8 @@ static void mmSlotMoveState(mmPeerCluster *pc, mmSlotMove *m, valkeyUpstreamRunt
         sds origin = sdsnew(m->origin);
         mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
         sdsfree(origin);
-        m->in_lost = p && p->gap;
-        if (!m->in_lost && (p == NULL || p->clock >= m->time)) m->in_done = 1;
+        m->in_lost = p == NULL || p->gap;
+        if (!m->in_lost && p->clock >= m->time) m->in_done = 1;
     }
 }
 
@@ -37889,6 +38004,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
         (strcmp(pc->nodes[0].host, nodes[0].host) || pc->nodes[0].port != nodes[0].port))
         mmPeerClusterStandaloneReplaced(pc, &pc->nodes[0], &nodes[0]);
     if (!standalone && !pc->standalone_map && pc->owner) mmPeerClusterMoveNote(pc, nodes, count, owner);
+    if (pc->last_owner) mmPeerClusterMoveStart(pc, nodes, standalone ? 0 : count, owner);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     zfree(pc->owner);
     pc->nodes = nodes;
@@ -38571,6 +38687,7 @@ static void mmClusterSyncPeerList(void) {
             serverLog(LL_NOTICE, "Peer cluster %s:%d added.", pc->seed_host, pc->seed_port);
             mmPeerClusterSavedFind(pc);
             pc->repair = pc->saved_count == 0;
+            mmPeerClusterLastLoad(pc);
         }
         listAddNodeTail(server.mm_peer_clusters, pc);
         sdsfree(host);
@@ -38587,6 +38704,8 @@ static void mmClusterSyncPeerList(void) {
         mm_peer_nodes_dirty = 1;
         sdsfree(mm_peer_nodes_rdb);
         mm_peer_nodes_rdb = NULL;
+        sdsfree(mm_slot_owners_loaded);
+        mm_slot_owners_loaded = NULL;
     }
     if (listLength(old)) mmPeerNodesSave();
     listRelease(old);
