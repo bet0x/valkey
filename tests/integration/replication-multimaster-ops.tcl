@@ -5377,7 +5377,9 @@ proc mmo_sl_send {c keys late} {
 # (mm_ops_pending_keys), and client commands, a link drop and a plain replica see the result of the clock order. The
 # first test turns the direct rewind off, so the rewind of each key takes longer than one slice (one key in each
 # iteration). It counts the rewinds of an iteration (mm_link_iteration_max_rewinds), not its time: a stop of the host in
-# an iteration makes its time longer, but not its rewinds.
+# an iteration makes its time longer, but not its rewinds. The link can stop its input at the end of a slice before it
+# read all frames of the batch, so the other tests keep the frames pending (DEBUG MM-OPS-HOLD) until the
+# node has all of them.
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no}} {
     set R [srv -1 client]
@@ -5433,7 +5435,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set cl [valkey_deferring_client 0]
         $cl select 9
         $cl read
+        assert_equal OK [$M debug mm-ops-hold 1]
         set rids [mmo_sl_send $c {0 1 2 3 4 5} {25 110 y}]
+        wait_for_condition 1000 10 {[s mm_ops_pending_keys] == 6} else {fail "the late frames did not wait"}
         $cl get o:sl5
         $cl info
         $cl append o:sl5 !
@@ -5454,6 +5458,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$cl read]
         assert_equal QUEUED [$cl read]
         assert_equal [list [mmo_sl_want $n [lindex $late 4]]] [$cl read]
+        assert_equal OK [$M debug mm-ops-hold 0]
         mm_peer_acks $c $rids
         $c close
         $cl close
@@ -5469,8 +5474,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $c read
         $c replconf capa rreplay-peer
         $c read
+        assert_equal OK [$M debug mm-ops-hold 1]
         mmo_sl_send $c {0 1 2 3 4} {35 120 w}
+        wait_for_condition 1000 10 {[s mm_ops_pending_keys] == 5} else {fail "the late frames did not wait"}
         $c close
+        assert_equal OK [$M debug mm-ops-hold 0]
         for {set k 0} {$k < 5} {incr k} {
             lset late $k [concat [lindex $late $k] [list [list 35 120 w$k]]]
         }
@@ -5495,7 +5503,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $cl read
         $M eval {return redis.call('get', KEYS[1])} 1 o:sl4
         $M eval {return redis.call('get', 'o:sl3')} 0
+        assert_equal OK [$M debug mm-ops-hold 1]
         set rids [mmo_sl_send $c {0 1 2 3 4} {45 130 v}]
+        wait_for_condition 1000 10 {[s mm_ops_pending_keys] == 5} else {fail "the late frames did not wait"}
         $cl eval {return redis.call('get', KEYS[1])} 1 o:sl4
         $cl info multimaster
         $cl eval {return redis.call('get', 'o:sl3')} 0
@@ -5506,6 +5516,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [mmo_sl_want $n [lindex $late 4]] [$cl read]
         assert_morethan [getInfoProperty [$cl read] mm_ops_pending_keys] 0
         assert_equal [mmo_sl_want $n [lindex $late 3]] [$cl read]
+        assert_equal OK [$M debug mm-ops-hold 0]
         mm_peer_acks $c $rids
         $c close
         $cl close
@@ -5530,8 +5541,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set cl [valkey_deferring_client 0]
         $cl select 9
         $cl read
+        assert_equal OK [$M debug mm-ops-hold 1]
         set rids [mmo_sl_send $c {0 1 2 3 4} {55 140 u}]
-        wait_for_condition 1000 1 {[s mm_ops_pending_keys] > 0} else {fail "the late frames did not wait"}
+        wait_for_condition 1000 10 {[s mm_ops_pending_keys] == 5} else {fail "the late frames did not wait"}
         $cl info multimaster
         $cl latency latest
         $cl slowlog len
@@ -5560,6 +5572,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [getInfoProperty $before mm_ops_rewinds] [getInfoProperty $after mm_ops_rewinds]
         assert_equal {} $events
         assert_equal 0 [getInfoProperty $flushed mm_ops_pending_keys]
+        assert_equal OK [$M debug mm-ops-hold 0]
         mm_peer_acks $c $rids
         $c close
         $cl close
