@@ -4591,6 +4591,8 @@ int VM_GetOpenKeyModesAll(void) {
 static void moduleCloseKey(ValkeyModuleKey *key) {
     int signal = SHOULD_SIGNAL_MODIFIED_KEYS(key->ctx);
     if ((key->mode & VALKEYMODULE_WRITE) && signal) signalModifiedKey(key->ctx->client, key->db, key->key);
+    if ((key->mode & VALKEYMODULE_WRITE) && !signal && server.mm_kept)
+        replicationMMKeptKeyChanged(key->db, key->key, dbFind(key->db, objectGetVal(key->key)));
     if (key->value) {
         if (key->iter) moduleFreeKeyIterator(key);
         switch (objectGetType(key->value)) {

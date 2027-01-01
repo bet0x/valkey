@@ -5967,6 +5967,37 @@ void mmOpsClear(int lazy) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* A key changed while no one maintains the logs (server.mm_kept): its log does not give its value any more. */
+void mmOpsKeptChanged(serverDb *db, robj *key) {
+    if (mmo.applying || mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
+    mmoKeyDrop(db->id, key, server.lazyfree_lazy_server_del);
+}
+
+/* A flush of the database dbid (-1: all), or SWAPDB, while no one maintains the logs: its logs and GC marks go. */
+void mmOpsKeptFlushed(int dbid, int lazy) {
+    if (dbid == -1) {
+        mmOpsClear(lazy);
+        return;
+    }
+    uint64_t be = htonu64((uint64_t)dbid);
+    dict *tables[2] = {mmo.keys, mmo.marks};
+    for (int i = 0; i < 2; i++) {
+        if (tables[i] == NULL) continue;
+        list *victims = listCreate();
+        dictIterator *di = dictGetIterator(tables[i]);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds mk = dictGetKey(de);
+            if (sdslen(mk) >= sizeof(be) && !memcmp(mk, &be, sizeof(be))) listAddNodeTail(victims, sdsdup(mk));
+        }
+        dictReleaseIterator(di);
+        if (i == 0)
+            mmoDropLogs(victims, lazy);
+        else
+            mmoMarkDropVictims(victims);
+    }
+}
+
 static mmoKey *mmoFindComposed(const char *mvcc_key, size_t len) {
     if (mmo.keys == NULL) return NULL;
     sds mk = sdsnewlen(mvcc_key, len);

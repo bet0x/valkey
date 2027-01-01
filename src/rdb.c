@@ -2164,6 +2164,7 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
     if (replicationMMFuncSaveAux(rdb) == -1) return -1;
     if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
+    if (server.mm_kept && rdbSaveAuxFieldStrInt(rdb, "mm-kept", 1) == -1) return -1;
     if (rdbSaveMMNodeAuxFields(rdb, rdbflags) == -1) return -1;
     return 1;
 }
@@ -4588,6 +4589,8 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             memcpy(rsi->mm_origin_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-rules")) {
         if (rsi) rsi->mm_rules = atoi(objectGetVal(auxval)) == 1;
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-kept")) {
+        if (rsi) rsi->mm_kept = atoi(objectGetVal(auxval)) == 1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
         if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
             memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);

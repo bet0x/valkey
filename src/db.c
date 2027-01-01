@@ -239,6 +239,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0, server.lazyfree_lazy_server_del);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, NULL, val, server.lazyfree_lazy_server_del);
+    if (server.mm_kept) replicationMMKeptKeyChanged(db, key, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     *valref = val;
@@ -434,6 +435,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     if (server.mm_list_tracking) mmListKeyChanged(db, key, old, new, 0, server.lazyfree_lazy_server_del);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, old, new);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, old, new, server.lazyfree_lazy_server_del);
+    if (server.mm_kept) replicationMMKeptKeyChanged(db, key, new);
 
     /* For efficiency, let the I/O thread that allocated an object also deallocate it. */
     if (tryOffloadFreeObjToIOThreads(old) == C_OK) {
@@ -551,6 +553,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL, (flags & DB_FLAG_KEY_EXPIRED) != 0);
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL, async);
+        if (server.mm_kept) replicationMMKeptKeyChanged(db, key, NULL);
         if (flags & DB_FLAG_KEY_EXPIRED)
             replicationMMKeyExpiredHere(db->id, key);
         else if ((flags & DB_FLAG_KEY_EVICTED) || server.mm_local_removes)
@@ -864,9 +867,11 @@ long long dbTotalServerKeyCount(void) {
 /* Note that the 'c' argument may be NULL if the key was modified out of
  * a context of a client.
  * In a multi-master merge the key also gets a keyspace notification at the end of the merge (replicationMMMergeKeyChanged()),
- * but not for the write of a client command that runs during the merge. */
+ * but not for the write of a client command that runs during the merge.
+ * While multi-master is off, the kept list state and log of partial writes of the key go here (server.mm_kept). */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
     if (server.mm_merging > 0 && !server.mm_merge_serving) replicationMMMergeKeyChanged(db, key);
+    if (server.mm_kept) replicationMMKeptKeyChanged(db, key, dbFind(db, objectGetVal(key)));
     touchWatchedKey(db, key);
     bgIteration_keyModified(db->id, objectGetVal(key));
     /* Under reply blocking the tracking invalidation is held until the write
@@ -879,6 +884,7 @@ void signalModifiedKey(client *c, serverDb *db, robj *key) {
 
 void signalFlushedDb(int dbid, int async) {
     int startdb, enddb;
+    if (server.mm_kept) replicationMMKeptFlushed(dbid, async);
     if (dbid == -1) {
         startdb = 0;
         enddb = server.dbnum - 1;
@@ -1932,6 +1938,7 @@ int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
     bgIteration_swapdb(id1, id2);
+    if (server.mm_kept) replicationMMKeptSwapped(id1, id2);
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;

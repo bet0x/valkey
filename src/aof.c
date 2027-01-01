@@ -3512,6 +3512,7 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
         }
     }
 
+    replicationMMKeptLoadDone();
     if (server.mm_list_tracking) mmListLoadDone();
     server.aof_current_size = total_size;
     /* Ideally, the aof_rewrite_base_size variable should hold the size of the

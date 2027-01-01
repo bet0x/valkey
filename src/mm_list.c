@@ -69,7 +69,9 @@ typedef struct mmlPendingSet {
  * removed: the list was removed and it is not known yet if the delete is a write with a clock (1, or 2 if the caller
  * frees the old state without the lazy free thread): the state keeps the base clock, the tombstones and the bounds until
  * mmlResolve() (a delete) or mmlLocalRemoved() (no delete).
- * announce: the state goes to the AOF as a full state (mmListAofAnnounce()). */
+ * announce: the state goes to the AOF as a full state (mmListAofAnnounce()).
+ * unknown: the base IDs are for data of unknown origin (written while multi-master was off). They name no element of
+ * another node, also not with the same base clock: a merge joins the lists by value (mmListMerge()). */
 typedef struct mmListState {
     mmlChunk *chunks;
     size_t nchunks;
@@ -84,6 +86,7 @@ typedef struct mmListState {
     int evicted;
     int removed;
     int announce;
+    int unknown;
     uint64_t floor;
     int has_bounds;
     mmlId lo;
@@ -146,6 +149,11 @@ static struct {
     int gc_cycle_removed;
     int propagating;
     uint64_t sets_gone;
+    int off_cleared;
+    int off_check;
+    unsigned long off_cursor;
+    unsigned char *off_dbs;
+    unsigned long long merge_joined;
 } mml;
 
 
@@ -183,6 +191,7 @@ static void mmlPendingSetEntryFree(void *entry) {
 
 static void mmlStateFree(mmListState *st);
 static void mmlGcBigClear(void);
+static robj *mmlStateList(const mmListState *st);
 
 static void mmlStateEntryFree(void *entry) {
     dictEntry *de = entry;
@@ -1177,7 +1186,7 @@ static dictType mmlStateMemDictType = {
 /* Make the sequence of a list of len elements with base IDs. lazy: as mmlStateClear(). */
 static void mmlStateSetBase(mmListState *st, size_t len, int lazy) {
     mmlStateClear(st, lazy);
-    st->native = st->evicted = st->removed = 0;
+    st->native = st->evicted = st->removed = st->unknown = 0;
     size_t first = 0;
     while (first < len) {
         size_t count = len - first > (1UL << 30) ? (1UL << 30) : len - first;
@@ -1575,7 +1584,164 @@ void mmListClear(int lazy) {
     mml.gc_requested = 0;
     mml.gc_requested_more = 0;
     mml.gc_primary_drops = 0;
+    mml.off_check = 0;
     server.mm_list_tracking = server.active_replica && server.multi_master_config;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+/* Give the key mk a state for data of unknown origin: base IDs for the len elements of its list and base clock 0. A
+ * missing key gets the state of an evicted list, so a merge takes the list of the peer. */
+static void mmlStateSetUnknown(mmListState *st, size_t len, int missing) {
+    mmlStateSetBase(st, len, 1);
+    st->base = (mmlClock){0, mmlOrigin("", 0)};
+    st->evicted = missing;
+    st->unknown = !missing;
+    st->pending = 0;
+    st->floor = 0;
+    mmlDigestSync(st);
+}
+
+/* 1 if st says only that its list has len elements of unknown origin. */
+static int mmlStateIsUnknown(const mmListState *st, size_t len) {
+    return st->unknown && st->len == len && (st->nchunks == 0 || (st->nchunks == 1 && st->chunks[0].base)) && st->bvals == NULL &&
+           st->tombs == NULL && st->sets == NULL && st->psets == NULL;
+}
+
+/* A key changed while no one maintains the list states (server.mm_kept); val is its value now, NULL if it is gone. A
+ * list that has a state, or whose next state would take a clock from before the change as base clock, gets the state for
+ * data of unknown origin with its length now, so the state fits the list at each time. The same for a missing key that
+ * still has a key clock. After a MVCCSTATE LISTCLEAR of an older primary the state only goes, as on that primary. */
+void mmListKeptChanged(serverDb *db, robj *key, robj *val) {
+    if (mml.applying) return;
+    sds mk = NULL;
+    mmListState *st = mmlStateGet(db->id, key, 0, &mk);
+    int list = val && val->type == OBJ_LIST;
+    size_t len = list ? listTypeLength(val) : 0;
+    int mark = 0;
+    if (!mml.off_cleared && list) {
+        const char *tie_break = NULL;
+        mvccTieBuf tie_buf;
+        mark = st != NULL || replicationMMKeyResetClock(db->id, key, &tie_break, &tie_buf) != 0;
+    } else if (!mml.off_cleared && val == NULL) {
+        mark = st != NULL && replicationMMKeyHasClock(db->id, key);
+    }
+    if (!mark) {
+        if (st) mmlDropState(mk);
+    } else if (st == NULL || !mmlStateIsUnknown(st, len)) {
+        if (st) {
+            mmSnapBefore(MM_SNAP_LISTS, mk);
+        } else {
+            if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
+            st = zcalloc(sizeof(*st));
+            st->mk = sdsdup(mk);
+            st->gen = ++mml.gen;
+            dictAdd(mml.states, sdsdup(mk), st);
+        }
+        mmlStateSetUnknown(st, len, !list);
+    }
+    sdsfree(mk);
+}
+
+/* A flush of the database dbid (-1: all) while no one maintains the states: its states go. */
+void mmListKeptFlushed(int dbid, int lazy) {
+    if (dbid == -1) {
+        mmListClear(lazy);
+        return;
+    }
+    if (mml.states == NULL) return;
+    dictIterator *di = dictGetSafeIterator(mml.states);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        if (mmlComposedDb(mk, sdslen(mk)) == dbid) mmlDropState(mk);
+    }
+    dictReleaseIterator(di);
+}
+
+/* SWAPDB while no one maintains the states: the states of the two databases go, and mmListKeptResume() gives each list
+ * in them a state for data of unknown origin. */
+void mmListKeptSwapped(int id1, int id2) {
+    mmListKeptFlushed(id1, 1);
+    mmListKeptFlushed(id2, 1);
+    if (mml.off_dbs == NULL) mml.off_dbs = zcalloc(server.dbnum);
+    mml.off_dbs[id1] = mml.off_dbs[id2] = 1;
+}
+
+/* The states get no more updates from now on. */
+void mmListKeptBegin(void) {
+    zfree(mml.off_dbs);
+    mml.off_dbs = NULL;
+    server.mm_list_tracking = 0;
+}
+
+/* on 1: MVCCSTATE LISTCLEAR ALL of an older primary. It has no states, so this replica makes none until multi-master is
+ * on again. The item comes before the RULES item that starts mm_kept. on 0: a full load replaces all states. */
+void mmListKeptCleared(int on) {
+    mml.off_cleared = on;
+}
+
+/* If the number of IDs of st is not the length of its list, or if it waits for its base clock, it becomes the state for
+ * data of unknown origin. Return 1 if it did. */
+static int mmlKeptVerify(mmListState *st) {
+    robj *o = mmlStateList(st);
+    size_t len = o ? listTypeLength(o) : 0;
+    if (!st->pending && st->len == len) return 0;
+    mmSnapBefore(MM_SNAP_LISTS, st->mk);
+    mmlStateSetUnknown(st, len, o == NULL);
+    return 1;
+}
+
+/* Multi-master maintains the states again. The states fit their lists (mmListKeptChanged()), so only the lists that still
+ * waited for their base clock when it went off, and the lists of a database that SWAPDB changed, get work here.
+ * mmListKeptCheck() then compares each state with its list in steps. */
+void mmListKeptResume(void) {
+    if (mml.pending && dictSize(mml.pending)) {
+        dictIterator *di = dictGetIterator(mml.pending);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmListState *st = mmlFindState(dictGetKey(de));
+            if (st && st->pending) mmlKeptVerify(st);
+        }
+        dictReleaseIterator(di);
+        dictEmpty(mml.pending, NULL);
+    }
+    for (int d = 0; mml.off_dbs && d < server.dbnum; d++) {
+        if (!mml.off_dbs[d] || server.db[d] == NULL) continue;
+        kvstoreIterator *it = kvstoreIteratorInit(server.db[d]->keys, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(it, &next)) {
+            robj *o = next;
+            if (o->type != OBJ_LIST) continue;
+            robj *key = createStringObject(objectGetKey(o), sdslen(objectGetKey(o)));
+            mmListKeptChanged(server.db[d], key, o);
+            decrRefCount(key);
+        }
+        kvstoreIteratorRelease(it);
+    }
+    zfree(mml.off_dbs);
+    mml.off_dbs = NULL;
+    mml.off_cleared = 0;
+    mml.off_check = mml.states != NULL;
+    mml.off_cursor = 0;
+    server.mm_list_tracking = 1;
+}
+
+static void mmlKeptCheckOne(void *privdata, void *entry) {
+    mmListState *st = dictGetVal((dictEntry *)entry);
+    if (!st->pending && mmlKeptVerify(st)) *(unsigned long *)privdata += 1;
+}
+
+/* After mmListKeptResume(): compare each state with its list, until the deadline. A state that does not fit would give
+ * wrong elements to a merge, and it shows a write that no hook saw. */
+void mmListKeptCheck(long long deadline) {
+    if (!mml.off_check || server.mm_merging > 0) return;
+    unsigned long bad = 0, i = 0;
+    do {
+        mml.off_cursor = hashtableScan(mml.states, mml.off_cursor, mmlKeptCheckOne, &bad);
+    } while (mml.off_cursor != 0 && ((++i & 15) != 0 || ustime() < deadline));
+    if (mml.off_cursor == 0) mml.off_check = 0;
+    if (bad) serverLog(LL_WARNING, "MM list: %lu lists changed while multi-master was off, and their states did not show it. They are data of unknown origin now.", bad);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2975,7 +3141,7 @@ static int mmlEncoderLate(uint64_t deadline) {
 static void mmlEncodeHead(mmlWriter *w, const mmListState *st) {
     mmlWClock(w, st->base);
     mmlPutU8(&w->body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0) | (st->evicted ? 4 : 0) |
-                                 (st->removed ? 8 : 0) | (st->removed == 2 ? 16 : 0)));
+                                 (st->removed ? 8 : 0) | (st->removed == 2 ? 16 : 0) | (st->unknown ? 32 : 0)));
     mmlPutU64(&w->body, st->floor);
     mmlPutU8(&w->body, (uint8_t)st->has_bounds);
     if (st->has_bounds) {
@@ -3081,7 +3247,7 @@ static void mmlEncoderInit(mmlEncoder *e, const mmListState *st) {
 }
 
 /* Binary form of the state of a key: version, origin table, then the body (base clock, flags (bit 0 pending, bit 1
- * native, bit 2 evicted, bit 3 removed, bit 4 removed without the lazy free), floor, bounds, IDs, tombstones, set
+ * native, bit 2 evicted, bit 3 removed, bit 4 removed without the lazy free, bit 5 unknown), floor, bounds, IDs, tombstones, set
  * clocks, pending sets, base values). Origins in the body are indexes into the table of the encoding.
  * The hashes of the values of inserted IDs are not in it: the load computes them from the list. */
 static sds mmlEncode(const mmListState *st) {
@@ -3218,6 +3384,7 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
     st->native = (flags & 2) != 0;
     st->evicted = (flags & 4) != 0;
     st->removed = flags & 8 ? (flags & 16 ? 2 : 1) : 0;
+    st->unknown = (flags & 32) != 0;
     st->floor = mmlGetN(&r, 8);
     st->has_bounds = (int)mmlGetN(&r, 1);
     if (st->has_bounds && !r.err) {
@@ -4232,12 +4399,126 @@ size_t mmListAwayRemove(int dbid, robj *key, sds *ids, uint64_t *clocks, size_t 
 /* Return 1 if a merge takes the list of the peer as the start value: its base clock is newer, or it is the same and only
  * the local list can lack elements of the write of the full key. That is a list that this node removed without a delete
  * (evicted), or, with base clock 0 (data from before multi-master, the GC removed the evicted state), a list with no
- * base ID when the peer has base IDs. */
-static int mmlMergeTakesPeer(const mmListState *ls, const mmListState *ps) {
+ * base ID when the peer has base IDs.
+ * The clocks say nothing about a list of unknown origin: the node that has it takes the list of the peer and adds its
+ * own elements, and the peer keeps its list and gets these elements with their new IDs later. If both lists are of
+ * unknown origin, the node with the smaller origin ID takes the list of the peer (first). */
+static int mmlMergeTakesPeer(const mmListState *ls, const mmListState *ps, int first) {
     int c = mmlClockCmp(ps->base, ls->base);
+    if (ls->unknown && ps->len) return ps->unknown ? first : 1;
+    if (ps->unknown && ls->len) return 0;
     if (c) return c > 0;
     if (ls->evicted) return !ps->evicted;
     return ls->base.ts == 0 && !mmlHasBaseIds(ls) && mmlHasBaseIds(ps);
+}
+
+typedef struct mmlHashPos {
+    uint64_t hash;
+    size_t pos;
+} mmlHashPos;
+
+static int mmlHashPosCmp(const void *a, const void *b) {
+    const mmlHashPos *x = a, *y = b;
+    if (x->hash != y->hash) return x->hash < y->hash ? -1 : 1;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
+
+/* An element of a list that the peer list does not have, and the number of peer elements before its place. */
+typedef struct mmlExtra {
+    size_t at;
+    robj *value;
+} mmlExtra;
+
+static int mmlExtraCmp(const void *a, const void *b) {
+    const mmlExtra *x = *(mmlExtra *const *)a, *y = *(mmlExtra *const *)b;
+    if (x->at != y->at) return x->at < y->at ? -1 : 1;
+    return x < y ? -1 : x > y;
+}
+
+/* The elements with a base ID of the list o (state st) whose value the list peer (state ps) does not have; a value that o
+ * has more often than peer counts for the rest. Each one keeps its place after the element before it that the peer has. An
+ * element with an inserted ID has its clock and is not one of them (mmlNewerOps()); if the peer has its ID too, it takes
+ * the value of that element. Return their number (*out: free the values and the array). */
+static size_t mmlExtras(mmListState *st, robj *o, mmListState *ps, robj *peer, mmlExtra **out) {
+    size_t np = listTypeLength(peer), n = 0, cap = 0, i = 0, at = 0, idx = 0;
+    mmlHashPos *p = zmalloc(sizeof(*p) * (np ? np : 1));
+    size_t *used = zcalloc(sizeof(*used) * (np ? np : 1));
+    *out = NULL;
+    listTypeEntry entry;
+    listTypeIterator *li = listTypeInitIterator(peer, 0, LIST_TAIL);
+    while (listTypeNext(li, &entry)) {
+        p[i] = (mmlHashPos){mmlEntryHash(&entry), i};
+        i++;
+    }
+    listTypeReleaseIterator(li);
+    qsort(p, np, sizeof(*p), mmlHashPosCmp);
+    li = listTypeInitIterator(o, 0, LIST_TAIL);
+    while (listTypeNext(li, &entry)) {
+        uint64_t h = mmlEntryHash(&entry);
+        size_t lo = 0, hi = np, found;
+        mmlId id;
+        mmlIdAt(st, idx++, &id);
+        int base = mmlIdIsBase(st, &id);
+        if (!base && !mmlFind(ps, &id, &found)) continue;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (p[mid].hash < h)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo < np && p[lo].hash == h && lo + used[lo] < np && p[lo + used[lo]].hash == h) {
+            at = p[lo + used[lo]].pos + 1;
+            used[lo]++;
+            continue;
+        }
+        if (!base) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            *out = zrealloc(*out, sizeof(mmlExtra) * cap);
+        }
+        (*out)[n++] = (mmlExtra){at, listTypeGet(&entry)};
+    }
+    listTypeReleaseIterator(li);
+    zfree(p);
+    zfree(used);
+    return n;
+}
+
+/* Insert the n elements x (mmlExtras()) in the list of key, which is the list of the peer with its state st now, as
+ * writes of this node with a new clock. Each place gets its IDs from the state before the first insert. */
+static void mmlExtrasInsert(int dbid, robj *key, mmListState *st, mmlExtra *x, size_t n) {
+    mmlExtra **s = zmalloc(sizeof(*s) * n);
+    for (size_t i = 0; i < n; i++) s[i] = &x[i];
+    qsort(s, n, sizeof(*s), mmlExtraCmp);
+    mmlOpBuilder b;
+    mmlOpInit(&b, key, (mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()}, st->base);
+    for (size_t i = 0, j; i < n; i = j) {
+        for (j = i + 1; j < n && s[j]->at == s[i]->at;) j++;
+        size_t at = s[i]->at;
+        mmlId id, L, R;
+        int hasl = at > 0, hasr = at < st->len;
+        if (hasl) {
+            mmlIdAt(st, at - 1, &id);
+            mmlIdCopy(&L, !hasr && st->has_bounds && mmlIdCmp(&st->hi, &id) > 0 ? &st->hi : &id);
+        }
+        if (hasr) {
+            mmlIdAt(st, at, &id);
+            mmlIdCopy(&R, !hasl && st->has_bounds && mmlIdCmp(&st->lo, &id) < 0 ? &st->lo : &id);
+        }
+        mmlId *ids = zmalloc(sizeof(mmlId) * (j - i));
+        mmlAlloc(hasl ? &L : NULL, hasr ? &R : NULL, (long)(j - i), b.op, ids);
+        if (hasl) mmlIdFree(&L);
+        if (hasr) mmlIdFree(&R);
+        for (size_t k = i; k < j; k++) {
+            mmlOpAdd(&b, "INS", &ids[k - i], s[k]->value);
+            mmlIdFree(&ids[k - i]);
+        }
+        zfree(ids);
+    }
+    zfree(s);
+    mmlExecOpsBatched(dbid, &b);
+    mml.merge_joined += n;
 }
 
 /* Full sync with merge: merge the peer list of a key (peer_val, NULL if the peer has no key, and its state) into the
@@ -4245,10 +4526,14 @@ static int mmlMergeTakesPeer(const mmListState *ls, const mmListState *ps) {
  * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()), but
  * not if a side removed its list without a delete (evicted): the other side then gives the start value. A peer without
  * a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
+ * A local list of unknown origin, or one with base clock 0 and base IDs (a file without multi-master state) when the peer
+ * list has a base clock: this node takes the list of the peer, and the elements whose value it does not have go in as new
+ * writes of this node (mmlExtras()), so a write from that time is not lost. The tombstones of a list of unknown origin
+ * name no element of the peer.
  * away: the elements that one side has and the other side deleted, when the GC removed their tombstones (mmlAwayFind()).
  * The elements of the peer go after the merge; those of this node go to away->found().
  * Return 1 if the local key changed. */
-int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break, const mmListAway *away) {
+int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break, const char *peer_origin, const mmListAway *away) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     if (peer_val && peer_val->type != OBJ_LIST) return 0;
     mmListState *ps = peer_state ? mmlDecode(peer_state, peer_len) : NULL;
@@ -4276,10 +4561,17 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
     uint64_t *in_clocks = NULL, *out_clocks = NULL;
     size_t in = away->in && !ls->evicted ? mmlAwayFind(ps, ls, away->peer_sets_gone, away, 1, &in_ids, &in_clocks) : 0;
     size_t out = away->out && local && !ps->evicted ? mmlAwayFind(ls, ps, mml.sets_gone, away, 0, &out_ids, &out_clocks) : 0;
-    if (mmlMergeTakesPeer(ls, ps)) {
+    if (mmlMergeTakesPeer(ls, ps, strcasecmp(server.mm_origin_id, peer_origin) < 0)) {
         mmlOpBuilder keep = {0};
         keep.op = ps->base;
+        mmlExtra *extra = NULL;
+        int join = local && peer_val && ls->base.ts == 0 && (ls->unknown || ps->base.ts != 0) && !ls->evicted && ls->len == listTypeLength(local) && mmlHasBaseIds(ls);
+        size_t extras = join ? mmlExtras(ls, local, ps, peer_val, &extra) : 0;
+        dict *tombs = ls->tombs;
+        if (ls->unknown) ls->tombs = NULL;
         mmlNewerOps(ls, local, ps->base, &keep, ps);
+        ls->tombs = tombs;
+        ps->unknown = ps->unknown && local == NULL;
         robj **argv;
         int argc;
         if (peer_val) {
@@ -4308,13 +4600,20 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         replicationMMAofListState(mk, sdslen(mk));
         sdsfree(enc);
         mmListState *ns = mmlFindState(mk);
+        if (extras) {
+            mmlExtrasInsert(dbid, key, ns, extra, extras);
+            serverLog(LL_NOTICE, "MM merge: %zu list elements of a list without a known origin were not in the list of the peer. They go in as new writes.", extras);
+            for (size_t i = 0; i < extras; i++) decrRefCount(extra[i].value);
+        }
+        zfree(extra);
+        ns = mmlFindState(mk);
         mmlOpBuilder b;
         mmlOpInit(&b, key, ns->base, ns->base);
         for (int j = 0; j < keep.argc; j++) mmlOpPush(&b, keep.argv[j]);
         zfree(keep.argv);
         mmlExecOpsBatched(dbid, &b);
         changed = 1;
-    } else {
+    } else if (!ps->unknown) {
         mmlOpBuilder b;
         mmlOpInit(&b, key, ls->base, ls->base);
         mmlNewerOps(ps, peer_val, ls->base, &b, ls);
@@ -4624,6 +4923,7 @@ void mmListGcCron(long long deadline) {
 
 char *mmListInfo(char *info) {
     return sdscatprintf(info,
+                        "mm_states_kept:%d\r\n"
                         "mm_list_keys:%lu\r\n"
                         "mm_list_ids:%llu\r\n"
                         "mm_list_tombstones:%llu\r\n"
@@ -4631,12 +4931,13 @@ char *mmListInfo(char *info) {
                         "mm_list_resyncs:%llu\r\n"
                         "mm_list_gc_removed:%llu\r\n"
                         "mm_list_merge_removed:%llu\r\n"
+                        "mm_list_merge_joined:%llu\r\n"
                         "mm_list_gc_visited:%llu\r\n"
                         "mm_list_gc_step_max:%llu\r\n"
                         "mm_list_gc_state_resumes:%llu\r\n"
                         "mm_list_gc_big_states:%lu\r\n"
                         "mm_list_gc_lazy_frees:%llu\r\n",
-                        mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
-                        mml.gc_removed, mml.merge_removed, mml.gc_visited, mml.gc_step_max, mml.gc_state_resumes,
+                        server.mm_kept, mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
+                        mml.gc_removed, mml.merge_removed, mml.merge_joined, mml.gc_visited, mml.gc_step_max, mml.gc_state_resumes,
                         mml.gc_big ? listLength(mml.gc_big) : 0UL, mml.gc_lazy_frees);
 }

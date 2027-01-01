@@ -101,6 +101,8 @@ void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serve
 void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy);
 void mmOpsDropSlots(const unsigned char *slots, int lazy);
 void mmOpsClear(int lazy);
+void mmOpsKeptChanged(struct serverDb *db, struct serverObject *key);
+void mmOpsKeptFlushed(int dbid, int lazy);
 
 int mmOpsHasState(const char *mvcc_key, size_t len);
 int mmOpsHasOtherState(const char *mvcc_key, size_t len);

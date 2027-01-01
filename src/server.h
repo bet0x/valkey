@@ -510,6 +510,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_GETACK_STR "mm-getack"
 #define REPLICA_CAPA_MM_RESTART_STR "mm-restart"
 #define REPLICA_CAPA_MM_KC_STR "mm-kc"
+#define REPLICA_CAPA_MM_KEPT_STR "mm-kept"     /* Sets mm_keeps of the replica link, as MM-KEPT 1 of REPLCONF ACK. */
 #define REPLICA_CAPA_MM_MERGED_STR "mm-merged" /* Sets mm_merged of the replica link, as MM-MERGED 1 of REPLCONF ACK. */
 
 /* Replica requirements */
@@ -1470,6 +1471,7 @@ typedef struct ClientReplicationData {
     int mm_writer_state_mode;                /* REPLCONF ACK MM-WRITER: 1 if the writer mode of the replica is on. */
     unsigned long long mm_writer_state_pending; /* REPLCONF ACK MM-WRITER: the writer frames of the replica without an ACK. */
     int mm_elems;                               /* REPLCONF ACK MM-ELEMS on a replica link: 1 if the replica knows MVCCSTATE ELEMS, -1 if not, 0 before its first ACK. */
+    int mm_keeps;                               /* REPLCONF ACK MM-KEPT or capa mm-kept: the replica keeps its list states while multi-master is off on its primary. */
     int mm_merged;                              /* REPLCONF ACK MM-MERGED or capa mm-merged: 1 if the replica applies MVCCSTATE MERGED, -1 if not, 0 if not known. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
@@ -2187,6 +2189,7 @@ typedef struct rdbSaveInfo {
     sds mm_evicted_floors;                         /* mm-evicted-floors AUX value: the floors for late frames of evicted keys, by slot (mvccEvictedFloorsEncode(), NULL: none). */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
+    int mm_kept;                                   /* mm-kept AUX value: no one maintained the list states and logs of partial writes of the node. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     uint64_t mm_frame_clock;                       /* mm-frame-clock AUX value: the highest clock of an own frame. */
@@ -2935,6 +2938,7 @@ struct valkeyServer {
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
     int mm_owner_timeout;                                        /* multi-master-owner-timeout in milliseconds. */
     int mm_owner_max_blocked;                                    /* multi-master-owner-max-blocked. */
+    int mm_kept;                                                 /* The list states and logs of partial writes stay, but no one maintains them (multi-master is off). */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     unsigned long long mm_key_state_lookups;                     /* Lookups of the key state of multi-master: the key clock table and the pending epoch changes. */
     int mm_local_removes;                                        /* The call that runs now does not go to the replicas: its removes are no deletes (replicationMMKeyRemovedHere()). */
@@ -4408,6 +4412,11 @@ void replicationMMRdbShutdownSaveUse(rdbSaveInfo *rsi);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
+void replicationMMKeptKeyChanged(serverDb *db, robj *key, robj *val);
+void replicationMMKeptFlushed(int dbid, int lazy);
+void replicationMMKeptSwapped(int id1, int id2);
+void replicationMMKeptLoadDone(void);
+int replicationMMKeyHasClock(int dbid, robj *key);
 int replicationMMRules(void);
 int replicationMMAddWins(void);
 void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj);

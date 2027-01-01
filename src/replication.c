@@ -4751,6 +4751,11 @@ static void mmMergedReset(void);
 static int mmMergedIdMatch(client *c, const char *id, long long psync_offset);
 static int mmMergedPsyncRefused(client *c, long long psync_offset);
 static int mmMergedAnnounce(void);
+static void mmKeptUpdate(void);
+static int mmKeptAnnounce(void);
+static int mmKeptPsyncRefused(client *c, long long psync_offset);
+static void mvccAofRules(int rules);
+static int mm_kept_aof;
 static int mmSwitchFrameIsCopy(client *c, sds origin);
 static void replicationMMKeptReplicaRestart(client *c, sds value);
 static int mvccIsSequenceObject(robj *o);
@@ -5011,6 +5016,8 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi, int lazy) {
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
     replicationMMUpdateContentTracking();
+    server.mm_kept = 0;
+    mmListKeptCleared(0);
     mmListClear(lazy);
     mmOpsClear(lazy);
     mvccApplyRdbState(rsi, lazy);
@@ -5022,6 +5029,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
     mmSeenLoad(rsi);
+    mmKeptUpdate();
     mvccDigestRecompute();
 }
 
@@ -13361,6 +13369,10 @@ static uint64_t mvccGetOwnKeyClock(int dbid, robj *keyobj) {
     return e ? e->clock : 0;
 }
 
+int replicationMMKeyHasClock(int dbid, robj *key) {
+    return mvccGetOwnKeyClock(dbid, key) != 0;
+}
+
 static uint64_t mvccSlotFlushClock(int dbid, int slot) {
     if (server.mvcc_slot_flush_clock == NULL || dbid < 0 || dbid >= server.dbnum || server.mvcc_slot_flush_clock[dbid] == NULL)
         return 0;
@@ -21470,8 +21482,9 @@ void replicationMVCCGcCron(void) {
     mvccElemsPackAgain(ustime() + budget);
     if (server.mm_ops_pending) return;
     int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
-    if (!paused) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
-    if (!paused) mmLatencyRun("mm-gc-replica-lists", mmListGcCron(ustime() + budget));
+    if (!paused && !server.mm_kept) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
+    if (!paused && !server.mm_kept) mmLatencyRun("mm-gc-replica-lists", mmListGcCron(ustime() + budget));
+    if (!server.mm_kept) mmLatencyRun("mm-list-check", mmListKeptCheck(ustime() + budget));
     mmLatencyRun("mm-away", mmAwayCron(server.hz > 200 ? 1000 : 5000));
     if (!server.active_replica || !server.multi_master || (server.primary_host && mmClusterProto())) mvcc_feed_gen++;
     if (!server.active_replica || !server.multi_master) return;
@@ -23049,25 +23062,6 @@ static void mvccGcFeedReplicas(void) {
     postExecutionUnitOperations();
 }
 
-/* Remove the list states of this node (multi-master is off and the node is a primary). The replicas remove their list
- * states too (MVCCSTATE LISTCLEAR ALL): the list IDs of this node are gone, so if multi-master is on again, this node gives
- * its lists new base IDs, and the IDs of the replicas must not stay. The old states go to the lazy free thread with
- * lazyfree-lazy-server-del: the server removes them as a side effect of the config change. */
-static void mmListClearAndFeedReplicas(void) {
-    mmListClear(server.lazyfree_lazy_server_del);
-    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
-    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3)};
-    if (server.execution_nesting > 0) {
-        alsoPropagate(-1, argv, 3, PROPAGATE_REPL, -1);
-    } else {
-        enterExecutionUnit(1, 0);
-        alsoPropagate(-1, argv, 3, PROPAGATE_REPL, -1);
-        exitExecutionUnit();
-        postExecutionUnitOperations();
-    }
-    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
-}
-
 /* The list GC removes the states of these keys: the plain replicas of this node get an empty LIST item for each, in this
  * place of the stream, so a later write finds the same state on the two nodes. */
 void replicationMMListGcDropped(list *keys) {
@@ -24273,11 +24267,18 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
-            if (!(server.active_replica && server.multi_master)) mmListClear(server.lazyfree_lazy_user_flush);
+            if (!(server.active_replica && server.multi_master)) {
+                mmListClear(server.lazyfree_lazy_user_flush);
+                mmListKeptCleared(1);
+            }
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
-            server.mm_primary_rules = (int)ts;
+            if (c->id == CLIENT_ID_AOF && !replicationFollowsPrimaryFrames())
+                mm_kept_aof = ts == 0;
+            else
+                server.mm_primary_rules = (int)ts;
             replicationMMUpdateContentTracking();
+            mmKeptUpdate();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "MERGED") && j + 4 < c->argc && c->flag.primary && !(server.active_replica && server.multi_master)) {
@@ -24790,6 +24791,7 @@ void replicationMMFileLoaded(const rdbSaveInfo *rsi) {
         replicationApplyRdbOrigin(rsi);
     else if (mm)
         mmFrameClockLoadRdb(rsi);
+    mm_kept_aof = rsi->mm_kept;
     replicationApplyRdbMVCCState(rsi, 0);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);
@@ -27393,7 +27395,7 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     mmListAway away = {mm_away.elems && mmAwayLimit(1) && !mvccPartialLocal(dbid, keyobj),
                        mm_away.elems && mmAwayLimit(0) && !mvccPeerPartialGet(rsi, mvcc_key),
                        mm_away.list_sets_gone, mvcc_key, mmAwayListHad, mmAwayListFound, mmAwayListRefused};
-    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb, &away)) {
+    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb, rsi->mm_origin_id, &away)) {
         robj *merged = dbFind(db, objectGetVal(keyobj));
         int same = old && (merged != NULL) == (local != NULL) && mmListKeyTerm(mvcc_key) == term &&
                    (merged == NULL || (merged->type == OBJ_LIST && mmListValueHash(merged) == hash));
@@ -41882,6 +41884,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     }
     if (replicationMMGcPsyncMissed(c, psync_offset)) goto need_full_resync;
     if (!mm_kept && mm_switch_db < 0 && mmMergedPsyncRefused(c, psync_offset)) goto need_full_resync;
+    if (!mm_kept && mm_switch_db < 0 && mmKeptPsyncRefused(c, psync_offset)) goto need_full_resync;
 
     /* There are two scenarios that lead to this point. One is that we are able
      * to perform a partial resync with the replica. The second is that the replica
@@ -42903,6 +42906,8 @@ static void replconfMMCapa(client *c, const char *capa) {
         c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
     else if (!strcasecmp(capa, REPLICA_CAPA_MM_MERGED_STR))
         c->repl_data->mm_merged = 1;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_KEPT_STR))
+        c->repl_data->mm_keeps = 1;
 }
 
 /* REPLCONF <option> <value> <option> <value> ...
@@ -43630,13 +43635,15 @@ void replconfCommand(client *c) {
                 for (int k = j + 2; k + 1 < c->argc; k += 2)
                     if (!strcasecmp(objectGetVal(c->argv[k]), "mm-writer")) mmWriterStateReceive(c, objectGetVal(c->argv[k + 1]));
             }
-            int elems = 0, merged = 0;
+            int elems = 0, merged = 0, keeps = 0;
             for (int k = j + 2; k + 1 < c->argc; k += 2) {
                 if (!strcasecmp(objectGetVal(c->argv[k]), "mm-elems")) elems = !strcmp(objectGetVal(c->argv[k + 1]), "1");
                 if (!strcasecmp(objectGetVal(c->argv[k]), "mm-merged")) merged = !strcmp(objectGetVal(c->argv[k + 1]), "1");
+                if (!strcasecmp(objectGetVal(c->argv[k]), "mm-kept")) keeps = !strcmp(objectGetVal(c->argv[k + 1]), "1");
             }
             mvccGcReplicaElems(c, elems);
             c->repl_data->mm_merged = merged ? 1 : -1;
+            c->repl_data->mm_keeps = keeps;
             c->repl_data->repl_ack_time = server.unixtime;
             /* If this was a diskless replication, we need to really put
              * the replica online when the first ACK is received (which
@@ -47864,7 +47871,7 @@ static int mmLoadedStateFound(void) {
            replicationMMKeyClockCount(server.mvcc_key_clock) != 0 ||
            mvccElemsCount() != 0 || server.mm_list_tracking ||
            server.mm_ops_tracking || (mm_func_state && dictSize(mm_func_state) != 0) || mm_func_flush_clock != 0 ||
-           (server.mm_applied && dictSize(server.mm_applied) != 0) || server.mm_primary_rules ||
+           (server.mm_applied && dictSize(server.mm_applied) != 0) || server.mm_primary_rules || server.mm_kept ||
            (server.rreplay_seen && dictSize(server.rreplay_seen) != 0);
 }
 
@@ -52393,6 +52400,108 @@ static void replicationMMFeedRules(int rules) {
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
 }
 
+/* server.mm_kept: this node has list states, logs of partial writes or key clocks, and its writes have no clocks, because
+ * multi-master is off here, or on the primary of this replica. The states stay: a key that does not change keeps its exact
+ * state, so a later merge loses no element and counts no write two times. The first change of a key removes its log and
+ * replaces its list state (replicationMMKeptKeyChanged()). No GC works on the states, and nothing of them goes to a peer.
+ * A replica does the same with the same stream, so its states stay the states of its primary. */
+
+/* The offset of the stream where the last time with mm_kept ended, or -1. */
+static long long mm_kept_end = -1;
+
+/* Return 1 if the writes that this node does or applies maintain the list states and logs of partial writes. In an AOF load
+ * the config says nothing about it: the records of the file need the states until its RULES 0, also on a node that drops
+ * them after the load. */
+static int mmStatesMaintained(void) {
+    if (replicationFollowsPrimaryFrames()) return server.mm_primary_rules;
+    if (server.loading) return !mm_kept_aof;
+    return server.active_replica && server.multi_master_config;
+}
+
+/* Return 1 if this node tells its primary that it keeps its states by this rule. Upstream Valkey does not get it. */
+static int mmKeptAnnounce(void) {
+    return !(server.active_replica && server.multi_master) && (replicationMMRules() || server.mm_kept);
+}
+
+/* Return 1 if the replica c did not tell that it keeps its states by this rule and asks for a stream from before the end of
+ * the last time with mm_kept: it needs a full sync. */
+static int mmKeptPsyncRefused(client *c, long long psync_offset) {
+    if (mm_kept_end < 0 || c->repl_data->mm_keeps || psync_offset > mm_kept_end + 1) return 0;
+    serverLog(LL_NOTICE,
+              "Partial resynchronization of replica %s not accepted: multi-master was off in the stream before offset %lld, and "
+              "the replica did not tell that it keeps its list states then (replica request was offset %lld).",
+              replicationGetReplicaName(c), mm_kept_end, psync_offset);
+    return 1;
+}
+
+/* The writes of this node have clocks again. A plain replica of an older version has list states that do not match its
+ * lists: its link closes, and it does a full sync. A peer node has its own states, and a replica that waits for its RDB
+ * gets the states with it. */
+static void mmKeptCloseOld(void) {
+    mm_kept_end = server.primary_repl_offset;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data->mm_keeps || replica->flag.monitor || replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START ||
+            clientIsRReplayPeerLink(replica) || (replica->repl_data->replica_uuid && !mmClusterProto()))
+            continue;
+        serverLog(LL_NOTICE, "The link of replica %s closes: it did not tell that it keeps its list states while multi-master is off. It must do a full sync.",
+                  replicationGetReplicaName(replica));
+        replica->flag.protected_rdb_channel = 0;
+        freeClient(replica);
+    }
+}
+
+/* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. */
+static void mmKeptUpdate(void) {
+    int maintained = mmStatesMaintained();
+    if (!maintained && !server.mm_kept) {
+        if (mmListStateCount() == 0 && mmOpsKeyCount() == 0 && mmOpsGcMarkCount() == 0 &&
+            replicationMMKeyClockCount(server.mvcc_key_clock) == 0)
+            return;
+        server.mm_kept = 1;
+        mmListKeptBegin();
+        server.mm_ops_tracking = 0;
+        if (server.primary_host == NULL) mvccAofRules(0);
+        return;
+    }
+    if (!maintained || !server.mm_kept) return;
+    mmListKeptResume();
+    server.mm_kept = 0;
+    server.mm_ops_tracking = mmOpsKeyCount() != 0;
+    if (server.primary_host == NULL && !server.loading) {
+        mvccAofRules(1);
+        mmKeptCloseOld();
+    }
+}
+
+/* The end of an AOF load: the AOF can end while multi-master was off. */
+void replicationMMKeptLoadDone(void) {
+    mm_kept_aof = 0;
+    mmKeptUpdate();
+}
+
+/* A key changed (val: its value now, NULL if it is gone) while server.mm_kept. A frame of a peer on a node without
+ * multi-master, and a merge, maintain the states that they write. */
+void replicationMMKeptKeyChanged(serverDb *db, robj *key, robj *val) {
+    if (server.rreplay_exec_depth > 0 || server.mm_merging > 0) return;
+    mmListKeptChanged(db, key, val);
+    mmOpsKeptChanged(db, key);
+}
+
+void replicationMMKeptFlushed(int dbid, int lazy) {
+    mmListKeptFlushed(dbid, lazy);
+    mmOpsKeptFlushed(dbid, lazy);
+}
+
+void replicationMMKeptSwapped(int id1, int id2) {
+    mmListKeptSwapped(id1, id2);
+    mmOpsKeptFlushed(id1, 1);
+    mmOpsKeptFlushed(id2, 1);
+}
+
 /* Multi-master gets active on this node again (CONFIG SET multi-master yes, or a promotion with multi-master-peers or
  * in cluster mode). The forward links of peers that are connected got refusals of their multi-master REPLCONF options
  * while it was not active, and each link keeps some of them until its next link (upstreamRuntimeRefusalInactive()).
@@ -52417,15 +52526,13 @@ static void mmPeerLinksActiveAgain(void) {
 /* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
  * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
  * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role.
- * With multi-master off, a primary frees its list states and logs of partial writes with lazyfree-lazy-server-del. */
+ * With multi-master off, the list states and logs of partial writes stay without updates (mmKeptUpdate()). */
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
     replicationMMUpdateContentTracking();
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
-    else if (server.mm_list_tracking && server.primary_host == NULL)
-        mmListClearAndFeedReplicas();
-    if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear(server.lazyfree_lazy_server_del);
+    mmKeptUpdate();
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config;
     if (server.cluster_enabled)
@@ -55002,8 +55109,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[19] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[19] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    char *argv[24] = {"REPLCONF", "capa", "eof", "capa", "psync2"};
+    size_t lens[24] = {8, 4, 3, 4, 6};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -55057,6 +55164,14 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = REPLICA_CAPA_MM_MERGED_STR;
         lens[argc] = strlen(REPLICA_CAPA_MM_MERGED_STR);
+        argc++;
+    }
+    if (mmKeptAnnounce()) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_MM_KEPT_STR;
+        lens[argc] = strlen(REPLICA_CAPA_MM_KEPT_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();
@@ -57384,8 +57499,8 @@ void replicationSendAck(void) {
         char writer[64];
         int writer_len = mmWriterStateValue(writer, sizeof(writer));
         c->flag.primary_force_reply = 1;
-        int elems = mvccGcElemsAnnounce(), merged = mmMergedAnnounce();
-        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0) + (elems ? 2 : 0) + (merged ? 2 : 0));
+        int elems = mvccGcElemsAnnounce(), merged = mmMergedAnnounce(), keeps = mmKeptAnnounce();
+        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0) + (elems ? 2 : 0) + (merged ? 2 : 0) + (keeps ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
@@ -57404,6 +57519,10 @@ void replicationSendAck(void) {
         }
         if (merged) {
             addReplyBulkCString(c, "MM-MERGED");
+            addReplyBulkCString(c, "1");
+        }
+        if (keeps) {
+            addReplyBulkCString(c, "MM-KEPT");
             addReplyBulkCString(c, "1");
         }
         c->flag.primary_force_reply = 0;
