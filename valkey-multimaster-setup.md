@@ -22,6 +22,7 @@ This document explains how to configure, run and operate Multi-Master replicatio
    - [Memory of a node with maxmemory](#memory-of-a-node-with-maxmemory)
    - [The convergence check with evictions](#the-convergence-check-with-evictions)
    - [Old origin IDs](#old-origin-ids)
+   - [Multi-master off and on again](#multi-master-off-and-on-again)
 - [9) Notes](#9-notes)
 - [10) Multi-master between clusters (cluster mode)](#10-multi-master-between-clusters-cluster-mode)
    - [10.1) A standalone node and a cluster](#101-a-standalone-node-and-a-cluster)
@@ -1294,7 +1295,8 @@ flat array of field/value pairs.
 - `origins`: one map for each `mm_origin_<n>` line: `id`, `direct`, `clock`, `cover`, `age`, `digest`, `retiring`.
 
 With `multi-master no` (no `active-replica yes` and `multi-master yes` in the config), `MULTIMASTER` and each of its
-subcommands do not exist. (Exception: `MULTIMASTER KEYINFO` exists on a plain replica of a multi-master node, see below.) The reply is the reply of upstream Valkey to a command that it does not know:
+subcommands do not exist. (Exceptions: `MULTIMASTER KEYINFO` exists on a plain replica of a multi-master node, see below, and `MULTIMASTER CLEARSTATE`
+exists on a node that keeps states from before, see "Multi-master off and on again".) The reply is the reply of upstream Valkey to a command that it does not know:
 `ERR unknown command 'multimaster', with args beginning with: ...`. This is also true in a transaction (`EXECABORT`),
 from a script and from a module. A cluster node that has the config but is not active (a replica) gives
 `MULTIMASTER PEERS requires multi-master yes`, as `MULTIMASTER FORGET` does. Example (node A of a mesh of 3, RESP3,
@@ -1925,6 +1927,14 @@ does not need a majority.
 
 If the old ID runs again (a copy of the dir), its next link-state record replaces the retired record. Cluster mode
 does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at once (no relay).
+
+### Multi-master off and on again
+
+- To make a multi-master node from a read replica, set `active-replica yes` and `multi-master yes` first, then `REPLICAOF NO ONE`. The other order works too, but a key that gets a write between the two commands loses its exact state.
+- With `multi-master no` a node keeps the states of its lists and its logs of partial writes (`mm_states_kept:1`), so after `multi-master yes` a merge loses no element and counts no write two times. A list that gets a write while multi-master is off loses its exact state. In the next merge it is joined with the list of the peer by value. This is the safe side: no write is lost, but an element that one node removed in that time can come back, so a job in a queue can run a second time.
+- A counter, a string with APPEND, a hash field with HINCRBY or a score with ZINCRBY that changes while multi-master is off counts one time: when multi-master is on again, the node sends the difference as one new write. `mm_ops_off_keys` in INFO is the number of these keys; it goes to 0 after `multi-master yes`. A `SET` of a counter to another number counts as an increment.
+- Known limits. (1) After a restart while multi-master is off, such a write can count two times after the next merge. (2) A key that had no recent INCR, APPEND, HINCRBY or ZINCRBY (for example a key made with SET) can lose a change from the time without multi-master, or stay different on the nodes. Write such keys again after `multi-master yes`, or do not write to the node while multi-master is off.
+- The kept states use as much memory as with multi-master on (`mm_list_keys`, `mm_list_ids`, `mm_ops_entries` in INFO). To free them, run `MULTIMASTER CLEARSTATE` on the primary after `multi-master no`; its replicas and its AOF do the same. It frees the states of the lists, the logs of partial writes and their GC marks, not the clocks of the keys. `mm_states_kept` is then 0. Use it when multi-master stays off. If multi-master comes on again after it, a merge can lose list elements of a peer and can count partial writes (INCR, APPEND, HINCRBY) two times. With multi-master on, the command gives an error.
 
 ## 9) Notes
 
