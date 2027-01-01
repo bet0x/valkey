@@ -3152,6 +3152,10 @@ Rules and limits:
      no values. So the upgrade order of the nodes does not matter.
    - The source also sends which writes it had in the moved slots (`CAPA mm-proof`), for the deleted keys of a cluster that
      was away. A target of an older version does not get this.
+   - The source also tells which frames between it and the peer clusters were lost and not repaired yet (`CAPA mm-lost`).
+     The target then merges with the owner of the slot in the peer cluster, in the directions that lost frames. With a source or
+     a target of an older version, only the repair after a divergence (`mm-divergence-repair yes`) finds such a loss if the
+     slot moves in both clusters at the same time.
 4. The clusters can be a full mesh or a chain. In a full mesh, each cluster lists all other clusters. In a chain
    (A - B - C), A and C do not list each other. In a chain, the middle cluster relays the writes of each end to the other end. This needs no config.
    See section 10.2. In a full mesh, no node relays a write.

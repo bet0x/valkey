@@ -84,6 +84,35 @@ proc mmca_gc {idxs} {
     }
 }
 
+# Move the slot of tag between two nodes of a cluster, and wait until the new owner has all keys of it.
+proc mmca_move {tag from to} {
+    set slot [R $from CLUSTER KEYSLOT "{$tag}"]
+    set keys [R $from CLUSTER COUNTKEYSINSLOT $slot]
+    R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
+    wait_for_condition 200 50 {
+        [R $to CLUSTER COUNTKEYSINSLOT $slot] == $keys && [R $from CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+        [lsearch -exact [mmca_slot_owners $to $slot] [srv -$to port]] >= 0 && [lsearch -exact [mmca_slot_owners $from $slot] [srv -$to port]] >= 0
+    } else {
+        fail "slot $slot did not move"
+    }
+}
+
+# The port of the owner of a slot in the view of node i.
+proc mmca_slot_owners {i slot} {
+    foreach r [R $i CLUSTER SLOTS] {
+        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} {return [lindex $r 2 1]}
+    }
+    return {}
+}
+
+# Wait until each node read the map of the other cluster two times more: the first read can be older than now.
+proc mmca_maps_read {idxs} {
+    foreach i $idxs {set from($i) [s -$i mm_cluster_map_refreshes]}
+    foreach i $idxs {
+        wait_for_condition 400 100 {[s -$i mm_cluster_map_refreshes] >= $from($i) + 2} else {fail "node $i reads no map"}
+    }
+}
+
 # Wait until the merges after a heal are done and both clusters have the same data.
 proc mmca_converged {as bs} {
     set all [concat $as $bs]
@@ -1019,6 +1048,54 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The links stop for a moment, and the queues overflow. The links are up again and the maps can be read when the slot moves in
+# both clusters, before the repair merge of the old owners: the new owners know of the loss only from them. The repair after a divergence is off: it would hide a lost write.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: frames that were lost just before the slot moved in both clusters come from the new owners" {
+        set all {0 1 2 3}
+        foreach i $all {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        lassign [mmca_tags 0 3] tag ta tb
+        set slot [R 0 CLUSTER KEYSLOT "{$tag}"]
+        # Nodes 1 and 3 read the maps from each other, so they do not see the cut of nodes 0 and 2.
+        R 1 CONFIG SET multi-master-peers "127.0.0.1:[srv -3 port]"
+        R 3 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
+        # Each new owner has a slot of the old owner in the other cluster: they have a link and merged before.
+        mmca_move $ta 0 1
+        mmca_move $tb 2 3
+        mmca_maps_read $all
+        wait_for_condition 200 100 {[mmca_sum $all active_upstream_runtime_links] == 8 && [mmca_sum $all mm_cluster_synced_origins] == 8 && [mmca_sum $all mm_repair_queue] == 0} else {fail "the links of the new seeds do not come"}
+        set links [mmca_sum $all active_upstream_runtime_links]
+        set merges [lmap i $all {count_log_message -$i "MM merge from peer .* completed"}]
+        foreach i {0 2} pass {passa passb} {
+            R $i CONFIG SET primaryauth $pass
+            R $i CONFIG SET requirepass $pass
+            R $i CONFIG SET rreplay-pending-max-entries 5
+        }
+        foreach i {0 2} {R $i CLIENT KILL TYPE normal SKIPME yes}
+        wait_for_condition 100 50 {[mmca_sum {0 2} active_upstream_runtime_links] == 0} else {fail "nodes 0 and 2 have links"}
+        foreach i {0 2} {for {set j 0} {$j < 20} {incr j} {R $i SET "{$tag}w$i:$j" v}}
+        foreach i {0 2} {
+            R $i CONFIG SET primaryauth ""
+            R $i CONFIG SET requirepass ""
+        }
+        wait_for_condition 200 10 {[mmca_sum $all active_upstream_runtime_links] == $links} else {fail "the links do not come back"}
+        foreach from {0 2} to {1 3} {R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]}
+        foreach i {1 3} {
+            wait_for_condition 100 20 {[mmca_slot_owners $i $slot] == [srv -$i port]} else {fail "the slot did not move to node $i"}
+        }
+        assert_equal $merges [lmap i $all {count_log_message -$i "MM merge from peer .* completed"}]
+        assert {[R 1 CLUSTER COUNTKEYSINSLOT $slot] < 40 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] < 40}
+        foreach i {0 2} {R $i CONFIG SET rreplay-pending-max-entries 0}
+        wait_for_condition 400 100 {[R 1 CLUSTER COUNTKEYSINSLOT $slot] == 40 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 40} else {
+            fail "the lost writes did not come: nodes 1 and 3 have [R 1 CLUSTER COUNTKEYSINSLOT $slot] and [R 3 CLUSTER COUNTKEYSINSLOT $slot] of 40 keys"
+        }
+        mmca_converged {0 1} {2 3}
+    }
+}
+
 # R1 gets a write of an origin that no other node knows, and loses its proof table: it starts from an AOF after kill -9, so
 # its base is new. R2 merges from R1. R0 deleted the keys and has all writes that it can see in the clocks of R2, but it
 # did not merge from R1 after that base. So it cannot know that write, and no key of R2 is a delete.
@@ -1199,35 +1276,6 @@ mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1}} {tags {"repl external:skip cl
         }
         after 2000
         foreach i {0 1 2} {assert_equal {115 7} [R $i MGET "{x}cnt" "{x}own"]}
-    }
-}
-
-# Move the slot of tag between two nodes of a cluster, and wait until the new owner has all keys of it.
-proc mmca_move {tag from to} {
-    set slot [R $from CLUSTER KEYSLOT "{$tag}"]
-    set keys [R $from CLUSTER COUNTKEYSINSLOT $slot]
-    R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
-    wait_for_condition 200 50 {
-        [R $to CLUSTER COUNTKEYSINSLOT $slot] == $keys && [R $from CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
-        [lsearch -exact [mmca_slot_owners $to $slot] [srv -$to port]] >= 0 && [lsearch -exact [mmca_slot_owners $from $slot] [srv -$to port]] >= 0
-    } else {
-        fail "slot $slot did not move"
-    }
-}
-
-# The port of the owner of a slot in the view of node i.
-proc mmca_slot_owners {i slot} {
-    foreach r [R $i CLUSTER SLOTS] {
-        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} {return [lindex $r 2 1]}
-    }
-    return {}
-}
-
-# Wait until each node read the map of the other cluster two times more: the first read can be older than now.
-proc mmca_maps_read {idxs} {
-    foreach i $idxs {set from($i) [s -$i mm_cluster_map_refreshes]}
-    foreach i $idxs {
-        wait_for_condition 400 100 {[s -$i mm_cluster_map_refreshes] >= $from($i) + 2} else {fail "node $i reads no map"}
     }
 }
 

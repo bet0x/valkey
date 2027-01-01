@@ -4375,6 +4375,8 @@ sds replicationMMSlotProofMovedAux(void);
 sds replicationMMSlotProofExport(list *slot_ranges);
 uint64_t replicationMMSlotProofLost(void);
 void replicationMMSlotProofTake(sds value, uint64_t lost);
+sds replicationMMSlotLostExport(list *slot_ranges);
+void replicationMMSlotLostTake(sds value, list *slot_ranges);
 void replicationMMSlotGained(int slot);
 sds replicationMMMeshLeftAux(void);
 sds replicationMMDeadNodesAux(void);

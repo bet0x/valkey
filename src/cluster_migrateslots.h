@@ -18,6 +18,7 @@ bool clusterIsAnySlotImporting(void);
 bool clusterIsAnySlotExporting(void);
 int clusterSlotExportTakesElems(int slot);
 void clusterSlotImportNoteProof(client *c, sds value);
+void clusterSlotImportNoteLost(client *c, sds value);
 void clusterMarkImportingSlotsInDb(serverDb *db);
 bool clusterSlotMigrationShouldInstallWriteHandler(client *c);
 void initClusterSlotMigrationJobList(void);

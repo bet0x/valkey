@@ -92,7 +92,11 @@ typedef struct slotMigrationJob {
                                                * mm-applied (multi-master). */
     bool mm_proof;                            /* Export: the target announced CAPA
                                                * mm-proof (multi-master). */
+    bool mm_lost;                             /* Export: the target announced CAPA
+                                               * mm-lost (multi-master). */
     sds mm_proof_value;                       /* Import: the MVCCSTATE PROOF value of
+                                               * the source (multi-master). */
+    sds mm_lost_value;                        /* Import: the MVCCSTATE LOST value of
                                                * the source (multi-master). */
     uint64_t mm_proof_lost;                   /* Import: replicationMMSlotProofLost()
                                                * at the start (multi-master). */
@@ -1131,6 +1135,7 @@ void performSlotImportJobFailover(slotMigrationJob *job) {
         }
     }
     replicationMMSlotProofTake(job->mm_proof_value, job->mm_proof_lost);
+    replicationMMSlotLostTake(job->mm_lost_value, job->slot_ranges);
 
     /* 3) Update state and save config. */
     clearCachedClusterSlotsResponse();
@@ -2554,6 +2559,8 @@ void resetSlotMigrationJob(slotMigrationJob *job) {
     job->response_buf = NULL;
     sdsfree(job->mm_proof_value);
     job->mm_proof_value = NULL;
+    sdsfree(job->mm_lost_value);
+    job->mm_lost_value = NULL;
     freeSlotMigrationJobAuth(job);
 }
 
@@ -2857,12 +2864,13 @@ void sendSyncSlotsCapa(slotMigrationJob *job) {
     ClientFlags old_flags = job->client->flag;
     job->client->flag.pushing = 1;
     int add_wins = replicationMMAddWins();
-    addReplyArrayLen(job->client, 5 + add_wins);
+    addReplyArrayLen(job->client, 6 + add_wins);
     addReplyBulkCString(job->client, "CLUSTER");
     addReplyBulkCString(job->client, "SYNCSLOTS");
     addReplyBulkCString(job->client, "CAPA");
     addReplyBulkCString(job->client, field);
     addReplyBulkCString(job->client, "mm-proof");
+    addReplyBulkCString(job->client, "mm-lost");
     if (add_wins) addReplyBulkCString(job->client, "mm-add-wins");
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
@@ -2884,12 +2892,24 @@ void clusterSlotImportNoteProof(client *c, sds value) {
     job->mm_proof_value = sdsdup(value);
 }
 
+/* Multi-master: the same for the MVCCSTATE LOST item. */
+void clusterSlotImportNoteLost(client *c, sds value) {
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!job || job->type != SLOT_MIGRATION_IMPORT || job->is_tracking_only) return;
+    sdsfree(job->mm_lost_value);
+    job->mm_lost_value = sdsdup(value);
+}
+
 /* Multi-master: when the source pauses its writes for the end of the
  * migration, before the PAUSED message, it sends the progress values of the
- * convergence check of the slots of the job (MVCCSTATE APPLIED), and which
- * writes its data had (MVCCSTATE PROOF). Only when the target announced CAPA
- * mm-applied or mm-proof: a target of an older version refuses the items. */
+ * convergence check of the slots of the job (MVCCSTATE APPLIED), which writes
+ * its data had (MVCCSTATE PROOF), and the frames that were lost and not
+ * repaired yet (MVCCSTATE LOST). Only when the target announced CAPA
+ * mm-applied, mm-proof or mm-lost: a target of an older version refuses the
+ * items. */
 void slotExportSendMMApplied(slotMigrationJob *job) {
+    sds lost = job->mm_lost ? replicationMMSlotLostExport(job->slot_ranges) : NULL;
+    if (lost) slotExportSendMMState(job, "LOST", lost);
     sds proof = job->mm_proof ? replicationMMSlotProofExport(job->slot_ranges) : NULL;
     if (proof) slotExportSendMMState(job, "PROOF", proof);
     if (!job->mm_applied) return;
@@ -3022,6 +3042,8 @@ void clusterCommandSyncSlotsAck(client *c) {
  *   convergence check of the slots (slotExportSendMMApplied()).
  * - mm-proof (multi-master): the source sends which writes its data of the
  *   slots had (slotExportSendMMApplied()).
+ * - mm-lost (multi-master): the source sends which frames were lost and not
+ *   repaired yet (slotExportSendMMApplied()).
  * - mm-add-wins: the target has mm-set-conflict add-wins. The migration fails
  *   if the source has another value.
  * Unknown fields are ignored. */
@@ -3033,6 +3055,7 @@ void clusterCommandSyncSlotsCapa(client *c) {
     for (int i = 3; i < c->argc; i++) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-applied")) job->mm_applied = true;
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-proof")) job->mm_proof = true;
+        if (!strcasecmp(objectGetVal(c->argv[i]), "mm-lost")) job->mm_lost = true;
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-add-wins")) add_wins = 1;
     }
     if (add_wins != replicationMMAddWins())
