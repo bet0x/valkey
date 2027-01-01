@@ -339,6 +339,19 @@ proc mm_cluster_setup_one {first primaries replicas} {
     }
 }
 
+# Remove the owner of slot in a cluster: the node owner gives the slot up, then each node of others (R indexes) removes it. A cluster
+# message that the owner sent before would give the slot back to it in the view of a node that removed it already, and CLUSTER
+# ADDSLOTS then fails. So each node first answers a PING: the owner wrote its older messages before that answer, and the other
+# nodes read them before theirs (without IO threads).
+proc mm_slot_remove_owner {owner others slot} {
+    R $owner CLUSTER DELSLOTS $slot
+    R $owner PING
+    foreach i $others {
+        R $i PING
+        R $i CLUSTER DELSLOTS $slot
+    }
+}
+
 # Return 1 if each primary of one cluster has a slot map of each peer cluster, and links to the owners of its slots.
 proc mm_cluster_peers_ready {first primaries} {
     for {set i $first} {$i < $first + $primaries} {incr i} {

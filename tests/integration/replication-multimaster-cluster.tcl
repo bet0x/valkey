@@ -1004,8 +1004,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 2 CONFIG SET multi-master-peers-map-interval 1
         R 2 CONFIG SET rreplay-pending-max-entries 5
         set slot 12000
-        R 4 CLUSTER DELSLOTS $slot
-        R 3 CLUSTER DELSLOTS $slot
+        mm_slot_remove_owner 4 3 $slot
         wait_for_condition 100 100 {
             [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication multimaster]]
         } else {
@@ -1047,8 +1046,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
     test "MM cluster: a frame that waits for the owner of its slot holds the progress clock" {
         R 2 CONFIG SET multi-master-peers-map-interval 1
         set slot 12001
-        R 4 CLUSTER DELSLOTS $slot
-        R 3 CLUSTER DELSLOTS $slot
+        mm_slot_remove_owner 4 3 $slot
         wait_for_condition 100 100 {
             [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication multimaster]] && [s -2 mm_cluster_claim_frozen] == 0
         } else {
@@ -1222,8 +1220,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         foreach i {3 4} { R $i CONFIG SET cluster-require-full-coverage no }
         set s1 6300
         set s2 6400
-        R 3 CLUSTER DELSLOTS $s1
-        R 4 CLUSTER DELSLOTS $s1
+        mm_slot_remove_owner 3 4 $s1
         wait_for_condition 200 100 {
             [string match "*mm_cluster_peer0:*slots=16383,*waiting_frames=0,*" [R 1 INFO replication multimaster]] &&
             [mm_cluster_merges_done 0 5]
@@ -1246,8 +1243,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
             R 1 SET "{$t2}:$i" "m$i"
         }
         assert_equal 19 [s -1 upstream_runtime_replay_pending_frames]
-        R 3 CLUSTER DELSLOTS $s2
-        R 4 CLUSTER DELSLOTS $s2
+        mm_slot_remove_owner 3 4 $s2
         wait_for_condition 200 50 {
             [mm_slot_owner_port 3 $s2] eq "" && [mm_slot_owner_port 4 $s2] eq ""
         } else {
@@ -3716,8 +3712,7 @@ mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
         R 4 DEBUG MM-MAP-PAUSE 0
         set slot 12000
         while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
-        R 3 CLUSTER DELSLOTS $slot
-        R 2 CLUSTER DELSLOTS $slot
+        mm_slot_remove_owner 3 2 $slot
         wait_for_condition 1000 50 {
             [mm_slot_owner_port 2 $slot] eq "" && [mm_cluster_consistent 2 2]
         } else {

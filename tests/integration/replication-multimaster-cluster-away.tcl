@@ -105,12 +105,11 @@ proc mmca_slot_owners {i slot} {
     return {}
 }
 
-# Node to takes the slot from node from without its keys. A ping that node from sent before its DELSLOTS can come after the
-# DELSLOTS of node to and give the slot back to node from, so node to takes the slot again until both nodes know it as the owner.
+# Node to takes the slot from node from without its keys.
 proc mmca_take_slot {from to slot} {
-    R $from CLUSTER DELSLOTS $slot
+    mm_slot_remove_owner $from $to $slot
+    R $to CLUSTER ADDSLOTS $slot
     wait_for_condition 200 50 {
-        ([mmca_slot_owners $to $slot] == [srv -$to port] || [catch {R $to CLUSTER DELSLOTS $slot}] + [catch {R $to CLUSTER ADDSLOTS $slot}] >= 0) &&
         [mmca_slot_owners $to $slot] == [srv -$to port] && [mmca_slot_owners $from $slot] == [srv -$to port]
     } else {
         fail "node $to does not get slot $slot"
