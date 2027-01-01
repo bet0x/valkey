@@ -11830,7 +11830,8 @@ static void mmDataFromStartup(void) {
  * process has a higher clock). The chain of mm-node.local goes on with this process, if no gen is between. The missing
  * keys of the loaded data prove a delete only outside of the ranges of the save (mm_gaps). Not for data without the
  * ranges, and not for an AOF without the mark of a clean shutdown: it can have evictions that its last data cover
- * record does not show. The own writes after a save that is not the last one can be lost. Not in cluster mode. */
+ * record does not show. The own writes after a save that is not the last one can be lost, also with the data of another node
+ * (mmAwayOwnLost()). Not in cluster mode. */
 static void mmDataTagStartup(void) {
     mm_dcover.own_gen = 0;
     mm_dcover.own_floor = 0;
@@ -11851,6 +11852,8 @@ static void mmDataTagStartup(void) {
         mmGapsAddUpTo(server.mvcc_clock);
     else if (mm_dcover.floor_unknown)
         mmGapsAddOwn(mm_dcover.own_loaded + 1, server.mvcc_clock);
+    else if (mm_dcover.lost_start && mm_dcover.own_gen > 1)
+        mmUnclockedLower(1, mm_dcover.own_loaded);
 }
 
 /* The origin ID of this process changes to id at the first CONFIG SET multi-master yes: the cover token and the data
@@ -48336,7 +48339,13 @@ typedef struct mmRdbFilterCover {
     uint64_t cover;
     uint64_t max;
     uint64_t live;
+    uint64_t lost_from; /* Only in a side of a merge: the data can lack the writes lost_from+1..lost_to (mmAwayLoseOwn()). */
+    uint64_t lost_to;   /* 0: there is no such range. */
 } mmRdbFilterCover;
+
+static int mmRdbFilterLost(const mmRdbFilterCover *c, uint64_t ts) {
+    return ts > c->lost_from && ts <= c->lost_to;
+}
 
 static struct mmRdbFilter {
     mmRdbFilterCover *covers;
@@ -48376,23 +48385,29 @@ static int mmRdbFilterHolds(sds mk) {
     return bsearch(&h, mm_rdb_filter.held, mm_rdb_filter.nheld, sizeof(h), mmCoverHeldCmp) != NULL;
 }
 
-static uint64_t mmRdbFilterCoverOf(const char *origin) {
+static const mmRdbFilterCover *mmRdbFilterCoverFind(const char *origin) {
     for (int i = 0; i < mm_rdb_filter.n; i++)
-        if (!strncasecmp(mm_rdb_filter.covers[i].origin, origin, CONFIG_RUN_ID_SIZE)) return mm_rdb_filter.covers[i].cover;
-    return 0;
+        if (!strncasecmp(mm_rdb_filter.covers[i].origin, origin, CONFIG_RUN_ID_SIZE)) return &mm_rdb_filter.covers[i];
+    return NULL;
+}
+
+static uint64_t mmRdbFilterCoverOf(const char *origin) {
+    const mmRdbFilterCover *c = mmRdbFilterCoverFind(origin);
+    return c ? c->cover : 0;
 }
 
 /* Return 1 if the replica of the filtered RDB can lack the write of the clock (ts, tie_break): the tie-break does not
  * name the frame of an origin ("<origin>:<replay id>"; an expire, a fold, a mark or no tie-break; the mark of a removed
  * set member does not name the origin of the remove), or the clock is
- * newer than the cover of the replica for that origin. */
+ * newer than the cover of the replica for that origin, or in its lost range. */
 static int mmRdbFilterNewer(uint64_t ts, const char *tie_break) {
     if (ts == 0) return 0;
     if (mm_rdb_filter.proof) return !mmProofHas(mm_rdb_filter.proof, mm_rdb_filter.slot, ts, tie_break);
     if (tie_break == NULL || strlen(tie_break) <= CONFIG_RUN_ID_SIZE + 1 || tie_break[CONFIG_RUN_ID_SIZE] != ':' ||
         mvccTieBreakMadeOver(tie_break) || mvccSeenRemoveTs(tie_break))
         return 1;
-    return ts > mmRdbFilterCoverOf(tie_break);
+    const mmRdbFilterCover *c = mmRdbFilterCoverFind(tie_break);
+    return c == NULL || ts > c->cover || mmRdbFilterLost(c, ts);
 }
 
 static int mmRdbFilterClockNewer(const mvccClock *c) {
@@ -48847,7 +48862,9 @@ void replicationMMRdbFilterEnd(void) {
 
 /* The data covers and the highest clocks of each origin in the data of one node, for mmAwayStart(). max: no write of the origin is
  * newer, it is not below the data cover. written: the highest clock of a write, UINT64_MAX if it is not known (an older version).
- * An origin that wrote nothing has a data cover, and so a max, but no written. Read written with mmAwayLastWrite(). */
+ * An origin that wrote nothing has a data cover, and so a max, but no written. Read written with mmAwayLastWrite().
+ * lost_to: only for the node itself, 0 without a loss (mmAwayLoseOwn()): the data can lack the writes cover+1..lost_to, and has the
+ * later ones up to top. */
 typedef struct mmAwayNode {
     struct {
         char id[CONFIG_RUN_ID_SIZE + 1];
@@ -48855,6 +48872,8 @@ typedef struct mmAwayNode {
         uint64_t max;
         uint64_t written;
         uint64_t live;
+        uint64_t top;
+        uint64_t lost_to;
     } *o;
     int n;
     uint64_t gc;
@@ -48887,6 +48906,27 @@ static uint64_t mmAwayCover(const mmAwayNode *node, const char *origin) {
     for (int i = 0; i < node->n; i++)
         if (!strcasecmp(node->o[i].id, origin)) return node->o[i].cover;
     return 0;
+}
+
+/* The clock up to which the node has each write of origin but those of the lost range. */
+static uint64_t mmAwayCoverTop(const mmAwayNode *node, const char *origin) {
+    for (int i = 0; i < node->n; i++)
+        if (!strcasecmp(node->o[i].id, origin)) return node->o[i].lost_to ? node->o[i].top : node->o[i].cover;
+    return 0;
+}
+
+/* In a merge the node can lack its own writes base+1..floor (the entry b of its data covers, mmAwayOwnLost()). The two uses of its
+ * own cover are different:
+ * - has the node each delete of its own? Only up to base: the other node can have a delete that this node lost.
+ * - had the node a write that the other node has? It has each own write above floor, so a missing key with such a clock is its
+ *   delete. A write in the range can be lost, so a missing key with such a clock stays (mmRdbFilterLost()). */
+static void mmAwayLoseOwn(mmAwayNode *node, uint64_t base, uint64_t floor) {
+    for (int i = 0; i < node->n; i++) {
+        if (strcasecmp(node->o[i].id, node->own) || node->o[i].cover <= base) continue;
+        node->o[i].top = node->o[i].cover;
+        node->o[i].cover = base;
+        node->o[i].lost_to = floor;
+    }
 }
 
 static void mmAwayNodeSelf(mmAwayNode *node) {
@@ -49079,7 +49119,7 @@ static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwa
     int passed = away;
     side->all = UINT64_MAX;
     for (int i = 0; i < has->n; i++) {
-        uint64_t cover = mmAwayCover(lacks, has->o[i].id);
+        uint64_t cover = mmAwayCoverTop(lacks, has->o[i].id);
         if (cover < mmAwayLastWrite(has, i) && cover < side->all) side->all = cover;
     }
     for (int i = 0; i < lacks->n && !passed; i++) {
@@ -49160,7 +49200,9 @@ static void mmAwaySideCovers(mmAwaySide *side, const mmAwayNode *lacks, const mm
     side->n = lacks->n;
     for (int i = 0; i < lacks->n; i++) {
         memcpy(side->covers[i].origin, lacks->o[i].id, CONFIG_RUN_ID_SIZE);
-        side->covers[i].cover = lacks->o[i].cover;
+        side->covers[i].cover = lacks->o[i].lost_to ? lacks->o[i].top : lacks->o[i].cover;
+        side->covers[i].lost_from = lacks->o[i].lost_to ? lacks->o[i].cover : 0;
+        side->covers[i].lost_to = lacks->o[i].lost_to;
         side->covers[i].max = lacks->o[i].max;
         side->covers[i].live = lacks->o[i].live;
     }
@@ -49291,18 +49333,21 @@ static void mmAwayStart(const rdbSaveInfo *rsi) {
     if (!removes && !rsi->mm_away_elems) return;
     mmAwayNode self = {0}, peer = {0};
     if (mmAwayNodePeer(&peer, rsi)) {
+        uint64_t lost_base, lost_floor;
+        mmAwayFrom from;
+        mmAwayFromParse(rsi->mm_data_cover_aux, &from, &lost_base, &lost_floor);
+        if (lost_base < lost_floor) mmAwayLoseOwn(&peer, lost_base, lost_floor);
         mm_away.peer_away = peer_gaps.away;
+        uint64_t base, floor;
         mmAwayNodeSelf(&self);
+        if (mmAwayOwnLost(&base, &floor)) mmAwayLoseOwn(&self, base, floor);
         mmAwayCapSelf(&self, rsi);
         mmAwaySideCovers(&mm_away.in, &self, &mm_gaps);
         mmAwaySideCovers(&mm_away.out, &peer, &peer_gaps);
         if (removes) {
             mmAwaySideSet(&mm_away.in, &self, &peer, peer_gaps.away);
             if (replicationMMKeyClockCount(server.mvcc_key_clock)) {
-                uint64_t lost_base, lost_floor;
-                mmAwayFrom from;
                 mmAwaySideSet(&mm_away.out, &peer, &self, mm_gaps.away);
-                mmAwayFromParse(rsi->mm_data_cover_aux, &from, &lost_base, &lost_floor);
                 mmAwayMarkPlan(&self, &peer, &peer_gaps, lost_base, lost_floor);
             }
         }
@@ -49397,11 +49442,21 @@ static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *ti
     return mmAwayHadTo(side, side->limit, mk, ts, tie_break, elems);
 }
 
+/* Return 1 if the lost range of an origin (mmAwayLoseOwn()) has the clock ts, or with below, starts below it. */
+static int mmAwayLost(const mmAwaySide *side, uint64_t ts, int below) {
+    for (int i = 0; i < side->n; i++) {
+        const mmRdbFilterCover *c = &side->covers[i];
+        if (mmRdbFilterLost(c, ts) || (below && c->lost_to && ts > c->lost_from)) return 1;
+    }
+    return 0;
+}
+
 /* Return 1 if the side had each write up to the clock ts of a key (0: there is none) that shows no clock or only an upper
- * limit. With a gap below ts it is not known: a write can be in the gap, but not up to the clock known. */
+ * limit. With a gap or a lost range below ts it is not known: a write can be in it, but not up to the clock known. */
 static int mmAwayHadUpTo(const mmAwaySide *side, uint64_t ts) {
     for (int i = 0; ts > side->known && i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && side->gaps.r[i].lo <= ts) return 0;
+    if (ts > side->known && mmAwayLost(side, ts, 1)) return 0;
     return ts <= side->limit;
 }
 
@@ -49512,8 +49567,8 @@ static int mmAwayElemHad(const mmAwaySide *side, sds mk, const mvccKeyElems *e, 
 }
 
 /* Return 1 if the data of the side did not have the write with the clock (ts, tie_break): the clock is newer than each
- * write of its origin that the side is known to have, or it is in a range that the side lost (a gap; the gap that starts at
- * 0 is only the time before the data was complete). The origin is known also for a fold and a mark. In a slot that moved to
+ * write of its origin that the side is known to have, or it is in a range that the side lost (a gap, or the lost range of the
+ * origin; the gap that starts at 0 is only the time before the data was complete). The origin is known also for a fold and a mark. In a slot that moved to
  * the node, also the node itself did not have it. In a slot that moved to the node with the key (has), the node did not get the
  * slot in its last merge from the old owner, so a write between two ranges of its origin counts too: its frame was lost. */
 static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_break) {
@@ -49524,10 +49579,9 @@ static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_b
     if (side->proof) return mmProofLacks(side->proof, ts, tie_break, side->has != NULL);
     for (int i = 0; i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && ts >= side->gaps.r[i].lo && ts <= side->gaps.r[i].hi) return 1;
-    uint64_t cover = 0;
     for (int i = 0; i < side->n; i++)
-        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) cover = side->covers[i].cover;
-    return ts > cover;
+        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) return ts > side->covers[i].cover || mmRdbFilterLost(&side->covers[i], ts);
+    return 1;
 }
 
 /* Return 1 if the key with the key clock entry e and the element entry elems (NULL: none) is a delete on the side that
@@ -49574,6 +49628,7 @@ static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const mvccKeyElems
     if (top > side->all || mmGapsHas(&side->gaps, top)) return 0;
     for (int i = 0; i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && side->gaps.r[i].lo <= top) return 0;
+    if (mmAwayLost(side, top, 1)) return 0;
     const char *tie_break;
     uint64_t ts = mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break);
     if (ts && !mmAwayHadTo(side, side->all, mk, ts, tie_break, NULL)) return 0;
@@ -49626,7 +49681,7 @@ static int mmPartialThirdNode(void) {
 /* Return 1 if the side had the write of origin with the clock ts, -1 if its data did not have it, 0 if it is not known: no
  * origin and newer than the bound all, or the side does not tell its cover of the origin. */
 static int mmPartialHadOne(const mmAwaySide *side, sds mk, uint64_t ts, const char *origin) {
-    if (origin == NULL) return ts <= side->all && !mmGapsHas(&side->gaps, ts);
+    if (origin == NULL) return ts <= side->all && !mmGapsHas(&side->gaps, ts) && !mmAwayLost(side, ts, 0);
     char tb[CONFIG_RUN_ID_SIZE + 3];
     snprintf(tb, sizeof(tb), "%s:0", origin);
     if (mmAwayHadTo(side, UINT64_MAX, mk, ts, tb, NULL)) return 1;
@@ -49682,13 +49737,16 @@ static uint64_t mmAwayOriginTop(const mmAwaySide *side, sds mk, const char *orig
  * its origin on that side, or without a cover than each write of the origin that the side can have (mmAwayOriginTop()), and the
  * GC mark of the key there has no write of the origin that is as new. The mark shows a frame that came after a lost one, which
  * the cover does not. No proof up to the clock unlisted: the data can have a write up to it that neither the lists nor the
- * logs show, also of an origin with a cover. Return 0 if it is not known, or a fold. */
+ * logs show, also of an origin with a cover. Return 0 if it is not known (also in the lost range of the origin), or a fold. */
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) {
     const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
     if (ts == 0 || tie_break == NULL || *tie_break == '~' || strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
     uint64_t cover = side->proof ? mmProofTop(mmProofFind(side->proof, tie_break)) : 0;
     for (int i = 0; i < side->n && !side->proof; i++)
-        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) cover = side->covers[i].cover;
+        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) {
+            cover = side->covers[i].cover;
+            if (mmRdbFilterLost(&side->covers[i], ts)) return 0;
+        }
     if (cover == 0 && ts <= mmAwayOriginTop(side, mk, tie_break, ts)) return 0;
     if (ts <= cover) return -1;
     if (!side->proof && side->listed && ts <= side->unlisted) return 0;
@@ -49702,7 +49760,7 @@ int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break) 
 
 /* Return 1 if it is proved that a side of the merge (in: this node, else the peer) had the partial write of the key mk with the
  * clock (ts, tie_break) and each older one of its origin: the data cover of the origin there reaches it, and it is not in a
- * gap (a gap that starts at 0 is only the time before the data was complete). Cluster mode: the origin has one range. */
+ * gap (a gap that starts at 0 is only the time before the data was complete) or in the lost range of the origin. Cluster mode: the origin has one range. */
 int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break) {
     const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
     if (ts == 0 || tie_break == NULL || *tie_break == '~' || strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
@@ -49714,7 +49772,7 @@ int replicationMMOpHad(sds mk, int in, uint64_t ts, const char *tie_break) {
     for (int i = 0; i < side->gaps.n; i++)
         if (side->gaps.r[i].lo && ts >= side->gaps.r[i].lo && ts <= side->gaps.r[i].hi) return 0;
     for (int i = 0; i < side->n; i++)
-        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) return ts <= side->covers[i].cover;
+        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) return ts <= side->covers[i].cover && !mmRdbFilterLost(&side->covers[i], ts);
     return 0;
 }
 

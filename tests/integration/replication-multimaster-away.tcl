@@ -4077,11 +4077,16 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 # drop the data cover of A and merge again (mmAwayOwnRemoved()). C is removed for longer than the age limit, so A tells a
 # complete data cover before C learns it from B. Without this B keeps the keys for good, and the divergence
 # repair brings them back on all nodes.
+# A and C send no heartbeat from before the save of A to the cut, because each one raises the clock of B. So the save has the last
+# clock of B, and the merge of A from B gives no mark (mm_away_missed): A finds the deletes of C only because it does not count its
+# own writes as complete.
 mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
     test "MM away: a node that lost its own deletes does not bring the keys back after a repair with a part of the nodes" {
         lassign $nodes A B C
         for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
         mma_wait_settled $nodes
+        foreach n [list $A $C] {$n debug mm-heartbeat-off 1}
+        after 1500
         $A save
         foreach {i j} {0 1 1 2} {mma_mark_link $net $i $j cut}
         after 10
@@ -4093,6 +4098,7 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
         foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
         wait_for_condition 100 100 {[status $C mvcc_tombstones] == 0} else {fail "[status $C mvcc_tombstones] tombstones"}
         after 1000
+        $C debug mm-heartbeat-off 0
         $A config rewrite
         exec kill -9 [srv -2 pid]
         restart_server -2 true false
@@ -4120,5 +4126,71 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
         }
         assert_equal {0 0 0} [lmap n $nodes {mma_count $n old:*}]
         foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+
+# A lost own writes in a crash, and C is away, so A can lack own writes in the range from its last save to its start. A has each later
+# own write, so its own deletes after the start are proved as before: B, which was cut off until the GC removed the tombstones,
+# does not bring these keys, fields and members back. First A merges first, then B. In the second round A starts again cleanly
+# between the writes and the deletes: the writes are not in the range also then.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test "MM away: a node that lost own writes in a crash still proves its later deletes" {
+        lassign $nodes A B C
+        for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+        mma_wait_settled $nodes
+        $A save
+        foreach {i j} {0 1 1 2} {mma_mark_link $net $i $j cut}
+        after 1200
+        $A set range:c v
+        wait_for_condition 100 100 {[$C exists range:c]} else {fail "C did not get the write"}
+        mma_mark_link $net 0 2 cut
+        $A replicaof remove {*}[mm_net_addr $net 2]
+        $A config rewrite
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        set A [srv -2 client]
+        assert_equal 0 [$A exists range:c]
+        mma_mark_link $net 0 1 heal
+        wait_for_condition 300 100 {[status $A mm_restart_repair] == 0} else {fail "no repair with B: [$A info multimaster]"}
+        foreach r {0 1} {
+            after 1200
+            for {set i 0} {$i < 20} {incr i} {$A set own:$r:$i v}
+            $A incrby own:$r:count 5
+            $A hset hash:$r gone 1 stays 1
+            $A hincrby hash:$r gone 4
+            $A zadd zset:$r 1 gone 1 stays
+            $A zincrby zset:$r 4 gone
+            wait_for_condition 300 100 {[mma_equal [list $A $B]] && [$B exists zset:$r]} else {fail "B did not get the keys of round $r"}
+            if {$r} {
+                $A config rewrite
+                restart_server -2 true false 1 save
+                set A [srv -2 client]
+                wait_for_condition 300 100 {[status $A master_link_status] eq {up}} else {fail "A has no link after the restart"}
+            }
+            after 1200
+            mma_mark_link $net 0 1 cut
+            $A del {*}[$A keys own:$r:*]
+            $A hdel hash:$r gone
+            $A zrem zset:$r gone
+            mma_mark_pad [list $A $B]
+            $B set last:$r v
+            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 2}
+            wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+            after 2500
+            set last [lindex [list $B $A] $r]
+            $last debug mm-repair-pause 1
+            mma_mark_link $net 0 1 heal
+            after 6000
+            $last debug mm-repair-pause 0
+            wait_for_condition 600 100 {[mma_equal [list $A $B]] && [$A exists last:$r]} else {
+                fail "no convergence in round $r: [lsort [$A keys *:$r*]] / [lsort [$B keys *:$r*]]"
+            }
+            after 3000
+            foreach n [list $A $B] {
+                assert_equal {0 {stays 1} {stays 1}} [list [mma_count $n own:$r:*] [$n hgetall hash:$r] [$n zrange zset:$r 0 -1 withscores]]
+            }
+            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
+        }
+        foreach n [list $A $B] {$n debug mm-tombstone-check}
     }
 }
