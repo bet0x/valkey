@@ -15885,6 +15885,7 @@ static long long mvccElemClockBytes(const_sds name) {
 /* An estimate of the memory of an element entry without its element clocks: the entry, its table and four tie-breaks. */
 #define MVCC_KEY_ELEMS_BYTES (sizeof(mvccKeyElems) + sizeof(dictEntry) + 384)
 
+static void mmMarksMergedFeed(long long deadline);
 static int mvccAofTracking(void);
 
 /* The number of the last slot export that started its stream (replicationMMSlotExportStarted()). */
@@ -21489,6 +21490,7 @@ void replicationMVCCGcCron(void) {
     if (!server.active_replica || !server.multi_master || (server.primary_host && mmClusterProto())) mvcc_feed_gen++;
     if (!server.active_replica || !server.multi_master) return;
     mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
+    if (!paused) mmLatencyRun("mm-marks-merged", mmMarksMergedFeed(ustime() + budget));
     if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
     int count_only = server.debug_mm_gc_pause || paused;
     if (!count_only) mmLatencyRun("mm-gc-evicted", mvccEvictedTrim(0, ustime() + budget));
@@ -22601,8 +22603,8 @@ static dictType mvccNameSetDictType = {
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark()). The AOF load and a plain replica remove the entries of
  *     its log up to ts
  *   OPSORIGINS <mvcc-key> <origins>: the GC mark of a key with its origins (mmOpsGcMarkOriginsPack()), empty is no mark. It
- *     replaces the mark (only in a record of merged keys)
- *   LISTGONE <ts>: mmListSetsGone() of the primary (only in a record of merged keys)
+ *     replaces the mark (only from the primary)
+ *   LISTGONE <ts>: mmListSetsGone() of the primary
  *   OPSGONE <ts>: the newest partial write whose GC mark is gone (replicationMMOpMarkGone())
  *   UNSHOWN <ts>: the clock unshown of mm_unclocked, in the AOF and in a record of merged keys
  *   MERGED <db> <key> <ttl> <payload>: the value of a key after a merge of the primary, before the items of its state (to
@@ -22838,6 +22840,15 @@ static void mvccStateRecordAddOps(mvccStateRecord *r, const char *mvcc_key, size
     mvccStateRecordAdd(r, createStringObject(mvcc_key, len));
     mvccStateRecordAdd(r, createObject(OBJ_STRING, enc ? (sds)enc : sdsempty()));
     r->keys++;
+}
+
+/* OPSORIGINS item: the GC mark of a key with its origins. */
+static void mvccStateRecordAddOpsOrigins(mvccStateRecord *r, sds mvcc_key) {
+    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+    int n = mmOpsGcMarkOrigins(mvcc_key, sdslen(mvcc_key), o);
+    mvccStateRecordAdd(r, createStringObject("OPSORIGINS", 10));
+    mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+    mvccStateRecordAdd(r, createObject(OBJ_STRING, mmOpsGcMarkOriginsPack(sdsempty(), o, n)));
 }
 
 static void mvccStateRecordAddListBase(mvccStateRecord *r, const char *mvcc_key, size_t len, uint64_t ts, const char *origin) {
@@ -23198,6 +23209,7 @@ static void mvccStateRecordAddFrame(mvccStateRecord *r) {
 }
 
 static void mvccAofWriteMarks(void);
+static void mvccStateRecordAddLimits(mvccStateRecord *r);
 
 static void mmAofSeenFeed(void);
 
@@ -23362,6 +23374,103 @@ static void mmListMergedAnnounce(int merge_changed) {
     postExecutionUnitOperations();
     listRelease(mm_list_merged);
     mm_list_merged = NULL;
+}
+
+/* The keys whose GC mark of partial writes a merge raised (mvccMergeGcMarksEnd(), mmOpsMergeEnd()). merging: in the current
+ * merge. wait: in merges without a change of the data. The plain replicas and the AOF do not have these marks yet
+ * (mmMarksMergedFeed()). Without them, a plain replica that becomes a node, or this node after a restart, has the values
+ * without the proof of their partial writes, and a peer that lacks these writes can win a merge. */
+static struct {
+    dict *merging;
+    dict *wait;
+} mm_marks_merged;
+
+void replicationMMMarkMerged(sds mk) {
+    if (server.mm_merging > 0 && server.active_replica && server.multi_master) mvccMarkIn(&mm_marks_merged.merging, mk);
+}
+
+static void mmMarksMergedDiscard(void) {
+    if (mm_marks_merged.merging) dictRelease(mm_marks_merged.merging);
+    mm_marks_merged.merging = NULL;
+}
+
+/* After a merge: if it did not change the data, its marks wait for mmMarksMergedFeed(), and the plain replicas get the
+ * limits that it raised. Else they get all changed state (mmMergedBuild()) or do a full sync, and the AOF gets a rewrite. */
+static void mmMarksMergedAnnounce(int merge_changed) {
+    if (merge_changed) {
+        mmMarksMergedDiscard();
+        return;
+    }
+    if (mm_marks_merged.wait == NULL) {
+        mm_marks_merged.wait = mm_marks_merged.merging;
+        mm_marks_merged.merging = NULL;
+    } else if (mm_marks_merged.merging) {
+        dictIterator *di = dictGetIterator(mm_marks_merged.merging);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) mvccMarkIn(&mm_marks_merged.wait, dictGetKey(de));
+        dictReleaseIterator(di);
+    }
+    mmMarksMergedDiscard();
+    if (!mvcc_gc_feed) {
+        mvccGcNoteUnfed();
+        return;
+    }
+    enterExecutionUnit(1, 0);
+    mvccStateRecord r = {0};
+    mvccStateRecordAddLimits(&r);
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+}
+
+static void mmMarksMergedCollect(void *privdata, void *entry) {
+    listAddNodeTail(privdata, sdsdup(dictGetKey((dictEntry *)entry)));
+}
+
+/* Send the log and the GC mark of each key of mm_marks_merged.wait to the plain replicas and to the AOF, until the deadline.
+ * An item has the state of the key at that time, so a later write does not make it wrong. The log goes into the AOF after
+ * the mark: the load of a mark removes the entries of the log up to it. */
+static void mmMarksMergedFeed(long long deadline) {
+    if (mm_marks_merged.wait == NULL || server.mm_merging > 0) return;
+    if (!mvcc_gc_feed) mvccGcNoteUnfed();
+    list *keys = listCreate();
+    listSetFreeMethod(keys, sdsfreeVoid);
+    do {
+        unsigned long cursor = 0;
+        do {
+            cursor = hashtableScan(mm_marks_merged.wait, cursor, mmMarksMergedCollect, keys);
+        } while (cursor && listLength(keys) < MVCC_STATE_KEYS_PER_RECORD / 4);
+        enterExecutionUnit(1, 0);
+        mvccStateRecord r = {0};
+        listIter li;
+        listNode *ln;
+        listRewind(keys, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            sds mk = listNodeValue(ln);
+            if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_marks, mk);
+            if (!mvcc_gc_feed) continue;
+            mvccStateRecordAddOps(&r, mk, sdslen(mk));
+            mvccStateRecordAddOpsOrigins(&r, mk);
+        }
+        if (r.argc) alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+        mvccStateRecordReset(&r);
+        zfree(r.argv);
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+        mvccAofWriteMarks();
+        while ((ln = listFirst(keys)) != NULL) {
+            sds mk = listNodeValue(ln);
+            mvccAofOpsState(mk, sdslen(mk), NULL);
+            dictDelete(mm_marks_merged.wait, mk);
+            listDelNode(keys, ln);
+        }
+    } while (dictSize(mm_marks_merged.wait) && ustime() < deadline);
+    listRelease(keys);
+    if (dictSize(mm_marks_merged.wait)) return;
+    dictRelease(mm_marks_merged.wait);
+    mm_marks_merged.wait = NULL;
 }
 
 /* The list state of a key changed outside of a LISTOP (full sync merge): write the full state to the AOF. */
@@ -23861,11 +23970,7 @@ static void mvccStateRecordAddMerged(mvccStateRecord *r, sds mvcc_key) {
     }
     mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
     mvccStateRecordAddOps(r, mvcc_key, sdslen(mvcc_key));
-    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
-    int n = mmOpsGcMarkOrigins(mvcc_key, sdslen(mvcc_key), o);
-    mvccStateRecordAdd(r, createStringObject("OPSORIGINS", 10));
-    mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
-    mvccStateRecordAdd(r, createObject(OBJ_STRING, mmOpsGcMarkOriginsPack(sdsempty(), o, n)));
+    mvccStateRecordAddOpsOrigins(r, mvcc_key);
 }
 
 /* The items before the keys: the clock of the node and each limit that a replica must not have too low. */
@@ -24361,7 +24466,7 @@ void mvccstateCommand(client *c) {
                 mm_aof_mark_key = sdsdup(mk);
             }
             j += 3;
-        } else if (merged && !strcasecmp(item, "OPSORIGINS") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+        } else if (c->flag.primary && !strcasecmp(item, "OPSORIGINS") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), packed = objectGetVal(c->argv[j + 2]);
             mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
@@ -24371,7 +24476,7 @@ void mvccstateCommand(client *c) {
             mmOpsSetGcMarkOrigins(mk, sdslen(mk), o, n);
             if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_marks, mk);
             j += 3;
-        } else if (merged && !strcasecmp(item, "LISTGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
+        } else if (c->flag.primary && !strcasecmp(item, "LISTGONE") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             mmListSetsGoneRaise(clk);
             j += 2;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
@@ -47241,6 +47346,7 @@ static void replicationMMBeforeMerge(void) {
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
     mmMergedBegin();
+    mmMarksMergedDiscard();
     mmMergeUnshownNote();
     mm_merge_sender[0] = '\0';
     mvcc_merge_peer_floor = 0;
@@ -52121,6 +52227,7 @@ static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
     mvccHeldAnnounce(mm_merge_changes != 0);
     mmListMergedAnnounce(mm_merge_changes != 0);
+    mmMarksMergedAnnounce(mm_merge_changes != 0);
     if (mm_merge_changes == 0) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
         mmMergedSetFree();

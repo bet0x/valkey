@@ -4368,6 +4368,104 @@ proc mmo_gcmark_case {dir} {
     assert_equal 15 [status $M mm_ops_gc_marks]
 }
 
+# P has the GC marks of partial writes. S has the same values from full writes with the same clocks, and no marks. R is a plain
+# replica of S. T does not have the partial writes. S merges the data of P: no value changes, and S takes the marks. R must get
+# them too: R then becomes a node and merges with T, and its values must stay. how stream: R gets the marks in the stream. how
+# aof: S has an AOF and does this merge after a restart from it.
+proc mmo_marks_no_change_case {how} {
+    set P [srv -3 client]
+    set S [srv -2 client]
+    set R [srv -1 client]
+    set T [srv 0 client]
+    foreach n [list $P $S $R $T] {
+        $n select 9
+        $n debug mm-gc-pause 1
+    }
+    if {$how eq {aof}} {
+        $S config set aof-use-rdb-preamble no
+        $S config set appendonly yes
+        waitForBgrewriteaof $S
+    } else {
+        $R config set multi-master no
+        $R config set active-replica no
+        $R replicaof [srv -2 host] [srv -2 port]
+        wait_for_sync $R
+    }
+    set t [expr {[clock microseconds] + 1000000}]
+    set keys {}
+    for {set j 1} {$j <= 4} {incr j} {
+        set n [expr {$j * 7}]
+        lappend keys gm:c$j "$t SET KEY 0" {INCRBY 1} $n "$t SET KEY $n"
+        lappend keys gm:a$j "$t SET KEY x" {APPEND y} $n "$t SET KEY x[string repeat y $n]"
+        lappend keys gm:r$j "$t SET KEY abcdefghij" "SETRANGE $j Z" $n "$t SET KEY [string replace abcdefghij $j $j Z]"
+        lappend keys gm:h$j "$t HSET KEY f 0 g 0" {HINCRBY f 1} $n "$t HSET KEY f $n g 0"
+    }
+    set rid $::mmo_rid
+    foreach {node level} [list $P -3 $S -2 $T 0] {
+        set peer [mmo_peer $level]
+        set ::mmo_rid $rid
+        foreach {key base op n full} $keys {
+            mmo_apply $peer $key [list [expr {$level == -2 ? $full : $base}]]
+            for {set i 1} {$i <= $n} {incr i} {
+                if {$level == -3} {
+                    mmo_apply $peer $key [list "[expr {$t + $i}] OP $op"]
+                } else {
+                    incr ::mmo_rid
+                }
+            }
+        }
+        $peer close
+    }
+    assert_equal OK [$P debug mm-ops-gc [expr {$t + 1000}]]
+    assert_equal {16 0 0} [list [status $P mm_ops_gc_marks] [status $S mm_ops_gc_marks] [status $T mm_ops_gc_marks]]
+    foreach {key base op n full} $keys {lappend want [mmo_value $P $key]}
+    foreach {key base op n full} $keys {lappend have [mmo_value $S $key]}
+    assert_equal $want $have
+
+    set loglines [count_log_lines -2]
+    $S replicaof add [srv -3 host] [srv -3 port]
+    wait_for_log_messages -2 {"*MM merge: no change to the local data*"} $loglines 100 100
+    assert_equal 16 [status $S mm_ops_gc_marks]
+    if {$how eq {aof}} {
+        set N $S
+        $S replicaof no one
+        wait_for_condition 50 100 {[string match "*OPSMARK*" [exec cat [lindex [lsort [glob [file join [lindex [$S config get dir] 1] appendonlydir *.incr.aof]]] end]]]} else {fail "no mark in the AOF"}
+        $S debug loadaof
+        $S select 9
+    } else {
+        set N $R
+        wait_for_condition 50 100 {[status $R mm_ops_gc_marks] == 16} else {fail "the plain replica has [status $R mm_ops_gc_marks] marks"}
+        assert_equal 1 [status $S sync_full]
+        $R config set active-replica yes
+        $R config set multi-master yes
+        $R replicaof no one
+    }
+    assert_equal 16 [status $N mm_ops_gc_marks]
+    $N replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $N master_link_status] eq {up} && [status $N mm_merge_in_progress] == 0} else {fail "no merge"}
+    set have {}
+    foreach {key base op n full} $keys {lappend have [mmo_value $N $key]}
+    assert_equal $want $have
+    assert_equal OK [$N debug mm-digest-check]
+}
+
+foreach {how name} {
+    stream {a plain replica gets the GC marks of a merge that changes no data, and keeps the values when it is a node}
+    aof {the AOF gets the GC marks of a merge that changes no data, and the values stay after a restart}
+} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test "MM ops: $name" {
+        mmo_marks_no_change_case $how
+    }
+}
+}
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     test {MM ops: a full sync merge keeps the partial writes that the GC of the peer put in its values when no side has a log of the key} {

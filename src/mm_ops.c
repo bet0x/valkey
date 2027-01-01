@@ -87,6 +87,7 @@ int replicationMMAwayWaits(void);
 int mmAwayGcHolds(sds mk);
 void replicationMMAwayWritten(sds mk);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
+void replicationMMMarkMerged(sds mk);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 int replicationMMAwayOpKept(sds mk, sds name);
 int replicationMMOpNeverHad(sds mk, int in, uint64_t ts, const char *tie_break);
@@ -7362,7 +7363,10 @@ static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, const char 
             return;
         }
     }
-    if (marks == &mmo.marks) mmSnapBefore(MM_SNAP_MARKS, key);
+    if (marks == &mmo.marks) {
+        mmSnapBefore(MM_SNAP_MARKS, key);
+        replicationMMMarkMerged(key);
+    }
     if (at < 0) at = n++;
     idx[at] = origin;
     clocks[at] = ts;
