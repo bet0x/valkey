@@ -106,7 +106,7 @@ int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **orig
 
 int mmListGc(uint64_t cutoff, long long deadline);
 void mmListGcAll(uint64_t cutoff);
-void mmListGcRequest(uint64_t cutoff);
+void mmListGcRequest(uint64_t cutoff, int primary_drops);
 void mmListGcCron(long long deadline);
 char *mmListInfo(char *info);
 void mmListDigestRecompute(void);
@@ -120,6 +120,7 @@ uint64_t replicationMMNextLocalClock(void);
 uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break, mvccTieBuf *buf);
 void replicationMMExecLocal(int dbid, struct serverObject **argv, int argc);
 void replicationMMAofListState(const char *mvcc_key, size_t len);
+void replicationMMListGcDropped(list *keys);
 void replicationMMListLocalRemoved(const char *mvcc_key, size_t len);
 void replicationMMListBaseResolved(const char *mvcc_key, size_t len, uint64_t ts, const char *origin);
 

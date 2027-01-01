@@ -669,6 +669,91 @@ start_server_with_clock_skew $mme_skew_file {overrides {save {} repl-diskless-sy
 }
 }
 
+# The GC of S removes the state of an evicted list, and S pushes to the list before R can do anything: R gets all in one batch. R must
+# not keep the old state: its base clock is newer than the pushes of P, so as a multi-master node R would refuse them, and S takes them.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
+    replica-ignore-maxmemory no mvcc-tombstone-max-age 1}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM evict: a plain replica removes the state of an evicted list in the place of the stream where its primary removed it} {
+        set P [srv -2 client]
+        set S [srv -1 client]
+        set R [srv 0 client]
+        $R replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "no link"}
+        $P rpush l p1 p2
+        after 10
+        $S rpush src a
+        $S copy src l
+        wait_for_ofs_sync $S $R
+        pause_process [srv 0 pid]
+        mme_remove $S eviction
+        wait_for_condition 100 100 {[status $S mm_list_keys] == 0} else {fail "the GC did not remove the list states"}
+        $S rpush l n
+        resume_process [srv 0 pid]
+        wait_for_ofs_sync $S $R
+        after 1500
+        $R config set active-replica yes
+        $R config set multi-master yes
+        $R config set replica-read-only no
+        $R replicaof no one
+        foreach n [list $S $R] {
+            $n replicaof [srv -2 host] [srv -2 port]
+            wait_for_condition 100 100 {[status $n master_link_status] eq {up}} else {fail "no merge"}
+        }
+        assert_equal {{p1 n p2} {p1 n p2}} [list [$S lrange l 0 -1] [$R lrange l 0 -1]]
+    }
+}
+}
+}
+
+# The list states of node r, from the first field mm-list of its RDB.
+proc mme_list_states {r} {
+    $r config set rdbcompression no
+    wait_for_condition 100 100 {![catch {$r save} err]} else {fail $err}
+    set f [open [file join [lindex [$r config get dir] 1] [lindex [$r config get dbfilename] 1]] rb]
+    set data [read $f]
+    close $f
+    set at [string first "mm-list-0" $data]
+    if {$at < 0} {return {}}
+    binary scan [string range $data $at+9 $at+10] cucu b1 b2
+    set n [expr {$b1 < 64 ? $b1 : ($b1 & 63) * 256 + $b2}]
+    return [string range $data $at+11 [expr {$at + 9 + $n}]]
+}
+
+# P takes the new element of an evicted list from S, and S merges from P after the GC passed that write: the merge changes only the
+# state of the list on S (the list is complete now). R must get that state, and not keep the state of an evicted list.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
+    replica-ignore-maxmemory no mvcc-tombstone-max-age 1}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM evict: a plain replica gets the list state that a merge without a change of the data changed} {
+        set P [srv -2 client]
+        set S [srv -1 client]
+        set R [srv 0 client]
+        $R replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "no link"}
+        $S rpush l a
+        mme_remove $S eviction
+        $S rpush l b
+        $P replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[$P lrange l 0 -1] eq {b}} else {fail "P has no list"}
+        $P replicaof no one
+        after 3000
+        wait_for_ofs_sync $S $R
+        set before [mme_list_states $S]
+        assert_equal $before [mme_list_states $R]
+        $S replicaof [srv -2 host] [srv -2 port]
+        wait_for_log_messages -1 {"*MM merge: no change to the local data*"} 0 100 100
+        wait_for_ofs_sync $S $R
+        assert {$before ne {} && [mme_list_states $S] ne $before}
+        assert_equal [mme_list_states $S] [mme_list_states $R]
+        assert_equal {b b} [list [$S lrange l 0 -1] [$R lrange l 0 -1]]
+    }
+}
+}
+}
+
 # P never had the keys: it takes them from S. Then S merges from P. The last TTL write is older than the GC cutoff of S,
 # the new partial write is not: S has the log of the key, and only the value has the TTL.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0

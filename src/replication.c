@@ -4667,6 +4667,7 @@ static long long mvccPartialHoldEnd(void);
 static dict *mvcc_partial = NULL;
 static void mvccRemoveKeyClock(sds mvcc_key);
 static void mvccPartialAnnounce(sds mvcc_key, uint64_t since);
+static void mmListMergedNote(sds mvcc_key);
 static int mvccHasElement(robj *o, sds name);
 static int mvccIsCollection(robj *o);
 static void mvccAddObjectNames(dict *names, robj *o);
@@ -22379,6 +22380,7 @@ static dictType mvccNameSetDictType = {
  *     replicationMMAofShutdownMark()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
+#define MVCC_LISTGC_DROPS_SENT 1 /* The cutoff of a LISTGC item that is no GC (mvccListGcFeedReplicas()). */
 #define MVCC_AOF_ELEMS_MIN 64 /* A key with more elements gets ELEMS items after its first KEY item in the AOF or a slot export. */
 
 typedef struct mvccStateRecord {
@@ -22823,8 +22825,6 @@ static void mvccGcFeedReplicas(void) {
     postExecutionUnitOperations();
 }
 
-/* The list GC (LISTGC) or the GC of the logs of partial writes (OPSGC) did a full scan with this cutoff: the replicas
- * of this node do the same. */
 /* Remove the list states of this node (multi-master is off and the node is a primary). The replicas remove their list
  * states too (MVCCSTATE LISTCLEAR ALL): the list IDs of this node are gone, so if multi-master is on again, this node gives
  * its lists new base IDs, and the IDs of the replicas must not stay. The old states go to the lazy free thread with
@@ -22844,6 +22844,36 @@ static void mmListClearAndFeedReplicas(void) {
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
 }
 
+/* The list GC removes the states of these keys: the plain replicas of this node get an empty LIST item for each, in this
+ * place of the stream, so a later write finds the same state on the two nodes. */
+void replicationMMListGcDropped(list *keys) {
+    if (!mvcc_gc_feed) {
+        mvccGcNoteUnfed();
+        return;
+    }
+    enterExecutionUnit(1, 0);
+    mvccStateRecord r = {0};
+    listIter li;
+    listNode *ln;
+    listRewind(keys, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        mvccStateRecordAdd(&r, createStringObject("LIST", 4));
+        mvccStateRecordAdd(&r, createStringObject(mk, sdslen(mk)));
+        mvccStateRecordAdd(&r, createStringObject("", 0));
+        if (++r.keys < MVCC_STATE_KEYS_PER_RECORD && listNextNode(ln)) continue;
+        alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+        mvccStateRecordReset(&r);
+    }
+    zfree(r.argv);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+}
+
+/* The list GC (LISTGC) or the GC of the logs of partial writes (OPSGC) did a full scan with this cutoff: the replicas
+ * of this node do the same. LISTGC MVCC_LISTGC_DROPS_SENT before the cutoff: the states that the list GC removed are in the stream
+ * (replicationMMListGcDropped()), so the replicas remove only the old entries of the states. For a replica of an older
+ * version it is a cutoff that is older than each entry. */
 static void mvccListGcFeedReplicas(uint64_t cutoff, const char *item) {
     if (!mvcc_gc_feed) {
         mvccGcNoteUnfed();
@@ -22851,6 +22881,10 @@ static void mvccListGcFeedReplicas(uint64_t cutoff, const char *item) {
     }
     enterExecutionUnit(1, 0);
     mvccStateRecord r = {0};
+    if (!strcmp(item, "LISTGC")) {
+        mvccStateRecordAdd(&r, createStringObject(item, strlen(item)));
+        mvccStateRecordAdd(&r, createStringObjectFromLongLong(MVCC_LISTGC_DROPS_SENT));
+    }
     mvccStateRecordAdd(&r, createStringObject(item, strlen(item)));
     mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)cutoff));
     alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
@@ -23064,6 +23098,44 @@ static void mvccHeldAnnounce(int merge_changed) {
     dictReleaseIterator(di);
     dictRelease(mvcc_held.changed);
     mvcc_held.changed = NULL;
+}
+
+/* The keys whose list state the current merge changed, and not their list (mvccMergeList()). */
+static list *mm_list_merged = NULL;
+
+static void mmListMergedNote(sds mvcc_key) {
+    if (mm_list_merged == NULL) {
+        mm_list_merged = listCreate();
+        listSetFreeMethod(mm_list_merged, sdsfreeVoid);
+    }
+    listAddNodeTail(mm_list_merged, sdsdup(mvcc_key));
+}
+
+/* After a merge without a change of the data: the plain replicas get the list states that the merge changed. The state of a
+ * list that exists stays, so the GC does not make the nodes equal. After a merge with changes they get all changed keys
+ * (mmMergedBuild()) or do a full sync. */
+static void mmListMergedAnnounce(int merge_changed) {
+    if (mm_list_merged == NULL) return;
+    listIter li;
+    listNode *ln;
+    enterExecutionUnit(1, 0);
+    listRewind(mm_list_merged, &li);
+    while (!merge_changed && (ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        if (!mvcc_gc_feed) {
+            mvccGcNoteUnfed();
+            break;
+        }
+        mvccStateRecord r = {0};
+        mvccStateRecordAddList(&r, mk, sdslen(mk));
+        alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+        mvccStateRecordReset(&r);
+        zfree(r.argv);
+    }
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    listRelease(mm_list_merged);
+    mm_list_merged = NULL;
 }
 
 /* The list state of a key changed outside of a LISTOP (full sync merge): write the full state to the AOF. */
@@ -23905,7 +23977,7 @@ void mvccstateCommand(client *c) {
     }
     replicationMMNoteFrameReceived(c, 0);
     if (c->id == CLIENT_ID_AOF) mm_frame_clock_needed = 1;
-    int j = 1, partial_at = 0, merged = c->flag.primary && c->argc > 3 && !strcasecmp(objectGetVal(c->argv[c->argc - 2]), "REPLID");
+    int j = 1, partial_at = 0, list_drops = 0, merged = c->flag.primary && c->argc > 3 && !strcasecmp(objectGetVal(c->argv[c->argc - 2]), "REPLID");
     if (merged) {
         preventCommandPropagation(c);
         mmMergedCloseOld();
@@ -23994,8 +24066,10 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
                 mmListGcAll(clk);
+            else if (clk == MVCC_LISTGC_DROPS_SENT)
+                list_drops = 1;
             else
-                mmListGcRequest(clk);
+                mmListGcRequest(clk, list_drops);
             j += 2;
         } else if ((!strcasecmp(item, "OPS") || !strcasecmp(item, "OPSPUT")) && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {
@@ -26827,7 +26901,8 @@ int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *ti
 
 /* Merge a list key with the list of the peer (NULL if the peer has no key): mmListMerge(), then the clocks and the TTL.
  * If the peer key clock is older than the GC cutoff, and the merge changes only the list state of the key, not the
- * list and not its term in the digest, the change is state that the GC removes (mvccMergeNoteStateChange()). */
+ * list and not its term in the digest, the change does not count (mvccMergeNoteStateChange()), but the plain replicas get
+ * the state (mmListMergedAnnounce()). */
 static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_expire, const rdbSaveInfo *rsi) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
@@ -26854,10 +26929,12 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
         robj *merged = dbFind(db, objectGetVal(keyobj));
         int same = old && (merged != NULL) == (local != NULL) && mmListKeyTerm(mvcc_key) == term &&
                    (merged == NULL || (merged->type == OBJ_LIST && mmListValueHash(merged) == hash));
-        if (same)
+        if (same) {
             mvccMergeNoteStateChange(dbid, keyobj, 1);
-        else
+            mmListMergedNote(mvcc_key);
+        } else {
             mvccMergeNoteChange(dbid, keyobj);
+        }
     }
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
@@ -50753,6 +50830,7 @@ static void replicationMMAfterMergeClose(client *replica) {
 static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
     mvccHeldAnnounce(mm_merge_changes != 0);
+    mmListMergedAnnounce(mm_merge_changes != 0);
     if (mm_merge_changes == 0) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
         mmMergedSetFree();

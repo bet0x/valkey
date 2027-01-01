@@ -140,6 +140,7 @@ static struct {
     list *gc_big;
     uint64_t gc_requested;
     int gc_requested_more;
+    int gc_primary_drops;
     int gc_wait_end;
     unsigned long gc_cursor;
     int gc_cycle_removed;
@@ -1573,6 +1574,7 @@ void mmListClear(int lazy) {
     mml.gc_wait_end = 0;
     mml.gc_requested = 0;
     mml.gc_requested_more = 0;
+    mml.gc_primary_drops = 0;
     server.mm_list_tracking = server.active_replica && server.multi_master_config;
 }
 
@@ -4402,8 +4404,9 @@ static int mmlEvictedStateNeeded(sds mk, const mmListState *st, int d) {
 
 /* Add the state st of mk to the victims if it holds nothing that a frame can use: no element, no tombstone and no
  * pending set, an older base clock, and no list key or tombstone that stays. An evicted state stays while the key has its
- * key clock. */
+ * key clock. A plain replica gets these removals from its primary (mmListGcRequest()). */
 static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
+    if (mml.gc_primary_drops && !(server.active_replica && server.multi_master)) return;
     if (st->pending || st->len || st->base.ts >= gc->cutoff) return;
     if ((st->tombs && dictSize(st->tombs)) || (st->psets && dictSize(st->psets))) return;
     int d = mmlComposedDb(mk, sdslen(mk));
@@ -4530,7 +4533,10 @@ static void mmlGcStepEnd(void) {
     mml.gc_step_visited = 0;
 }
 
+/* Drop the states that the scan found. The plain replicas of this node drop the same states, before the next write of this
+ * node in the stream (replicationMMListGcDropped()). */
 static void mmlGcDropVictims(mmlGcCtx *gc) {
+    if (listLength(gc->victims) && !server.loading && server.active_replica && server.multi_master) replicationMMListGcDropped(gc->victims);
     listIter li;
     listNode *ln;
     listRewind(gc->victims, &li);
@@ -4546,7 +4552,7 @@ static void mmlGcDropVictims(mmlGcCtx *gc) {
  * state of a missing key with an older base clock and nothing else. A part of the states on each call, to the deadline
  * (ustime()): the large states first (mmlGcBigStep()), then the scan of mml.states goes on. The deadline is checked
  * also inside one large state, and a state with no entry older than the cutoff costs no walk (gc_low).
- * Return 1 at the end of a full scan that removed state: the replicas then do the same (mmListGcRequest()). */
+ * Return 1 at the end of a full scan that removed state: the replicas then remove the old entries too (mmListGcRequest()). */
 int mmListGc(uint64_t cutoff, long long deadline) {
     if (mml.states == NULL || cutoff == 0) return 0;
     unsigned long long removed = mml.gc_removed;
@@ -4586,8 +4592,12 @@ void mmListGcAll(uint64_t cutoff) {
 }
 
 /* A replica: the GC of its primary did a full scan with this cutoff (MVCCSTATE LISTGC). mmListGcCron() removes the
- * state in steps. A request during a scan needs one more full scan. */
-void mmListGcRequest(uint64_t cutoff) {
+ * old entries of the states in steps. A request during a scan needs one more full scan.
+ * primary_drops: the primary sends each state that its GC removes (LIST items), so this node removes none itself: with its own
+ * check, after the next write of the primary, it can keep a state that the primary removed, or remove one that the primary
+ * keeps. Else (a primary of an older version) this node removes the states too. */
+void mmListGcRequest(uint64_t cutoff, int primary_drops) {
+    mml.gc_primary_drops = primary_drops;
     if (cutoff <= mml.gc_requested) return;
     if (mml.gc_requested || mml.gc_cursor || mml.gc_wait_end || (mml.gc_big && listLength(mml.gc_big)))
         mml.gc_requested_more = 1;
