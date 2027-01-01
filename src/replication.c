@@ -40254,6 +40254,17 @@ static void mmMergeSessionFree(void) {
 
 #define MM_SESSION_FAIL_MAX 3 /* Merge sessions of one request that fail in a row after their connection before the full sync. */
 
+/* The merge session of the head of the repair queue failed: the request goes to the end, so a peer that refuses each session
+ * (for example a wrong password) does not stop the merges from the others for its complete turn. The start of its turn
+ * stays, so it is late after MM_REPAIR_TURN as before (mmRepairTurnEnded()). Not a request that is a full sync now: it runs at
+ * the head. Nothing to do if mmMergeSessionCheckTimeout() moved the request before. */
+static void mmRepairFailedGoesLast(void) {
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) < 2) return;
+    mmRepairRequest *r = listNodeValue(listFirst(mm_repair_queue));
+    if (r->port != mm_merge->port || strcasecmp(r->host, mm_merge->host) || (!mmClusterProto() && !r->session)) return;
+    listRotateHeadToTail(mm_repair_queue);
+}
+
 /* The session failed. The request stays in the repair queue: the cron starts a new session later (mmFirstContactMergeCron(),
  * 5 seconds after the start of the failed one). A peer that cannot be reached gets a new session later: a primary
  * switch to it does not help, and the way back to the old primary can be a full sync. That is also a peer that did not
@@ -40266,7 +40277,8 @@ static void mmMergeSessionFree(void) {
  * - else (a transfer that was cut, a load that failed): the request stays a session, so the node keeps its primary, its
  *   primary link and its position in the stream of the primary (a primary switch drops the cached primary, and the node
  *   can then go back to its primary only with a full sync). After MM_SESSION_FAIL_MAX such failures in a row, the
- *   request becomes the full sync with merge, so a session that always fails does not stop the repair. */
+ *   request becomes the full sync with merge, so a session that always fails does not stop the repair.
+ * A request that stays a session goes to the end of the queue (mmRepairFailedGoesLast()). */
 static void mmMergeSessionFail(const char *err) {
     if (mm_merge == NULL) return;
     serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
@@ -40299,6 +40311,7 @@ static void mmMergeSessionFail(const char *err) {
             break;
         }
     }
+    mmRepairFailedGoesLast();
     mmMergeSessionFree();
 }
 

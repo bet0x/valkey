@@ -3875,3 +3875,32 @@ start_server [list overrides $overrides] {
 }
 }
 }
+
+# B and C add A as their upstream, and A has no link to them, so each of them asks A for a merge session. C asks first and refuses
+# the sessions (a password that A does not have). A must merge from B in the turn of C, and from C when C accepts.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM merge session: a peer that refuses the sessions does not delay the merge from another peer} {
+        set A [srv -2 client]
+        set B [srv -1 client]
+        set C [srv 0 client]
+        $B set refuse:b 1
+        $C set refuse:c 1
+        $A debug mm-repair-pause 1
+        $C config set requirepass refusepass
+        $C replicaof add [srv -2 host] [srv -2 port]
+        wait_for_log_messages -2 [list "*Peer *:[srv 0 port] *A merge session from it is queued*"] 0 200 100
+        $B replicaof add [srv -2 host] [srv -2 port]
+        wait_for_log_messages -2 [list "*Peer *:[srv -1 port] *A merge session from it is queued*"] 0 200 100
+        assert_equal {0 2} [list [$A exists refuse:b refuse:c] [status $A mm_repair_queue]]
+        $A debug mm-repair-pause 0
+        wait_for_condition 200 100 {[$A get refuse:b] == 1} else {fail "the merge from B waits for C"}
+        assert_morethan [count_log_message -2 "MM merge from peer .*:[srv 0 port] failed (handshake)"] 0
+        assert_equal {0 1} [list [$A exists refuse:c] [status $A mm_repair_queue]]
+        $C config set requirepass {}
+        wait_for_condition 200 100 {[$A get refuse:c] == 1 && [status $A mm_repair_queue] == 0} else {fail "no merge from C"}
+    }
+}
+}
+}
