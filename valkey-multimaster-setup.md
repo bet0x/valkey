@@ -1762,20 +1762,23 @@ upgrade, a node above its `maxmemory` starts to evict keys at once, or gives OOM
 default policy). The writes of the peers still come in. Set a sufficient `maxmemory`, or `maxmemory 0`, before the
 upgrade.
 
-Two parts of the multi-master memory do not count for `maxmemory`, as the output buffers of the replicas. An eviction
+Three parts of the multi-master memory do not count for `maxmemory`, as the output buffers of the replicas. An eviction
 cannot free them, so a node must not remove keys for them:
 
 - The frames that wait for the peers (`mm_queue_memory`). Each upstream has one queue. A queue is full at
   `rreplay-pending-max-entries` frames or at `rreplay-pending-max-memory` bytes, the lower of the two.
+- The output buffers of the links to the peers. When a link connects again, it gets a copy of each frame of the queue at
+  once, and the queue keeps the frames until the peer confirms them. So for that time the frames use the memory two
+  times, also when the peer is slow or refuses the link. `mem_not_counted_for_evict` includes these buffers.
 - The keys of the open epochs of the convergence check (`mm_epoch_memory`). While a peer is down, no epoch closes for up
   to 30 seconds, and each epoch keeps the keys that were written. There are at most 4 epochs with 1000000 keys each. An
   entry uses about 80 bytes with a short key name.
 
 Plan the memory of the host with this sum:
 
-`maxmemory` + number of upstreams x `rreplay-pending-max-memory` + `mm_epoch_memory` + output buffers of the replicas
+`maxmemory` + 2 x number of upstreams x `rreplay-pending-max-memory` + `mm_epoch_memory` + output buffers of the replicas
 
-`mm_queue_memory_max` shows the second part for the current upstreams. An upstream that gets the frames of a removed
+`mm_queue_memory_max` shows the number of upstreams x `rreplay-pending-max-memory` for the current upstreams. An upstream that gets the frames of a removed
 upstream can use the limit two times, and in cluster mode each peer cluster has one more queue. `mm_queue_memory_max`
 includes these. Each queue always keeps its last frame, also if this frame alone is larger than the limit.
 

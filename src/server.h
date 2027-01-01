@@ -4659,6 +4659,7 @@ sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataEpochNew(void);
 void replicationMMRefStreamTell(void);
 size_t replicationMMQueueMemory(void);
+size_t replicationMMLinkBufferMemory(void);
 unsigned long long replicationMMQueueMemoryMax(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);

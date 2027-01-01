@@ -1065,6 +1065,24 @@ start_server [list overrides $mme_overrides] {
         $A config set maxmemory 0 maxmemory-policy noeviction
     }
 
+    test {MM maxmemory: the frames in the output buffer of a link to a peer that comes back do not cause OOM or evictions} {
+        set evicted [s -1 evicted_keys]
+        set keys [$A dbsize]
+        $A config set maxmemory-policy allkeys-random
+        $A config set maxmemory [expr {[s -1 used_memory] - [s -1 mem_not_counted_for_evict] + 1500000}]
+        pause_process [srv 0 pid]
+        wait_for_condition 100 50 {[s -1 active_upstream_runtime_links] == 1} else {fail "no link to the peer"}
+        set queue [status $A mm_queue_memory]
+        set not_counted [s -1 mem_not_counted_for_evict]
+        for {set i 0} {$i < 20} {incr i} {$A ping}
+        resume_process [srv 0 pid]
+        assert_equal $evicted [s -1 evicted_keys]
+        assert_equal $keys [$A dbsize]
+        assert_morethan $not_counted [expr {$queue + 3000000}]
+        $A config set maxmemory 0 maxmemory-policy noeviction
+        wait_for_condition 100 50 {[s -1 active_upstream_runtime_links] == 0} else {fail "the peer accepted the link"}
+    }
+
     test {MM maxmemory: the keys of the open epochs do not cause OOM while a peer is down} {
         for {set i 0} {$i < 100 && [status $A mm_epoch_memory] < 800000} {incr i} {mme_load $A e 5000 5000 2}
         assert_morethan [status $A mm_epoch_memory] 800000

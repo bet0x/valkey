@@ -912,6 +912,29 @@ size_t replicationMMQueueMemory(void) {
     return mm_queue_mem;
 }
 
+static list *mm_closing_links = NULL; /* Clients of forward links that left their upstream entry and are not free yet. */
+
+/* The memory of the output buffers of the forward links. A new link gets a copy of each frame of the queue at once, also
+ * when the peer refuses the link or is slow. It does not count for maxmemory, as the queue: an eviction cannot free it.
+ * The limit of the queue is also the limit of the frames here. */
+size_t replicationMMLinkBufferMemory(void) {
+    size_t mem = 0;
+    listIter li;
+    listNode *ln;
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime && runtime->link_client) mem += getClientOutputBufferMemoryUsage(runtime->link_client);
+        }
+    }
+    if (mm_closing_links) {
+        listRewind(mm_closing_links, &li);
+        while ((ln = listNext(&li)) != NULL) mem += getClientOutputBufferMemoryUsage(listNodeValue(ln));
+    }
+    return mem;
+}
+
 static void freeRReplayPendingFrame(void *ptr) {
     rreplayPendingFrame *entry = ptr;
     if (entry == NULL) return;
@@ -2570,6 +2593,8 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
     if (runtime->link_client) {
         client *link_client = runtime->link_client;
         runtime->link_client = NULL;
+        if (mm_closing_links == NULL) mm_closing_links = listCreate();
+        listAddNodeTail(mm_closing_links, link_client);
         if (async_free)
             freeClientAsync(link_client);
         else
@@ -4112,7 +4137,10 @@ static void syncUpstreamRuntimeWithConfigured(void) {
     recomputeUpstreamRuntimeActiveState();
 }
 
+/* The client c is freed: if it is the client of a forward link, its upstream has no link now. */
 void replicationDetachUpstreamRuntimeClient(client *c) {
+    listNode *closing = mm_closing_links ? listSearchKey(mm_closing_links, c) : NULL;
+    if (closing) listDelNode(mm_closing_links, closing);
     valkeyUpstreamRuntime *runtime = findUpstreamRuntimeByLinkClient(c);
     if (runtime == NULL) return;
     if (runtime->replybuf) {

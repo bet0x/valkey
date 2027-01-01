@@ -237,7 +237,7 @@ size_t freeMemoryGetNotCountedMemory(void) {
     /* An AOF buffer handed to an offloaded write, until the write completes. */
     overhead += server.aof_bio_flush_buf_alloc;
 
-    overhead += replicationMMQueueMemory() + mmEpochMemory();
+    overhead += replicationMMQueueMemory() + replicationMMLinkBufferMemory() + mmEpochMemory();
 
     if (clusterIsAnySlotExporting()) {
         overhead += clusterGetTotalSlotExportBufferMemory();
