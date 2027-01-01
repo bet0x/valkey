@@ -84,6 +84,8 @@ int replicationMMOpMarkStays(uint64_t ts);
 uint64_t replicationMMKeyPartial(const char *mk, size_t len);
 void replicationMMOpMarkGone(uint64_t ts);
 int replicationMMAwayWaits(void);
+void replicationMMAwayNewWrite(sds mk, sds name);
+void replicationMMMergeBack(sds mk, int peer_lacks, int peer_shows);
 int mmAwayGcHolds(sds mk);
 void replicationMMAwayWritten(sds mk);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
@@ -194,6 +196,8 @@ typedef struct mmoKey {
     uint64_t local_base;
     uint8_t base_from; /* In a merge: local_base comes from mmOpsMergeBaseFrom(). */
     uint8_t has_before; /* In a merge: before is mmoStateHash() before the merge. */
+    uint8_t no_base;    /* In a merge: this node has the key only by the entries of its log. */
+    uint8_t peer_back;  /* In a merge: the peer has the key only by the entries of its log, and this node has a value. */
     uint64_t before;
     hashtable *elems;
     mmoEntry **pend;
@@ -1272,6 +1276,11 @@ static void mmoElemUnlink(mmoKey *k, mmoEntry *en) {
 
 static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
     mmoSnapBefore(k);
+    if (mmo_merge_key == NULL && !en->peer_had && replicationMMAwayWaits()) {
+        sds mk = mmoComposeKeyObj(k->dbid, k->key);
+        replicationMMAwayNewWrite(mk, en->elem);
+        sdsfree(mk);
+    }
     if (k->nb == 0) mmoAddBlock(k, 0, mmoBlockNew(MMO_BLOCK_FIRST), 0);
     size_t j, off;
     if (pos == k->n) {
@@ -6457,6 +6466,16 @@ int mmOpsMergeElemWritesNew(sds mk, sds elem, int local) {
     return found;
 }
 
+/* Return 1 if the log of this node (local) or of the peer of the current merge has a partial write of the element elem of
+ * the key mk, also if the other log has the same write. */
+int mmOpsMergeHasElemWrite(sds mk, sds elem, int local) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL;
+    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev)
+        if (en->shared || ((en->flags & MMO_LOCAL_KEPT) != 0) == (local != 0)) return 1;
+    return 0;
+}
+
 /* As mmOpsMergeNewestWrite(), for the oldest kept entry. */
 uint64_t mmOpsMergeOldestWrite(sds mk, sds elem, int local, const char **tb) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
@@ -6641,6 +6660,7 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
     mmoKey *m = dictGetVal(dictFind(mmo.merge, mk));
+    if (n && dbFind(db, objectGetVal(k->key)) == NULL) m->no_base = 1;
     if (holds) m->log_hold = k->log_hold;
     if (first) {
         m->has_before = 1;
@@ -6967,10 +6987,12 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
         replicationMMMergeYield(1);
         i--;
     }
+    int back = *valp == NULL && n > first && dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key)) != NULL;
     decrRefCount(key);
     mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
     mmoMergeNotePeer(mk);
     mmoKey *m = dictGetVal(dictFind(mmo.merge, mk));
+    m->peer_back = back;
     m->peer_lacked = lacked;
     m->peer_unsure = unsure;
     sdsfree(mk);
@@ -7195,6 +7217,10 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         uint64_t gc_floor = kfloor;
         if (floor && m->local_base) kfloor = m->local_base;
         if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), NULL, floor - 1);
+        int back = floor && (m->no_base || m->peer_back) && dbFind(createDatabaseIfNeeded(m->dbid), objectGetVal(m->key)) != NULL;
+        int shown = 0;
+        unsigned long before = applied;
+        for (size_t i = 0; back && i < mn && !shown; i++) shown = me[i]->shared || !(me[i]->flags & MMO_LOCAL_KEPT);
         mmoKeyEmpty(m, 0);
         if (m->log_hold) k->log_hold = m->log_hold;
         mmoSeq seq = {0};
@@ -7258,6 +7284,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         }
         if (mn) mmoSeqEnd(k, &seq, NULL, NULL);
         zfree(me);
+        if (back && applied > before) replicationMMMergeBack(dictGetKey(de), m->peer_back, shown);
         mmoKeyDropIfEmpty(k);
         mmoMergeNoteLog(m, dictGetKey(de));
         mmo_merge_key = NULL;

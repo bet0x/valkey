@@ -2078,6 +2078,7 @@ typedef struct valkeyUpstreamRuntime {
     int mm_from_hole;                            /* 1 if the +MMFROM reply of this link told a hole of the link (frames that the link does not carry and the upstream did not process). */
     int repair_session;                          /* 1 while the repair request asks for a merge session (REPLCONF mm-first-contact): the upstream does not have this node as upstream. */
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
+    int mm_back_ask;                             /* 1 if this upstream must merge the keys of mm_back from this node (mmBackCron()). */
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
     int mm_set_conflict_refused;                 /* 1 if this upstream refused the mm-set-conflict value of this node (one log line). Reset when it accepts it. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */

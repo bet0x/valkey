@@ -3247,7 +3247,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 
 # After a failed save the node tries again in 60 seconds. The GC cutoff passes the new writes before that, and their log entries
-# stay until the removal.
+# stay until the removal. The node that deleted the keys takes their old values back with a merge, so both nodes have the same.
 mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
     test "MM away: a key that got a partial write while it waits for its removal stays, also after the GC cutoff passed the write" {
         lassign $nodes A P
@@ -3291,8 +3291,9 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         assert_equal {4 8} [list [status $P mm_ops_entries] [status $P mm_away_keys_pending]]
         wait_for_condition 900 100 {[status $P mm_away_keys_pending] == 0} else {fail "the keys still wait"}
         assert_equal {pad padp} [lsort [concat [$P keys old:*] [$P keys pad*]]]
-        assert_equal {11 2 2 2} [list [$P get new:set] [$P get new:incr] [$P hget new:hset f] [$P hget new:hincrby f]]
-        assert_equal {1 1 1 1} [list [$A get new:set] [$A get new:incr] [$A hget new:hset f] [$A hget new:hincrby f]]
+        foreach n $nodes {
+            assert_equal {11 2 2 2} [list [$n get new:set] [$n get new:incr] [$n hget new:hset f] [$n hget new:hincrby f]]
+        }
         assert_equal 4 [status $P mm_away_keys_removed]
         wait_for_condition 300 100 {[status $P mm_ops_entries] == 0} else {fail "the log has [status $P mm_ops_entries] entries"}
     }
@@ -4139,6 +4140,71 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         $A debug mm-gc-pause 0
         wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "no convergence: [lmap n $nodes {list [$n hgetall h] [$n zrange z 0 -1 withscores]}]"}
         foreach n $nodes {assert_equal {6 1 6 1} [list [$n hget h f] [$n hget h keep] [$n zscore z f] [$n zscore z keep]]}
+    }
+}
+
+# A deleted an element (or a key) while P was away, and its tombstone is gone. A partial write of it keeps the old value on P, and A
+# has only the write: P asks A to merge from it, one time. The repair after a divergence is off: it would hide the difference.
+foreach when {before after} {
+    mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+        lassign $nodes A P
+        test "MM away: a partial write of a removed element gives the same value on both nodes if it comes $when the merge" {
+            $A hset h f 1 keep 1
+            $A zadd z 1 f 1 keep
+            $A set c 1
+            $A hset only f 1
+            wait_for_condition 100 100 {[mma_equal $nodes] && [$P exists only]} else {fail "the keys did not reach P"}
+            mma_wait_settled $nodes
+            wait_for_condition 200 100 {[status $A mm_ops_entries] == 0 && [status $P mm_ops_entries] == 0} else {fail "the logs have entries"}
+            mm_net_cut $net {1} {0} reject
+            wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+            $A hdel h f
+            $A zrem z f
+            $A del c only
+            $A config set mvcc-tombstone-max-age 2
+            for {set i 0} {$i < 20} {incr i} {
+                $A set pad:$i [string repeat v 3000]
+                $P set padp:$i [string repeat v 3000]
+            }
+            wait_for_condition 200 100 {[status $A mvcc_element_clocks] == 0 && [status $A mvcc_tombstones] == 0} else {fail "A has tombstones"}
+            if {$when eq {after}} {
+                mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+                wait_for_condition 400 100 {[$A exists padp:19] && [status $A mm_merge_in_progress] == 0} else {fail "A did not merge"}
+                assert_equal {0 0 1} [list [$A exists c] [$A hexists h f] [$P exists c]]
+                $P config set rdb-key-save-delay 400000
+                mm_net_heal $net
+                wait_for_condition 400 50 {[status $P mm_away_keys_pending] == 4} else {fail "P has [status $P mm_away_keys_pending] keys to remove"}
+            }
+            $A hincrby h f 5
+            $A zincrby z 5 f
+            $A incrby c 5
+            $A hincrby only f 5
+            if {$when eq {before}} {
+                $P config set rdb-key-save-delay 200000
+                mm_net_control [lindex $net 1] "heal [dict get [lindex $net 0] src]"
+                wait_for_condition 400 20 {[status $P rdb_bgsave_in_progress] == 1} else {fail "P does not save its RDB for A"}
+                mm_net_heal $net
+                wait_for_condition 100 50 {[$P exists pad:19] && [$P get c] == 6} else {fail "P did not merge"}
+                assert_equal 1 [status $P rdb_bgsave_in_progress]
+                $P config set rdb-key-save-delay 0
+            } else {
+                wait_for_condition 100 50 {[$P get c] == 6} else {fail "the write did not reach P"}
+                assert_equal 4 [status $P mm_away_keys_pending]
+                $P config set rdb-key-save-delay 0
+            }
+            wait_for_condition 400 100 {
+                [$A exists padp:19] && [$P exists pad:19] && [status $P mm_away_keys_pending] == 0 && [mma_equal $nodes]
+            } else {
+                fail "the nodes differ: [lmap n $nodes {list [$n hget h f] [$n zscore z f] [$n get c] [$n hget only f]}]"
+            }
+            foreach n $nodes {assert_equal {6 6 6 6} [list [$n hget h f] [$n zscore z f] [$n get c] [$n hget only f]]}
+            after 3000
+            set pushes [lmap n $nodes {status $n mm_merge_push_requests}]
+            assert {[lindex $pushes 0] + [lindex $pushes 1] <= 4}
+            after 5000
+            assert_equal $pushes [lmap n $nodes {status $n mm_merge_push_requests}]
+        }
+
     }
 }
 

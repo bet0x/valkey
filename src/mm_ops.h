@@ -154,6 +154,7 @@ void mmOpsMergePeerHad(sds mk);
 int mmOpsMergeLocalElems(sds mk, dict *names);
 uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb);
 int mmOpsMergeElemWritesNew(sds mk, sds elem, int local);
+int mmOpsMergeHasElemWrite(sds mk, sds elem, int local);
 uint64_t mmOpsMergeOldestWrite(sds mk, sds elem, int local, const char **tb);
 void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len));
 int mmOpsMergeJoinKey(int dbid, const char *name, size_t len);

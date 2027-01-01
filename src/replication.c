@@ -794,12 +794,15 @@ static struct {
 
 /* The local keys that a merge found to be deleted (mmAwayCollect()), until an RDB with them is on the disk and they are
  * removed (mmAwayCron()). written: the keys that got a write since then whose log entry is gone
- * (replicationMMAwayWritten()). keys: the keys in found and saved, with the number of their entries (mmAwayGcHolds()). */
+ * (replicationMMAwayWritten()). keys: the keys in found and saved, with the number of their entries (mmAwayGcHolds()).
+ * names: the keys and the elements of hashes and sorted sets in found and saved (mmAwayOpName()), with 1 if the peers were asked
+ * to merge them after a new write (replicationMMAwayNewWrite()). */
 static struct {
     list *found;
     list *saved;
     dict *written;
     dict *keys;
+    dict *names;
     int saving;
     int again;
     mstime_t retry;
@@ -15104,6 +15107,13 @@ static int mvccMergePeerClockNoDelete(const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
 static void mmAwayBegin(void);
 static void mmAwayCron(long long budget);
+static void mmBackCron(void);
+static int mmBackHas(sds mk);
+static robj *mmAwayValueOf(sds mk);
+static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_break);
+static void mvccMergeMadeAgainNote(int dbid, robj *keyobj);
+static void mmBackNote(sds mk, int sender);
+void replicationMMMergeBack(sds mk, int peer_lacks, int peer_shows);
 static void mmAwayStart(const rdbSaveInfo *rsi);
 static int mmAwayActive(void);
 static int mmAwayRefuses(int dbid, sds key, long long expire, const rdbSaveInfo *rsi);
@@ -21938,6 +21948,7 @@ void replicationMVCCGcCron(void) {
     if (!paused && !server.mm_kept) mmLatencyRun("mm-gc-replica-lists", mmListGcCron(ustime() + budget));
     if (!server.mm_kept) mmLatencyRun("mm-list-check", mmListKeptCheck(ustime() + budget));
     mmLatencyRun("mm-away", mmAwayCron(server.hz > 200 ? 1000 : 5000));
+    mmBackCron();
     if (!server.active_replica || !server.multi_master || (server.primary_host && mmClusterProto())) mvcc_feed_gen++;
     if (server.mm_mute && !paused) mmLatencyRun("mm-gc-mute", mmMuteGc(budget));
     if (!server.active_replica || !server.multi_master) return;
@@ -27548,8 +27559,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (flushed && pp.has) peer_wins = 1;
         }
         if (made_again && (made_again > 0 ? pc->ts == 0 && lc->ts : lc->ts == 0 && pc->ts) && mvccHasElement(peer, name) && mvccHasElement(local, name) &&
-            (made_again > 0 ? mmAwayWasDeleted(0, away_mk, lc->ts, lc->tie_break) : mmAwayWasDeleted(1, away_mk, pc->ts, pc->tie_break)))
+            (made_again > 0 ? mmAwayWasDeleted(0, away_mk, lc->ts, lc->tie_break) : mmAwayWasDeleted(1, away_mk, pc->ts, pc->tie_break))) {
             peer_wins = made_again > 0;
+            if (made_again < 0 && !mvccElementEqual(peer, local, name)) mvccMergeMadeAgainNote(dbid, keyobj);
+        }
         if (ops && !complete && (pe_de || clocks) && !mvccHasElement(peer, name) && mvccAgesNewer(le, name, pc->ts) && mvccHasElement(local, name))
             peer_wins = 0;
         else if (ops && !complete && (le_de || clocks) && !mvccHasElement(local, name) && mvccAgesNewer(pe, name, lc->ts) && mvccHasElement(peer, name))
@@ -27560,6 +27573,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             uint64_t clock;
             int lost = mmAwayElemLost(&mm_away.out, away_mk, le, name, le_de ? lc : NULL, ops, &pe->reset, peer_since, peer_flush, &clock);
             int waits = lost > 0 && (!peer_wins || pe->reset.ts < mm_away.out.gc);
+            const mvccClock *base = le_de ? lc : &le->reset;
+            if (lost < 0 && ops && !mmAwayNeverHad(&mm_away.out, base->ts, base->tie_break) && (mmOpsMergeHasElemWrite(away_mk, name, 0) || mmOpsMergeHasElemWrite(away_mk, name, 1)))
+                replicationMMMergeBack(away_mk, 1, 1);
             if (waits) mmAwayElemFound(&away_found, away_mk, name, clock);
             if (lost < 0 || waits) {
                 if (le_de == NULL && !exact && lost < 0) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
@@ -27570,6 +27586,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             uint64_t clock;
             int lost = mmAwayElemLost(&mm_away.in, away_mk, pe, name, pe_de ? pc : NULL, ops, &le->reset, local_since, local_flush, &clock);
             if (lost > 0 && peer_wins) away_refused++;
+            if (lost < 0 && ops && mmOpsMergeHasElemWrite(away_mk, name, 1)) replicationMMMergeBack(away_mk, 0, mmOpsMergeHasElemWrite(away_mk, name, 0));
             if (lost) peer_wins = lost < 0;
         }
         if (!peer_wins && exact && le_de == NULL && lc->ts) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
@@ -28443,6 +28460,14 @@ static int mvccMergeMadeAgain(int dbid, robj *keyobj, sds mk, const rdbSaveInfo 
     return -mmAwayWasDeleted(1, mk, peer, rdbInfoMVCCKeyTieBreak(rsi, mk, &buf));
 }
 
+/* This node deleted the old value of a key that the peer has, and its value with the newer partial writes stays
+ * (mvccMergeMadeAgain()). The peer can have the old value with the same writes, so it has to merge the key from this node. */
+static void mvccMergeMadeAgainNote(int dbid, robj *keyobj) {
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mmBackNote(mk, 1);
+    sdsfree(mk);
+}
+
 /* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
  * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
  * If both sides have the key and the value clocks are equal (no clock, or a divergence), the side with the higher GC
@@ -28485,6 +28510,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     int side = mvccMergePartialSide(db->id, keyobj, rsi, pv.ts, lv.ts, local != NULL, same);
     if (again) {
         value_peer = ttl_peer = again > 0;
+        if (again < 0 && !same) mvccMergeMadeAgainNote(db->id, keyobj);
     } else if (side) {
         value_peer = side > 0;
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
@@ -48909,7 +48935,7 @@ static int mmRdbFilterDecide(mmRdbFilterDecider *w, uint64_t deadline) {
  * save. steps 1: return -1 if the key has too many clocks for one step; the caller goes on with
  * replicationMMRdbFilterDecider(). */
 static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
-    if (mmRdbFilterHolds(mvcc_key)) return 1;
+    if (mmRdbFilterHolds(mvcc_key) || mmBackHas(mvcc_key)) return 1;
     if (mmRdbFilterKeyClockKeeps(mvcc_key)) return 1;
     if (mmListHasState(mvcc_key, sdslen(mvcc_key)) || mvccPartialGet(mvcc_key)) return 1;
     dict *logs = mmOpsSnapTable(MM_SNAP_OPS);
@@ -48925,7 +48951,8 @@ static int mmRdbFilterKeepKey(sds mvcc_key, int steps) {
 }
 
 /* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the replica has the
- * key on hold (mmRdbFilterHolds()), or the key has no key clock (data without a clock), a list state, a state of older writes that this node can lack (mvccPartialGet()), or
+ * key on hold (mmRdbFilterHolds()), or this node told its peers to merge the key (mmBackNote()), or the key has no key clock
+ * (data without a clock), a list state, a state of older writes that this node can lack (mvccPartialGet()), or
  * a clock (key, element, TTL, register, entry of the log of partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
  * the data of this node, so a merge of the key changes nothing. Always 1 without a filter. */
 int replicationMMRdbFilterKeep(sds mvcc_key) {
@@ -50505,12 +50532,34 @@ static void mmAwayKeyFree(void *p) {
             dictDelete(mm_away_job.keys, k->mk);
         if (dictSize(mm_away_job.keys) == 0) {
             dictRelease(mm_away_job.keys);
-            mm_away_job.keys = NULL;
+            dictRelease(mm_away_job.names);
+            mm_away_job.keys = mm_away_job.names = NULL;
         }
     }
     mmAwayElemsFree(p);
     sdsfree(((mmAwayKey *)p)->mk);
     zfree(p);
+}
+
+/* Set the state of the element name (NULL: the full key) of the key mk in mm_away_job.names. Return 0 if it had this state. */
+static int mmAwayNameSet(sds mk, sds name, int asked) {
+    sds k = mmAwayOpName(mk, name);
+    dictEntry *de = dictFind(mm_away_job.names, k);
+    if (de) {
+        sdsfree(k);
+        if (dictGetSignedIntegerVal(de) == asked) return 0;
+    } else {
+        de = dictAddRaw(mm_away_job.names, k, NULL);
+    }
+    dictSetSignedIntegerVal(de, asked);
+    return 1;
+}
+
+static int mmAwayNameWaits(sds mk, sds name) {
+    sds k = mmAwayOpName(mk, name);
+    int waits = dictFind(mm_away_job.names, k) != NULL;
+    sdsfree(k);
+    return waits;
 }
 
 /* Add k to the keys that wait for the save. */
@@ -50520,7 +50569,13 @@ static void mmAwayFoundAdd(mmAwayKey *k) {
         listSetFreeMethod(mm_away_job.found, mmAwayKeyFree);
     }
     if (mm_away_job.written) dictDelete(mm_away_job.written, k->mk);
-    if (mm_away_job.keys == NULL) mm_away_job.keys = dictCreate(&mvccNameSetDictType);
+    if (mm_away_job.keys == NULL) {
+        mm_away_job.keys = dictCreate(&mvccNameSetDictType);
+        mm_away_job.names = dictCreate(&mvccNameSetDictType);
+    }
+    const robj *o = k->n ? mmAwayValueOf(k->mk) : NULL;
+    if (k->n == 0) mmAwayNameSet(k->mk, NULL, 0);
+    for (size_t i = 0; o && (o->type == OBJ_HASH || o->type == OBJ_ZSET) && i < k->n; i++) mmAwayNameSet(k->mk, k->names[i], 0);
     dictEntry *de = dictFind(mm_away_job.keys, k->mk);
     if (de == NULL) {
         de = dictAddRaw(mm_away_job.keys, sdsdup(k->mk), NULL);
@@ -51127,6 +51182,100 @@ int replicationMMAwaySaveDone(int ok) {
 }
 
 static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
+
+#define MM_BACK_MAX 65536
+#define MM_BACK_TIME 60
+
+/* The keys with an old value that a peer deleted, and that stay or come back because of a newer partial write
+ * (mmBackNote()). The peer has only the newer write, and no frame gives it the old value. all: there were more than MM_BACK_MAX
+ * keys. time: the time of the last note. */
+static struct {
+    dict *keys;
+    int all;
+    time_t time;
+} mm_back;
+
+/* Return 1 if each RDB of this node must have the key mk, also if the replica has all its writes. */
+static int mmBackHas(sds mk) {
+    return mm_back.all || (mm_back.keys && dictFind(mm_back.keys, mk));
+}
+
+/* The upstream of runtime must merge the noted keys, if it is the sender of the RDB of the current merge or sender is 0. */
+static void mmBackAskOne(valkeyUpstreamRuntime *runtime, int sender) {
+    if (runtime == NULL || runtime->host == NULL || runtime->mm_writer) return;
+    if (sender && (runtime->peer_origin_id == NULL || strcasecmp(runtime->peer_origin_id, mm_merge_sender))) return;
+    runtime->mm_back_ask = 1;
+}
+
+/* Note the key mk, and ask the nodes that can lack its old value to merge from this node: each upstream, with sender 1 only
+ * the node whose RDB the merge loads, with sender -1 none. In cluster mode only the nodes that own the slot of the key. The
+ * merge of the key gives both nodes the same value, and a merge of equal values notes nothing, so there is no second request
+ * for the same write. */
+static void mmBackNote(sds mk, int sender) {
+    if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
+    if (mm_back.keys == NULL) mm_back.keys = dictCreate(&mvccNameSetDictType);
+    if (dictSize(mm_back.keys) >= MM_BACK_MAX)
+        mm_back.all = 1;
+    else if (dictFind(mm_back.keys, mk) == NULL)
+        dictAdd(mm_back.keys, sdsdup(mk), NULL);
+    mm_back.time = server.unixtime;
+    list *peers = mmClusterProto() ? server.mm_peer_clusters : server.upstream_runtime;
+    if (sender < 0 || peers == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(peers, &li);
+    while ((ln = listNext(&li)) != NULL)
+        mmBackAskOne(mmClusterProto() ? mmPeerClusterOwner(listNodeValue(ln), mvccComposedKeySlot(mk)) : listNodeValue(ln), sender);
+}
+
+/* A merge: the key mk, or an element of it, has an old value that one of the two nodes deleted, and a newer partial write.
+ * peer_lacks: this node had the old value, so each peer can lack it. Else this node takes it back from the peer, and the
+ * peer can remove it if its data did not have the write (peer_shows 0). If it had the write, only the peers to which this node
+ * relays need the key (mmMergePushPeers()). */
+void replicationMMMergeBack(sds mk, int peer_lacks, int peer_shows) {
+    if (peer_lacks || !peer_shows) {
+        mmBackNote(mk, !peer_lacks);
+        return;
+    }
+    mmBackNote(mk, -1);
+}
+
+/* A new partial write of the element name (NULL: the full key) of the key mk. If the key or the element waits for its removal
+ * (mmAwayCron()), it stays. The peer that deleted it has to know that at once, while the logs of both nodes have the write. The
+ * first write of each element asks the peers: after it they have the old value. */
+void replicationMMAwayNewWrite(sds mk, sds name) {
+    if (mm_away_job.keys == NULL || dictFind(mm_away_job.keys, mk) == NULL) return;
+    if (!mmAwayNameWaits(mk, name) && !mmAwayNameWaits(mk, NULL)) return;
+    if (mmAwayNameSet(mk, name, 1)) mmBackNote(mk, 0);
+}
+
+/* Ask the upstreams that mmBackNote() found to merge from this node. A request that is open can end with an RDB from before the
+ * note, so the new request waits for its end. The keys stay noted for MM_BACK_TIME seconds, and until no request is open. */
+static void mmBackCron(void) {
+    if (mm_back.keys == NULL || server.loading || server.mm_merging) return;
+    int open = 0, asked = 0;
+    listIter li;
+    listNode *ln;
+    if (server.upstream_runtime) listRewind(server.upstream_runtime, &li);
+    while (server.upstream_runtime && (ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        open |= runtime->mm_back_ask || runtime->repair_pending;
+        if (!runtime->mm_back_ask || runtime->repair_pending || server.mm_restart_repair == 1 || !upstreamRuntimeLinkIsUp(runtime)) continue;
+        runtime->mm_back_ask = 0;
+        asked++;
+        if (mmClusterProto())
+            mmClusterMergePushLink(runtime, server.mm_origin_id, "it deleted a value that stays because of a newer write");
+        else
+            mmMergePushAsk(runtime);
+    }
+    if (asked)
+        serverLog(LL_NOTICE, "MM merge: %lu keys keep an old value that a peer deleted, because they have a newer partial write. %d peers merge these keys from this node.",
+                  dictSize(mm_back.keys), asked);
+    if (open || server.unixtime - mm_back.time < MM_BACK_TIME) return;
+    dictRelease(mm_back.keys);
+    mm_back.keys = NULL;
+    mm_back.all = 0;
+}
 
 /* This node removed keys or elements that a peer deleted. If this process started without the last own writes, the deletes can
  * be its own: the peers that merged from it before took its data cover without them, and no frame brings them. As after a

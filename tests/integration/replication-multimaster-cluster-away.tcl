@@ -1508,6 +1508,64 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# As before, but node 0 merged without the old values before the write, and node 1 still has them: no frame brings them to node 0.
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: a partial write of a removed element gives the same value if it comes before its removal and after the merge of the other node" {
+        foreach i {0 1} {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+            R $i CONFIG SET mm-divergence-repair no
+        }
+        wait_for_condition 200 100 {
+            [mmca_sum {0 1} mm_cluster_claim_frozen] == 0 && [mmca_sum {0 1} mm_repair_queue] == 0 && [mmca_sum {0 1} mm_cluster_synced_origins] >= 2
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        foreach w {{} l} {
+            R 0 HSET h$w f 1 keep 1
+            R 0 ZADD z$w 1 f 1 keep
+            R 0 SET c$w 1
+        }
+        R 0 SET gone 1
+        wait_for_condition 100 100 {[mmca_equal 0 1]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed 0 1
+        mmca_wait_clocks_gone 1
+        mmca_cut 0 1
+        foreach w {{} l} {
+            R 0 HDEL h$w f
+            R 0 ZREM z$w f
+            R 0 DEL c$w
+        }
+        R 0 DEL gone
+        mmca_pad {0 1}
+        mmca_gc 0
+        R 1 CONFIG SET mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[s -1 mvcc_element_clocks] == 0} else {fail "node 1 has element clocks"}
+        R 1 CONFIG SET rdb-key-save-delay 400000
+        mmca_heal 0 1
+        wait_for_condition 200 50 {[s -1 rdb_bgsave_in_progress] == 1} else {fail "node 1 does not save its RDB for node 0"}
+        wait_for_condition 900 50 {[s 0 mm_repair_queue] == 0 && [s 0 mm_merge_in_progress] == 0 && [s -1 mm_away_keys_pending] > 0} else {fail "node 0 did not merge"}
+        foreach i {0 1} w {{} l} {
+            R $i HINCRBY h$w f 5
+            R $i ZINCRBY z$w 5 f
+            R $i INCRBY c$w 5
+        }
+        R 1 CONFIG SET rdb-key-save-delay 0
+        mmca_converged 0 1
+        after 3000
+        set pushes [mmca_sum {0 1} mm_merge_push_requests]
+        assert {$pushes > 0 && $pushes <= 4}
+        foreach i {0 1} {
+            foreach w {{} l} {
+                assert_equal [list $i $w 6 6 6] [list $i $w [R $i HGET h$w f] [R $i ZSCORE z$w f] [R $i GET c$w]]
+            }
+            assert_equal 0 [R $i EXISTS gone]
+        }
+        after 5000
+        assert_equal $pushes [mmca_sum {0 1} mm_merge_push_requests]
+    }
+}
+
 # The links stop for a moment, and the queues overflow. The links are up again and the maps can be read when the slot moves in
 # both clusters, before the repair merge of the old owners: the new owners know of the loss only from them. The repair after a divergence is off: it would hide a lost write.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
