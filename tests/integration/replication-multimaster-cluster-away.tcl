@@ -924,9 +924,14 @@ mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
 }
 
 # Clusters R0 R1, R2 R3 and R4 R5 with the same slots. R4 had no link to R1 before. A slot moves from R0 to R1 while R4 is removed, so
-# R1 is a new peer of R4 and of R2. R1 wrote nothing that R4 has, so R4 must not keep the keys that R0 and R2 deleted for a write of R1.
+# R1 is a new peer of R4 and of R2. R4 merges from R1 first, before R0 and R2 merge. Orders:
+# - first: R1 wrote nothing that R4 has, so R4 must not keep the keys that R0 and R2 deleted for a write of R1
+# - again: the same, and after the merge the slot moves back to R0
+# - own: R1 wrote into the slot, and R2 does not have these writes when R4 merges from it. So R4 keeps its keys: it can have
+#   more writes that R2 lacks
+foreach ::mmca_order {first again own} {
 mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
-    test "MM cluster away: deleted keys stay deleted when a slot moves to a node that the returning cluster did not know" {
+    test "MM cluster away: deleted keys stay deleted when a slot moves to a node that the returning cluster did not know, order $::mmca_order" {
         set all {0 1 2 3 4 5}
         foreach i $all {
             R $i CONFIG SET repl-ping-replica-period 1
@@ -957,6 +962,27 @@ mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
         set slot [R 0 CLUSTER KEYSLOT "{$moved}"]
         R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
         wait_for_condition 200 50 {[R 1 CLUSTER COUNTKEYSINSLOT $slot] == 1 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {fail "the slot did not move"}
+        if {$::mmca_order eq {own}} {
+            foreach i {0 1 2 3} {R $i CONFIG SET multi-master-peers ""}
+            wait_for_condition 100 100 {[mmca_sum $all active_upstream_runtime_links] == 0} else {fail "a cluster has links"}
+            R 1 SET "{$moved}own" v
+            R 1 SET "{$moved}k" v2
+        }
+        set from [count_log_lines -4]
+        if {$::mmca_order eq {own}} {
+            R 1 CONFIG SET multi-master-peers "127.0.0.1:[srv -4 port]"
+            foreach i {4 5} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"}
+        } else {
+            foreach i {1 4 5} {R $i CONFIG SET multi-master-peers [lindex $peers $i]}
+        }
+        wait_for_log_messages -4 [list "*MM merge from peer 127.0.0.1:[srv -1 port] *completed*"] $from 300 50
+        if {$::mmca_order eq {again}} {mmca_move $moved 1 0}
+        if {$::mmca_order eq {own}} {
+            foreach i {4 5} {R $i CONFIG SET multi-master-peers [lindex $peers $i]}
+            foreach i {2 3} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -4 port]"}
+            wait_for_log_messages -4 [list "*MM merge from peer 127.0.0.1:[srv -2 port] *completed*"] $from 300 50
+            assert_equal {20 1 v2} [list [mmca_count 4 *old:*] [mmca_count 4 *own] [R 4 GET "{$moved}k"]]
+        }
         foreach i $all p $peers {R $i CONFIG SET multi-master-peers $p}
         wait_for_condition 400 100 {
             [mmca_count $all *new] == 3 && [mmca_sum $all mm_repair_queue] == 0 && [mmca_sum $all mm_away_keys_pending] == 0 &&
@@ -964,9 +990,14 @@ mm_start_clusters {{2 0} {2 0} {2 0}} {tags {"repl external:skip cluster"}} {
         } else {
             fail "no convergence: old keys [lmap i $all {mmca_count $i *old:*}]"
         }
-        assert_equal 0 [mmca_count $all *old:*]
+        if {$::mmca_order eq {own}} {
+            assert_equal {3 v2 v2 v2} [concat [mmca_count $all "{$moved}own"] [lmap i {1 2 4} {R $i GET "{$moved}k"}]]
+        } else {
+            assert_equal 0 [mmca_count $all *old:*]
+        }
         assert_equal 3 [mmca_count $all "{$moved}k"]
     }
+}
 }
 
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
