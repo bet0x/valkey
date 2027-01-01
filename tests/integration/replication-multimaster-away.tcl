@@ -723,6 +723,40 @@ proc mma_state_bytes {n} {
     expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes] + [status $n mvcc_element_record_bytes]}
 }
 
+if {[mm_net_supported]} {
+# R is a plain replica of P, and A is away. The GC of P removes the partial writes that A lacks from the logs, and keeps their
+# GC marks after mvcc-tombstone-max-age. R keeps them too, so after R becomes a node no key is in doubt.
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no multi-master-ops-keep-memory 0} {
+    start_server {overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+        test {MM away: a plain replica keeps the old GC marks that its primary keeps for a node that is away} {
+            lassign $nodes A P
+            set R [srv 0 client]
+            $R replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $R
+            foreach n [list $P $R] {$n config set mvcc-tombstone-max-age 2}
+            for {set i 0} {$i < 20} {incr i} {$P incr mark:$i}
+            mma_wait_settled $nodes
+            mm_net_cut $net {1} {0} reject
+            for {set i 0} {$i < 20} {incr i} {$P incrby mark:$i 5}
+            for {set i 0} {$i < 20} {incr i} {$P set pad $i}
+            after 3000
+            for {set round 0} {$round < 3} {incr round} {
+                $P incr round
+                after 3000
+            }
+            wait_for_ofs_sync $P $R
+            foreach n [list $P $R] {
+                set marks {}
+                for {set i 0} {$i < 20} {incr i} {lappend marks [$n debug mm-gc-mark mark:$i]}
+                lappend all $marks
+            }
+            assert_match "*[status $P mm_origin_id]*" [lindex $all 0 0]
+            assert_equal [lindex $all 0] [lindex $all 1]
+        }
+    }
+}
+}
+
 # The GC of the node that was away also passes its own writes of the outage. The keys incr:only and incr:zonly have only
 # partial writes in the outage, and the GC removed their element entries before it, as all nodes had them. Keys incr:
 # a partial write (HINCRBY, ZINCRBY, INCR) has no clock of its element or key, and it must not get lost.
