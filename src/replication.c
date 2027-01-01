@@ -11113,7 +11113,12 @@ static void mmCoverSendStreamClaim(void) {
 }
 
 /* REPLCONF mm-cover "<token>|<origin>:<run-from>:<cover>,...", a claim of the sender of the link (from_stream: the
- * primary, in its replication stream). Return C_ERR if the value is not valid. */
+ * primary, in its replication stream). Return C_ERR if the value is not valid. The claim of an origin counts if this
+ * node has all its frames up to run-from: the run did not change after the sync from the primary, or the cover or the
+ * data cover of the origin is at run-from or higher. The data cover is necessary after the progress entry of the origin
+ * went on the two nodes (no frame for mvcc-tombstone-max-age): the sender then starts its run at its floor, and the new
+ * entry here has no cover. Without it, the cover stays 0 until the next full sync, and the GC by progress of all nodes
+ * stops. */
 static int mmDataEpochTrusted(const char *epoch);
 
 static int mmCoverClaimReceive(sds value, int from_stream) {
@@ -11186,7 +11191,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         if (strcasecmp(origin, server.mm_origin_id)) {
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
-            if ((token_ok && from <= p->primary_run_from) || p->cover >= from) {
+            if ((token_ok && from <= p->primary_run_from) || p->cover >= from || mmDataCoverOf(origin) >= from) {
                 if (cover > p->cover) {
                     p->cover = cover;
                     p->updated = server.unixtime;

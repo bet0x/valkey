@@ -1177,6 +1177,40 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
 }
 }
 
+# A is away for longer than mvcc-tombstone-max-age, so P and its replica R remove the progress of A. When A is back, the claims of
+# P in its stream are the only ones that tell R the frames of A. R must take them: with a cover that stays 0 on R, no node
+# knows that all nodes have the deletes, and each node keeps its tombstones until the age limit.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+mma_mesh 2 {rreplay-pending-max-entries 10000} {
+    test "MM away: the replica of a peer knows the frames of a node that was away, and all nodes remove the tombstones" {
+        lassign $nodes A P
+        set R [srv [expr {-$size}] client]
+        $R replicaof {*}[mm_net_addr $net 1]
+        for {set i 0} {$i < 20} {incr i} {$A set late:$i v}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == 20} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 20} {incr i} {$A del late:$i}
+        foreach n [list $P $R] {$n config set mvcc-tombstone-max-age 2}
+        foreach n [list $P $R] {
+            wait_for_condition 100 100 {![string match "*id=[status $A mm_origin_id],*" [$n info multimaster]]} else {
+                fail "the progress of A is still there"
+            }
+        }
+        foreach n [list $P $R] {$n config set mvcc-tombstone-max-age 86400}
+        mm_net_heal $net
+        wait_for_condition 300 50 {[$P dbsize] == 0 && [$R dbsize] == 0} else {fail "the deletes did not come"}
+        wait_for_condition 150 100 {[lmap n [list $A $P $R] {status $n mvcc_tombstones}] eq {0 0 0}} else {
+            fail "tombstones on A, P and R: [lmap n [list $A $P $R] {status $n mvcc_tombstones}], cover [status $R mm_cover_min] on R"
+        }
+        assert_morethan [status $R mm_cover_min] 0
+    }
+}
+}
+}
+
 # During an outage A deletes strings, and then P does a partial write on its old value of each one (1 + 5). The GC removes the
 # partial writes from the log of P and the tombstones of A. After the heal the partial writes make the keys again on A: 5.
 proc mma_strings_made_again {A P net} {
