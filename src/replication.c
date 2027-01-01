@@ -49111,7 +49111,7 @@ static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const mvccKeyElems
     const char *tie_break;
     uint64_t ts = mmOpsMergeNewestWrite(mk, name, !mmAwayIsIn(side), &tie_break);
     if (ts && !mmAwayHadTo(side, side->all, mk, ts, tie_break, NULL)) return 0;
-    return !(side == &mm_away.in && mmAwayOpNoted(mk, name));
+    return !(mmAwayIsIn(side) && mmAwayOpNoted(mk, name));
 }
 
 /* Return 1 if origin is not this node and not the peer of the current merge. Without a link, also not if the node forgot
@@ -50407,8 +50407,6 @@ static void mmProofSync(void) {
     mm_proof.away = mm_gaps.away;
     mm_proof.bases = 1;
     mm_proof.moved = 1;
-    for (int i = 0; i < mm_proof_moved_n; i++)
-        for (int j = 0; j < CLUSTER_SLOTS / 8; j++) mm_proof_moved[i]->slots[j] &= mm_proof.slots[j];
     mmProofMovedPrune();
 }
 
@@ -50429,8 +50427,14 @@ static int mmProofMovedUsed(const mmProof *f) {
     return 0;
 }
 
-/* Free the tables of moved slots that count for no slot. A merge that runs uses the tables: it frees none. */
+/* The tables of moved slots count only for the slots that this node still owns. Free the tables that count for no slot. A
+ * merge that runs uses the tables: it frees none. */
 static void mmProofMovedPrune(void) {
+    if (mm_proof_moved_n == 0) return;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int i = 0; i < mm_proof_moved_n; i++)
+        for (int j = 0; j < CLUSTER_SLOTS / 8; j++) mm_proof_moved[i]->slots[j] &= own[j];
     if (mm_away.started) return;
     int n = 0;
     for (int i = 0; i < mm_proof_moved_n; i++) {
@@ -51126,6 +51130,7 @@ static sds mmProofInfo(sds info) {
     for (int slot = 0; mm_proof.since && slot < CLUSTER_SLOTS; slot++) moved += mm_proof.since[slot] != 0;
     for (int i = 0; i < mm_proof.n; i++) ranges += mm_proof.o[i].n;
     int tables = 0;
+    mmProofMovedPrune();
     for (int i = 0; i < mm_proof_moved_n; i++) tables += mmProofMovedUsed(mm_proof_moved[i]);
     return sdscatprintf(info,
                         "mm_cluster_known_origins:%d\r\nmm_cluster_known_ranges:%d\r\nmm_cluster_known_floor:%llu\r\n"

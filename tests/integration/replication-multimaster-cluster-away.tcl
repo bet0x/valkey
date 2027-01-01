@@ -1048,6 +1048,60 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# Cluster A: R0 R1 R2, R3 replicates R2. Cluster B: R4. Each slot of cluster A moves in another way while cluster B is away. Only the
+# table of a slot that moved one time proves the deletes. With a second move, a return to the first owner and a promotion
+# of the replica of the new owner, the keys stay. No write of a node is lost.
+mm_start_clusters {{3 1} {1 0}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: after a second move, a return of the slot or a failover of the new owner no write is lost" {
+        set all {0 1 2 3 4}
+        R 3 CLUSTER REPLICATE [R 2 CLUSTER MYID]
+        wait_for_condition 200 100 {[mm_cluster_consistent 0 4] && [s -3 master_port] == [srv -2 port] && [s -3 master_link_status] eq {up}} else {fail "R3 does not replicate R2"}
+        foreach i $all {
+            R $i CONFIG SET repl-ping-replica-period 1
+            R $i CONFIG SET mm-hold-tombstones no
+        }
+        wait_for_condition 300 100 {
+            [mmca_sum $all mm_cluster_claim_frozen] == 0 && [mmca_sum $all mm_repair_queue] == 0 && [mmca_sum $all mm_cluster_synced_origins] >= 6
+        } else {
+            fail "the merges of the first contact do not end"
+        }
+        lassign [mmca_tags 0 5] - once second return failover
+        set paths [list $once 1 {} $second 2 1 $return 1 0 $failover 2 {}]
+        foreach {tag -> ->} $paths {for {set i 0} {$i < 20} {incr i} {R 0 SET "{$tag}old:$i" v}}
+        wait_for_condition 100 100 {[mmca_equal {0 1 2} 4]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed {0 1 2} 4
+        mmca_cut {0 1 2 3} 4
+        foreach {tag first last} $paths {
+            for {set i 0} {$i < 10} {incr i} {R 0 DEL "{$tag}old:$i"}
+            R 0 SET "{$tag}a:0" v
+            R 4 SET "{$tag}old:0" new
+            for {set i 0} {$i < 10} {incr i} {R 4 SET "{$tag}b:$i" v}
+            mmca_move $tag 0 $first
+            for {set i 10} {$i < 20} {incr i} {R $first DEL "{$tag}old:$i"}
+            R $first SET "{$tag}a:1" v
+            if {$last ne {}} {mmca_move $tag $first $last}
+        }
+        R 3 CLUSTER FAILOVER
+        wait_for_condition 100 100 {[s -3 multi_master] == 1 && [s -2 multi_master] == 0 && [s -2 master_link_status] eq {up}} else {fail "the failover did not complete"}
+        R 3 SET "{$failover}a:2" v
+        set owners {1 1 0 3}
+        foreach {tag -> ->} $paths i $owners {assert_equal [srv -$i port] [mmca_slot_owners 3 [R 0 CLUSTER KEYSLOT "{$tag}"]]}
+        assert_equal {2 1 0} [lmap i {1 0 3} {s -$i mm_cluster_known_moves}]
+        mmca_pad {0 1 3 4}
+        mmca_gc {0 1 3}
+        R 4 CONFIG SET mvcc-tombstone-max-age 2
+        mmca_heal {0 1 2 3} 4
+        mmca_converged {0 1 3} 4
+        foreach {tag -> ->} $paths writes {12 12 12 13} old {1 20 20 20} {
+            foreach c {{0 1 3} 4} {
+                assert_equal [list $tag $writes] [list $tag [expr {[mmca_count $c "{$tag}a:*"] + [mmca_count $c "{$tag}b:*"]}]]
+                assert_equal [list $tag $old] [list $tag [mmca_count $c "{$tag}old:*"]]
+            }
+            assert_equal new [R 4 GET "{$tag}old:0"]
+        }
+    }
+}
+
 # The links stop for a moment, and the queues overflow. The links are up again and the maps can be read when the slot moves in
 # both clusters, before the repair merge of the old owners: the new owners know of the loss only from them. The repair after a divergence is off: it would hide a lost write.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
