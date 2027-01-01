@@ -307,3 +307,16 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# The port search of the test suite: a listener on 127.0.0.1 only (a server, a proxy or the runner of another test run) has the
+# port. A proxy has no second try, so it did not start with such a port.
+start_server {tags {"repl external:skip"}} {
+    test {MM test proxy: it does not get the ports of another proxy} {
+        set first [mm_net_proxy 0]
+        set ::last_port_attempted [expr {[dict get $first proxy_port] - 1}]
+        set second [mm_net_proxy 0]
+        foreach proxy [list $first $second] {catch {exec kill [dict get $proxy pid]}}
+        set ports [concat [dict values [dict filter $first key *_port]] [dict values [dict filter $second key *_port]]]
+        assert_equal 4 [llength [lsort -unique $ports]]
+    }
+}

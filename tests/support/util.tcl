@@ -594,6 +594,16 @@ proc roundFloat f {
     format "%.10g" $f
 }
 
+# Return 1 if no process listens on the port. Without -myaddr, Tcl opens one socket for IPv4 and one for IPv6, and it gives no error
+# if only one of them opens. A test server, a proxy and the test runner listen on 127.0.0.1 only, so the check of this address is
+# separate.
+proc port_is_free {port} {
+    foreach addr {{-myaddr 127.0.0.1} {}} {
+        if {[catch {close [socket -server port_is_free {*}$addr $port]}]} {return 0}
+    }
+    return 1
+}
+
 set ::last_port_attempted 0
 proc find_available_port {start count} {
     set port [expr $::last_port_attempted + 1]
@@ -601,15 +611,7 @@ proc find_available_port {start count} {
         if {$port < $start || $port >= $start+$count} {
             set port $start
         }
-        set fd1 -1
-        if {[catch {set fd1 [socket -server 127.0.0.1 $port]}] ||
-            [catch {set fd2 [socket -server 127.0.0.1 [expr $port+10000]]}]} {
-            if {$fd1 != -1} {
-                close $fd1
-            }
-        } else {
-            close $fd1
-            close $fd2
+        if {[port_is_free $port] && [port_is_free [expr {$port+10000}]]} {
             set ::last_port_attempted $port
             return $port
         }
