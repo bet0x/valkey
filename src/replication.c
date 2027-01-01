@@ -912,6 +912,8 @@ size_t replicationMMQueueMemory(void) {
     return mm_queue_mem;
 }
 
+static int mmWriterLinkLists(list **lists);
+
 static list *mm_closing_links = NULL; /* Clients of forward links that left their upstream entry and are not free yet. */
 
 /* The memory of the output buffers of the forward links. A new link gets a copy of each frame of the queue at once, also
@@ -921,8 +923,10 @@ size_t replicationMMLinkBufferMemory(void) {
     size_t mem = 0;
     listIter li;
     listNode *ln;
-    if (server.upstream_runtime) {
-        listRewind(server.upstream_runtime, &li);
+    list *lists[2];
+    int n = mmWriterLinkLists(lists);
+    for (int l = 0; l < n; l++) {
+        listRewind(lists[l], &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
             if (runtime && runtime->link_client) mem += getClientOutputBufferMemoryUsage(runtime->link_client);
@@ -35682,7 +35686,7 @@ int replicationMMClusterWriterRestartSync(void) {
     return server.cluster_enabled && server.mm_cluster_replica_writes && server.active_replica && server.multi_master_config;
 }
 
-/* The lists that can hold forward links of writer replicas: server.upstream_runtime (a writer replica) and
+/* The lists that hold all forward links: server.upstream_runtime (the peers, and the links of a writer replica) and
  * mm_writer_moved_links (a primary that was a writer replica). Return the number of lists put in lists. */
 static int mmWriterLinkLists(list **lists) {
     int n = 0;
