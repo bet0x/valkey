@@ -1477,19 +1477,19 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 
     # The last ID is in the content term of a stream: two nodes with the same entries and another last ID have another
     # mm_digest. Without multi-master a client can make it lower (as upstream).
+    # The two nodes get a write with the same clock and origin, and with another last ID.
     test {MM streams: the last ID is in mm_digest} {
         mmq_converge $X $Y q:sld {} {{100 XADD KEY 5-1 f a} {200 MULTI 2 9 200 4 MVCCXADD KEY 0-0 0 9 200 3 XSETID KEY 9-0}}
         assert_equal [status $X mm_digest] [status $Y mm_digest]
-        $X config set multi-master no
-        assert_equal OK [$X xsetid q:sld:0 6-0]
-        $X config set multi-master yes
-        assert {[status $X mm_digest] ne [status $Y mm_digest]}
-        assert_equal OK [$X debug mm-digest-check]
-        $X config set multi-master no
-        assert_equal OK [$X xsetid q:sld:0 9-0]
-        $X config set multi-master yes
-        assert_equal [status $X mm_digest] [status $Y mm_digest]
-        assert_equal OK [$X debug mm-digest-check]
+        foreach {ts x y} {300 10-0 11-0 400 12-0 12-0} {
+            set rid [incr ::mmq_rid]
+            foreach {level id} [list -1 $x 0 $y] {
+                mmq_feed $level q:sld:0 [list "$ts MULTI 2 9 $ts 4 MVCCXADD KEY 0-0 0 9 $ts 3 XSETID KEY $id"] 0 $rid
+            }
+            assert_equal [list $x $y] [lmap n [list $X $Y] {dict get [$n xinfo stream q:sld:0] last-generated-id}]
+            assert_equal [expr {$x eq $y}] [expr {[status $X mm_digest] eq [status $Y mm_digest]}]
+            foreach n [list $X $Y] {assert_equal OK [$n debug mm-digest-check]}
+        }
     }
 
     # The DUMP payload of a key that the commands make (each {command ...}, KEY is the key name). Frames make the key

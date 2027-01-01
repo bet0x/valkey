@@ -2008,34 +2008,6 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_digest_match $nodes
     }
 
-    test {MM ref via: with multi-master no on the via node the writes go to the other nodes in full and do not wait} {
-        lassign [mmf_via_burst $nodes [list $A $B] $C 0 50 r:offprobe] pa pb
-        if {$pa > 0} { lassign [list $A $B] V T } else { lassign [list $B $A] V T }
-        $V config set multi-master no
-        set max 0
-        for {set i 1} {$i <= 30} {incr i} {
-            set t0 [clock milliseconds]
-            $C incr r:viaoff
-            set ms [expr {[clock milliseconds] - $t0}]
-            if {$ms > $max} { set max $ms }
-            after 100
-        }
-        assert_lessthan $max 1000
-        wait_for_condition 100 50 {[$T get r:viaoff] == 30 && [status $C mm_pending_frames] == 0} else {
-            fail "the node behind the via node did not get the writes: [$T get r:viaoff] of 30, [status $C mm_pending_frames] frames of C without ACK"
-        }
-        set full [mmf_count $T mm_rx_peer_frames]
-        for {set i 0} {$i < 20} {incr i} { $C incr r:viaoff }
-        wait_for_condition 100 50 {[$T get r:viaoff] == 50 && [$V get r:viaoff] == 50} else {
-            fail "a node did not get the writes"
-        }
-        assert_equal 20 [expr {[mmf_count $T mm_rx_peer_frames] - $full}]
-        $V config set multi-master yes
-        mmf_ref_ready $nodes r:offready
-        mmf_via_ready $nodes 2 r:offwarm
-        wait_for_digest_match $nodes
-    }
-
     test {MM: a primary link that closes while its frame is postponed does a partial resync} {
         mmf_ref_ready $nodes r:ready3
         set full 0
@@ -2086,6 +2058,36 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set multi-master-no-forward no
         mmf_via_ready $nodes 2 r:nofwdwarm
         assert_equal {0 0} [mmf_via_burst $nodes [list $A $C] $B -1 20 r:nofwd3]
+        wait_for_digest_match $nodes
+    }
+
+    # The last test of this block: the node behind the via node keeps its new primary.
+    test {MM ref via: with multi-master no on the via node the node behind it gets the writes from the writer and they do not wait} {
+        lassign [mmf_via_burst $nodes [list $A $B] $C 0 50 r:offprobe] pa pb
+        if {$pa > 0} { lassign [list $A $B] V T } else { lassign [list $B $A] V T }
+        $V config set multi-master no
+        set max 0
+        for {set i 1} {$i <= 30} {incr i} {
+            set t0 [clock milliseconds]
+            $C incr r:viaoff
+            set ms [expr {[clock milliseconds] - $t0}]
+            if {$ms > $max} { set max $ms }
+            after 100
+        }
+        assert_lessthan $max 1000
+        wait_for_condition 100 50 {[$T get r:viaoff] == 30 && [status $C mm_pending_frames] == 0} else {
+            fail "the node behind the via node did not get the writes: [$T get r:viaoff] of 30, [status $C mm_pending_frames] frames of C without ACK"
+        }
+        assert_equal [srv 0 port] [status $T master_port]
+        set full [status $T sync_full]
+        for {set i 0} {$i < 20} {incr i} { $C incr r:viaoff }
+        wait_for_condition 100 50 {[$T get r:viaoff] == 50 && [$V get r:viaoff] == 50} else {
+            fail "a node did not get the writes"
+        }
+        assert_equal [list [srv 0 port] up $full] [list [status $T master_port] [status $T master_link_status] [status $T sync_full]]
+        $V config set multi-master yes
+        mmf_ref_ready $nodes r:offready
+        mmf_via_ready $nodes 2 r:offwarm
         wait_for_digest_match $nodes
     }
 }
