@@ -1066,6 +1066,8 @@ start_server {overrides {save {}}} {
         }
         $A replicaof no one
         $B replicaof no one
+        # A merge that the test before left in the queue of B would answer the next commands with LOADING.
+        wait_for_condition 200 50 {[status $B mm_repair_queue] == 0 && [status $B mm_merge_in_progress] == 0} else {fail "a merge of B waits"}
         set c [valkey_deferring_client 0]
         for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:tmp {*}[lrepeat 10000 b] }
         for {set i 0} {$i < $n / 10000} {incr i} { $c read }
