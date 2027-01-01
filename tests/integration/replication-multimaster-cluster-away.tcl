@@ -105,6 +105,18 @@ proc mmca_slot_owners {i slot} {
     return {}
 }
 
+# Node to takes the slot from node from without its keys. A ping that node from sent before its DELSLOTS can come after the
+# DELSLOTS of node to and give the slot back to node from, so node to takes the slot again until both nodes know it as the owner.
+proc mmca_take_slot {from to slot} {
+    R $from CLUSTER DELSLOTS $slot
+    wait_for_condition 200 50 {
+        ([mmca_slot_owners $to $slot] == [srv -$to port] || [catch {R $to CLUSTER DELSLOTS $slot}] + [catch {R $to CLUSTER ADDSLOTS $slot}] >= 0) &&
+        [mmca_slot_owners $to $slot] == [srv -$to port] && [mmca_slot_owners $from $slot] == [srv -$to port]
+    } else {
+        fail "node $to does not get slot $slot"
+    }
+}
+
 # Wait until each node read the map of the other cluster two times more: the first read can be older than now.
 proc mmca_maps_read {idxs} {
     foreach i $idxs {set from($i) [s -$i mm_cluster_map_refreshes]}
@@ -1346,9 +1358,7 @@ mm_start_cluster_chain {{2 0} {1 0} {1 0}} {{0 1} {1 2}} {tags {"repl external:s
         R 3 DEBUG MM-REPAIR-PAUSE 1
         foreach i {0 2} {mmca_evict_all $i}
         foreach i {0 1} {R $i CONFIG SET cluster-require-full-coverage no}
-        foreach i {1 0} {R $i CLUSTER DELSLOTS 100}
-        R 1 CLUSTER ADDSLOTS 100
-        wait_for_condition 100 100 {[mmca_slot_owners 0 100] == [srv -1 port]} else {fail "node 0 does not know the new owner"}
+        mmca_take_slot 0 1 100
         assert_morethan $clock [s -1 mvcc_clock]
         set moved [clock seconds]
         R 1 CONFIG SET primaryauth passb
