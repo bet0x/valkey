@@ -619,3 +619,33 @@ start_server [list overrides $mmf_overrides] {
     }
 }
 }
+
+# A node with a peer that is away, so a forced GC leaves a record of the elements of each key, in its packed form.
+start_server [list tags {"repl external:skip"} overrides $mmf_overrides] {
+start_server [list overrides $mmf_overrides] {
+    test {MM snapshot: the packed records of a forced GC that open and pack again during a save} {
+        set fork [file join [lindex [r config get dir] 1] fork.rdb]
+        r debug mm-snapshot verify 1
+        r replicaof add 127.0.0.1 [find_available_port $::baseport $::portcount]
+        for {set i 0} {$i < 300} {incr i} {r hset pk:$i f1 v f2 v}
+        r config set mvcc-tombstone-max-age 1
+        wait_for_condition 100 100 {[s mvcc_element_records_packed] == 300} else {fail "[s mvcc_element_records_packed] packed records"}
+        mmf_fork_save $fork
+        assert_equal 300 [llength [dict get [mmf_rdb_state $fork] elems]]
+        mmf_start elems 100
+        set changed [mmf_two elems pk:*]
+        foreach k $changed {r hset $k f3 v}
+        assert_equal 298 [s mvcc_element_records_packed]
+        wait_for_condition 100 100 {[s mvcc_element_records_packed] == 300} else {fail "the GC packed [s mvcc_element_records_packed] records during the save"}
+        foreach k $changed {r del $k}
+        foreach k [mmf_two elems pk:*] {r hset $k f4 v}
+        r debug mm-tombstone-check
+        mmf_end
+        assert_equal 0 [s mm_snapshot_check_failures]
+        assert_equal forkless [s rdb_last_bgsave_type]
+        mmf_compare $fork [mmf_path]
+        wait_for_condition 100 100 {[s mvcc_element_records_packed] == 298} else {fail "[s mvcc_element_records_packed] packed records after the save"}
+        r debug mm-tombstone-check
+    }
+}
+}

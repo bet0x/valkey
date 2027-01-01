@@ -4554,6 +4554,7 @@ long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
 unsigned long long mvccGcElemsKeyResumes(void);
 unsigned long mvccElemsCount(void);
+unsigned long long mvccElemsPackedCount(void);
 unsigned long long mvccKeyElemsLazyFrees(void);
 unsigned long long mvccGcElemsRemoved(void);
 unsigned long mvccGcElemsBigKeys(void);

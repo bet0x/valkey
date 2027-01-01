@@ -872,8 +872,10 @@ Other fields (not a complete list):
     them at the same cutoff. The bytes include the element entry of each key. During a full sync with merge, they
     include the element clocks of the peer.
   - `mvcc_element_records`, `mvcc_element_record_bytes`: the keys with a record of the elements whose clocks the GC
-    removed while a peer was away, and an estimate of their memory: about 850 bytes for each key and 11 to 21 bytes for
-    each element. They go when all nodes have the writes
+    removed while a peer was away, and their memory: about 130 bytes for each key with a short name, and 11 to 21 bytes
+    for each element. They go when all nodes have the writes
+  - `mvcc_element_records_packed`: how many of these records are in the packed form. A write opens the record of its
+    key, and the record uses about 900 bytes until the GC packs it again
   - `mvcc_element_records_refused`: how many times a key got no record, or lost it, because of the memory limit. The
     old elements of such a key can come back when the peer deleted them
   - `mvcc_tombstone_limit_cuts`: how many times `mvcc-tombstone-max-memory` moved the GC cutoff

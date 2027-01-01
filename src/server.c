@@ -7364,6 +7364,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_element_clock_bytes:%llu\r\n", mvcc_elem_bytes,
             "mvcc_element_records:%llu\r\n", mvcc_ages,
             "mvcc_element_record_bytes:%llu\r\n", mvcc_ages_bytes,
+            "mvcc_element_records_packed:%llu\r\n", mvccElemsPackedCount(),
             "mvcc_element_records_refused:%llu\r\n", mvcc_ages_refused,
             "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
             "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff,

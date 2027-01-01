@@ -924,3 +924,104 @@ mm_start_clusters {{1 0} {1 0} {1 0}} {tags {"repl external:skip cluster"}} {
         assert_equal {15 15 15} [lmap i {0 1 2} {R $i GET "{x}n"}]
     }
 }
+
+mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
+    set A {0 1}
+    set B {3 4}
+    foreach i {0 1 2 3 4 5} {
+        R $i CONFIG SET repl-ping-replica-period 1
+        R $i CONFIG SET mm-hold-tombstones no
+        R $i CONFIG REWRITE
+    }
+
+    test "MM cluster away: the packed records of a forced GC have their state after a restart, a full sync of a replica, a slot export and the merge" {
+        lassign [mmca_tags 3 2] tagr tagm
+        set tag1 [lindex [mmca_tags 4 1] 0]
+        set ktags [list $tagr $tagm $tag1]
+        set as {0 0 1}
+        foreach tag $ktags n $as {
+            for {set i 0} {$i < 5} {incr i} {
+                R $n HSET "{$tag}pk:h$i" o1 v o2 v k1 v
+                R $n SADD "{$tag}pk:s$i" o1 o2 k1
+                R $n ZADD "{$tag}pk:z$i" 1 o1 1 o2 1 k1
+            }
+        }
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        mmca_wait_claimed $A $B
+        R 4 CONFIG SET appendonly no
+        R 4 CONFIG REWRITE
+        mmca_cut {0 1 2} {3 4 5}
+        foreach tag $ktags n $as b {3 3 4} {
+            for {set i 0} {$i < 5} {incr i} {
+                R $n HDEL "{$tag}pk:h$i" o1 o2
+                R $n SREM "{$tag}pk:s$i" o1 o2
+                R $n ZREM "{$tag}pk:z$i" o1 o2
+                R $b HSET "{$tag}pk:h$i" n1 v
+                R $b SADD "{$tag}pk:s$i" n1
+                R $b ZADD "{$tag}pk:z$i" 1 n1
+            }
+        }
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+        foreach i $B want {30 15} {
+            wait_for_condition 100 100 {[s -$i mvcc_element_clocks] <= 1 && [s -$i mvcc_element_records_packed] == $want && [s -$i mvcc_element_records] == $want} else {
+                fail "node $i has [s -$i mvcc_element_clocks] element clocks and [s -$i mvcc_element_records] records, packed [s -$i mvcc_element_records_packed]"
+            }
+            assert {[s -$i mvcc_element_record_bytes] < 200 * $want}
+            R $i DEBUG MM-TOMBSTONE-CHECK
+        }
+
+        # A restart of node 4 from its RDB. Its config file has no password, and the links of cluster A send one: they fail.
+        set bytes [s -4 mvcc_element_record_bytes]
+        restart_server -4 true false 1 save
+        R 4 CONFIG SET primaryauth passb
+        R 4 CONFIG SET requirepass passb
+        wait_for_condition 200 100 {[CI 4 cluster_state] eq "ok"} else {fail "cluster B is not ok after the restart"}
+        assert_equal [list 15 15 $bytes] [list [s -4 mvcc_element_records_packed] [s -4 mvcc_element_records] [s -4 mvcc_element_record_bytes]]
+
+        # A full sync of node 5, the plain replica of node 3.
+        set syncs [s -3 sync_full]
+        R 3 DEBUG CHANGE-REPL-ID
+        R 3 CLIENT KILL TYPE replica
+        wait_for_condition 200 100 {[s -3 sync_full] > $syncs && [s -5 master_link_status] eq {up} && [s -5 mvcc_element_records_packed] == 30} else {
+            fail "node 5 has [s -5 mvcc_element_records_packed] packed records after [expr {[s -3 sync_full] - $syncs}] full syncs"
+        }
+        assert_equal [s -3 mvcc_element_record_bytes] [s -5 mvcc_element_record_bytes]
+
+        # The export of a slot with packed records from node 3 to node 4.
+        set slot [R 3 CLUSTER KEYSLOT "{$tagm}"]
+        set bytes [mmca_sum $B mvcc_element_record_bytes]
+        R 3 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 4 CLUSTER MYID]
+        wait_for_condition 200 50 {[R 4 CLUSTER COUNTKEYSINSLOT $slot] == 15 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 0} else {
+            fail "slot $slot did not move"
+        }
+        wait_for_condition 100 100 {[s -4 mvcc_element_records_packed] == 30 && [s -3 mvcc_element_records_packed] == 15 && [s -5 mvcc_element_records_packed] == 15} else {
+            fail "packed records after the move: [lmap i {3 4 5} {s -$i mvcc_element_records_packed}]"
+        }
+        assert_equal [list $bytes [s -3 mvcc_element_record_bytes]] [list [mmca_sum $B mvcc_element_record_bytes] [s -5 mvcc_element_record_bytes]]
+        foreach i {3 4 5} {R $i DEBUG MM-TOMBSTONE-CHECK}
+
+        # Node 4 has no proof that cluster A had the writes of the slot that moved. The SREM of cluster A has the clock of the
+        # add that it removed, and the record has it rounded up to 1 ms, so the members of the sets of that slot are in doubt and stay.
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        set bad {}
+        foreach nodes [list $as {3 4 4}] {
+            foreach tag $ktags n $nodes {
+                for {set i 0} {$i < 5} {incr i} {
+                    foreach {t got} [list h [lsort [R $n HKEYS "{$tag}pk:h$i"]] s [lsort [R $n SMEMBERS "{$tag}pk:s$i"]] z [lsort [R $n ZRANGE "{$tag}pk:z$i" 0 -1]]] {
+                        if {$got ne {k1 n1} && !($t eq {s} && $tag eq $tagm && $got eq {k1 n1 o1 o2})} {lappend bad "node $n $tag $t$i has $got"}
+                    }
+                }
+            }
+        }
+        assert_equal {} $bad
+        foreach i {0 1 2 3 4 5} {
+            wait_for_condition 100 100 {[s -$i mvcc_element_records] == 0 && [s -$i mvcc_element_records_packed] == 0} else {fail "node $i has [s -$i mvcc_element_records] records"}
+        }
+        wait_for_condition 100 100 {[R 5 DEBUG DIGEST] eq [R 3 DEBUG DIGEST] && [s -5 mm_digest] eq [s -3 mm_digest]} else {
+            fail "a replica does not have the data of its primary"
+        }
+    }
+}

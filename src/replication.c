@@ -14269,6 +14269,7 @@ static rdbSaveInfo *mm_merge_done_rsi = NULL;
 static int mm_merge_done_db = -1;
 static sds mm_merge_done_key = NULL;
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp);
+static void mvccElemsPackAgain(long long deadline);
 static int mvccMergePeerKeyClockNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static int mvccMergePeerClockNoDelete(const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
@@ -14804,6 +14805,7 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
  * key clock becomes 0 (done): the steps after the load do not visit it, and the clients can write it
  * (mmMergeKeyHold()). Then the events of the clients run if they are due. */
 void replicationMVCCMergeKeyEnd(void) {
+    mvccElemsPackAgain(0);
     mm_merge_pf.key = NULL;
     rdbSaveInfo *rsi = mm_merge_done_rsi;
     mm_merge_done_rsi = NULL;
@@ -14909,6 +14911,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     while ((de = dictNext(&di)) != NULL) {
         replicationMMMergeYield(1);
         mvccMergePeerKeyClock(rsi, dictGetKey(de), replicationMMKeyClockEntryClock(de));
+        mvccElemsPackAgain(0);
     }
     mvccMergeFreeLoadedKeys();
     if (mvcc_merge_tomb_deleted)
@@ -15363,11 +15366,6 @@ typedef struct mvccKeyElems {
     int slim;              /* The entry is there only for ages: the GC cutoff passed its key clock (mvccAgesSlim()). */
     mvccElemsSent sent[3]; /* The elements that the AOF (MVCC_SENT_AOF), the target of a slot export (MVCC_SENT_EXPORT) and the plain replicas (MVCC_SENT_FEED) have. */
 } mvccKeyElems;
-
-/* A view of an element entry in the table of the node (mvccElemsRead()). */
-typedef struct mvccElemsView {
-    const mvccKeyElems *e;
-} mvccElemsView;
 
 /* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
 typedef struct mvccTtlPrev {
@@ -15980,6 +15978,8 @@ static void mvccAgesJoin(mvccKeyElems *e, const mvccKeyElems *pe, int valid) {
 static void mvccGroupClocksRelease(mvccKeyElems *e);
 static uint32_t mvccStreamLastPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break, int below);
 
+static dictType mvccElemClockDictType;
+
 /* Free e and all its tables without a change of the counters of the node, except the atomic counters of the element
  * state (replicationMVCCElemStateNote()): the lazy free thread can run it (mvccStateTablesFree()). */
 static void mvccKeyElemsMemFree(mvccKeyElems *e) {
@@ -16003,7 +16003,227 @@ static void mvccKeyElemsMemFree(mvccKeyElems *e) {
     zfree(e);
 }
 
+/* ---- The packed form of an element entry ----
+ * A forced GC leaves an entry that is there only for its record (mvccAges): no element clocks, and its reset and value
+ * clocks are its key clock. A node can have one for each key, and an entry with its tables and its strings uses about 900
+ * bytes. So the table of the node keeps such an entry in one block, and bit 0 of the value of the table entry is set. The
+ * readers get a view of it (mvccElemsRead()), a writer gets the full entry back (mvccElemsWrite()), and the GC packs it again.
+ * The block has its own copy of the key clock with its tie-break, as the full entry, so an entry that a change of the key
+ * clock made stale is stale in this form too (mvccGetKeyElems()).
+ * clocks: for each of ops, top, late, all, optop and base two bits: 0, the key clock, or in data. data: the clock old (not
+ * if there is none), the clock meta, the TTL (not -1), the TTL before, the clocks, the 1 << cap_log slots
+ * (cap_log 0: none), and the origins as indexes of mvcc_tie_origins (16 bits each). charge: the real bytes of the entry, with
+ * its key and its place in the table. */
+typedef struct mvccPacked {
+    uint64_t key_ts;
+    mvccTieRef key_tie;
+    uint32_t reset_tie;
+    uint32_t charge;
+    uint16_t n;
+    int8_t type;
+    uint8_t cap_log;
+    uint32_t clocks : 12;
+    uint32_t old : 1;
+    uint32_t meta : 2;
+    uint32_t ttl : 1;
+    uint32_t before : 1;
+    uint32_t norigins : 3;
+    uint32_t dirty : 3;
+    uint64_t data[];
+} mvccPacked;
+
+enum {
+    MVCC_PACKED_ZERO,
+    MVCC_PACKED_KEY,
+    MVCC_PACKED_DATA
+};
+
+/* A record with more slots stays a full entry: the entry is then a small part of its bytes. The limit must not be above
+ * MVCC_AGES_BIG: the packed form does not keep next, the time of the delayed send of a record with more slots than that. */
+#define MVCC_PACKED_SLOTS 1024
+
+/* The bytes of an entry in the buckets of the table: 64 bytes for 7 entries, and the buckets are not full. */
+#define MVCC_PACKED_BUCKET_BYTES 12
+
+static _Atomic long long mvcc_packed_count;
+
+/* A view of an entry in the table of the node (mvccElemsRead()): e is the entry, or the other fields made from its packed
+ * form. The slots are then in the packed form. */
+typedef struct mvccElemsView {
+    const mvccKeyElems *e;
+    int packed;
+    mvccKeyElems entry;
+    mvccAges ages;
+    mvccTieBuf key_tie;
+    mvccTieBuf old_tie;
+    mvccTieBuf meta_tie;
+    char origins[MVCC_AGES_ORIGINS][CONFIG_RUN_ID_SIZE + 1];
+} mvccElemsView;
+
+/* The element table of each view: it stays empty. */
+static dict *mvcc_packed_elems;
+
+static mvccPacked *mvccPackedOf(const void *val) {
+    return (uintptr_t)val & 1 ? (mvccPacked *)((uintptr_t)val - 1) : NULL;
+}
+
+/* The number of packed entries of this node. */
+unsigned long long mvccElemsPackedCount(void) {
+    return (unsigned long long)atomic_load_explicit(&mvcc_packed_count, memory_order_relaxed);
+}
+
+static void mvccPackedFree(mvccPacked *p) {
+    const uint64_t *d = p->data;
+    if (p->old) {
+        mvccTieRelease(d[1]);
+        d += 2;
+    }
+    if (p->meta == MVCC_PACKED_DATA) mvccTieRelease(d[1]);
+    mvccTieRelease(p->key_tie);
+    mvccAgesCount(-1, -(long long)p->charge);
+    atomic_fetch_sub_explicit(&mvcc_packed_count, 1, memory_order_relaxed);
+    zfree(p);
+}
+
+/* The bytes of the tie-breaks of p that have no compact form. Another key can share them. */
+static size_t mvccPackedTieBytes(const mvccPacked *p) {
+    const uint64_t *d = p->data + (p->old ? 2 : 0);
+    return mvccTieBytes(p->key_tie) + (p->old ? mvccTieBytes(p->data[1]) : 0) + (p->meta == MVCC_PACKED_DATA ? mvccTieBytes(d[1]) : 0);
+}
+
+static int mvccClockSame(const mvccClock *a, const mvccClock *b) {
+    return a->ts == b->ts && (a->tie_break == NULL || b->tie_break == NULL ? a->tie_break == b->tie_break : !strcmp(a->tie_break, b->tie_break));
+}
+
+/* Return 1 if the packed form can have all state of e. */
+static int mvccPackedFits(const mvccKeyElems *e) {
+    if (!mvccAgesValid(e) || e->ages->cap > MVCC_PACKED_SLOTS) return 0;
+    if (dictSize(e->elems) || e->fttl || e->groups || e->nlasts || e->nprev) return 0;
+    return mvccClockSame(&e->reset, &e->key) && mvccClockSame(&e->value, &e->key);
+}
+
+static uint64_t *mvccPackedClock(uint64_t *d, const mvccClock *c) {
+    d[0] = c->ts;
+    d[1] = c->tie_break ? mvccTieShare(c->tie_break) : 0;
+    return d + 2;
+}
+
+/* The packed form of e, or NULL if an origin has no index. e does not change. The caller sets charge. */
+static mvccPacked *mvccPackedNew(const mvccKeyElems *e) {
+    const mvccAges *a = e->ages;
+    const uint64_t clocks[6] = {a->ops, a->top, a->late, a->all, a->optop, a->base};
+    int origins[MVCC_AGES_ORIGINS];
+    for (int i = 0; i < a->norigins; i++)
+        if ((origins[i] = mvccTieOriginIndex(a->origins[i])) < 0) return NULL;
+    mvccPacked p = {.key_ts = e->key.ts, .reset_tie = a->reset_tie, .n = (uint16_t)a->n, .type = (int8_t)e->type};
+    int nil = e->meta.ts == 0 && e->meta.tie_break == NULL, stored = 0;
+    p.meta = nil ? MVCC_PACKED_ZERO : (mvccClockSame(&e->meta, &e->key) ? MVCC_PACKED_KEY : MVCC_PACKED_DATA);
+    p.old = a->old.ts != 0 || a->old.tie_break != NULL;
+    p.ttl = e->expire != -1;
+    p.before = e->has_before != 0;
+    p.norigins = a->norigins & 7;
+    p.dirty = a->dirty & MVCC_AGES_ALL;
+    while (a->cap > 1U << p.cap_log) p.cap_log++;
+    for (int i = 0; i < 6; i++) {
+        unsigned int code = clocks[i] == 0 ? MVCC_PACKED_ZERO : (clocks[i] == p.key_ts ? MVCC_PACKED_KEY : MVCC_PACKED_DATA);
+        stored += code == MVCC_PACKED_DATA;
+        p.clocks |= code << (i * 2);
+    }
+    size_t words = (size_t)p.old * 2 + (p.meta == MVCC_PACKED_DATA) * 2 + p.ttl + p.before + (size_t)stored + a->cap;
+    mvccPacked *out = zmalloc(sizeof(p) + words * sizeof(uint64_t) + sizeof(uint16_t) * p.norigins);
+    p.key_tie = e->key.tie_break ? mvccTieShare(e->key.tie_break) : 0;
+    *out = p;
+    uint64_t *d = out->data;
+    if (p.old) d = mvccPackedClock(d, &a->old);
+    if (p.meta == MVCC_PACKED_DATA) d = mvccPackedClock(d, &e->meta);
+    if (p.ttl) *d++ = (uint64_t)e->expire;
+    if (p.before) *d++ = (uint64_t)e->before;
+    for (int i = 0; i < 6; i++)
+        if ((p.clocks >> (i * 2) & 3) == MVCC_PACKED_DATA) *d++ = clocks[i];
+    if (a->cap) memcpy(d, a->slots, sizeof(uint64_t) * a->cap);
+    uint16_t *o = (uint16_t *)(d + a->cap);
+    for (int i = 0; i < p.norigins; i++) o[i] = (uint16_t)origins[i];
+    return out;
+}
+
+/* Make the view v of p. */
+static void mvccPackedView(mvccPacked *p, mvccElemsView *v) {
+    mvccKeyElems *e = &v->entry;
+    mvccAges *a = &v->ages;
+    uint64_t *d = p->data, *clocks[6] = {&a->ops, &a->top, &a->late, &a->all, &a->optop, &a->base};
+    memset(e, 0, sizeof(*e));
+    memset(a, 0, sizeof(*a));
+    v->e = e;
+    v->packed = 1;
+    e->key = (mvccClock){p->key_ts, mvccTieStr(p->key_tie, &v->key_tie)};
+    e->reset = e->value = e->key;
+    e->elems = mvcc_packed_elems;
+    e->type = p->type;
+    e->charge = p->charge;
+    e->charged_at = p->key_ts;
+    e->slim = 1;
+    e->ages = a;
+    a->reset = p->key_ts;
+    a->reset_tie = p->reset_tie;
+    a->n = p->n;
+    a->dirty = p->dirty;
+    if (p->old) {
+        a->old = (mvccClock){d[0], mvccTieStr(d[1], &v->old_tie)};
+        d += 2;
+    }
+    if (p->meta == MVCC_PACKED_KEY) e->meta = e->key;
+    if (p->meta == MVCC_PACKED_DATA) {
+        e->meta = (mvccClock){d[0], mvccTieStr(d[1], &v->meta_tie)};
+        d += 2;
+    }
+    e->expire = p->ttl ? (long long)*d++ : -1;
+    e->has_before = p->before;
+    if (p->before) e->before = (long long)*d++;
+    for (int i = 0; i < 6; i++) {
+        unsigned int code = p->clocks >> (i * 2) & 3;
+        *clocks[i] = code == MVCC_PACKED_DATA ? *d++ : (code == MVCC_PACKED_KEY ? p->key_ts : 0);
+    }
+    if (p->cap_log) {
+        a->cap = 1U << p->cap_log;
+        a->slots = d;
+        d += a->cap;
+    }
+    a->norigins = p->norigins;
+    a->origins = v->origins;
+    for (int i = 0; i < p->norigins; i++) {
+        memcpy(v->origins[i], mvcc_tie_origins.id[((uint16_t *)d)[i]], CONFIG_RUN_ID_SIZE);
+        v->origins[i][CONFIG_RUN_ID_SIZE] = '\0';
+    }
+}
+
+/* A full entry from the view v of a packed one. It is slim: its bytes count with the records. */
+static mvccKeyElems *mvccPackedOpen(const mvccElemsView *v, size_t keylen) {
+    const mvccKeyElems *from = v->e;
+    mvccKeyElems *e = zcalloc(sizeof(*e));
+    mvccClockSet(&e->key, from->key.ts, from->key.tie_break);
+    mvccClockSet(&e->reset, from->reset.ts, from->reset.tie_break);
+    mvccClockSet(&e->value, from->value.ts, from->value.tie_break);
+    mvccClockSet(&e->meta, from->meta.ts, from->meta.tie_break);
+    e->elems = dictCreate(&mvccElemClockDictType);
+    e->type = from->type;
+    e->expire = from->expire;
+    e->has_before = from->has_before;
+    e->before = from->before;
+    e->slim = 1;
+    e->charge = MVCC_KEY_ELEMS_BYTES + keylen;
+    e->charged_at = e->key.ts;
+    mvccAgesCount(0, (long long)e->charge);
+    mvccAgesCopy(e, from);
+    e->ages->dirty = from->ages->dirty;
+    return e;
+}
+
 static void mvccKeyElemsDestructor(void *val) {
+    mvccPacked *p = mvccPackedOf(val);
+    if (p) {
+        mvccPackedFree(p);
+        return;
+    }
     mvccKeyElems *e = val;
     mvccGroupClocksRelease(e);
     mvccStreamLastPrune(e, 0, NULL, 0);
@@ -16035,8 +16255,12 @@ static void mvccKeyElemsEntryFree(void *entry) {
 
 static void mvccKeyElemsMemEntryFree(void *entry) {
     dictEntry *de = entry;
+    mvccPacked *p = mvccPackedOf(dictGetVal(de));
     sdsfree(dictGetKey(de));
-    mvccKeyElemsMemFree(dictGetVal(de));
+    if (p)
+        mvccPackedFree(p);
+    else
+        mvccKeyElemsMemFree(dictGetVal(de));
     zfree(de);
 }
 
@@ -16336,7 +16560,9 @@ static dictType mvccServerKeyElemsDictType = {
 /* ---- The table of the element entries of this node ----
  * Only the functions of this part use server.mvcc_elems_table and the values of its entries. A reader gets a view
  * (mvccElemsRead(), mvccElemsReadEntry(), mvccElemsNext()), which it cannot change and which is valid until the next change
- * of the entry. A writer gets the entry (mvccElemsWrite()). */
+ * of the entry. A writer gets the entry (mvccElemsWrite()), and a packed entry (mvccPacked) becomes a full one for it. The
+ * table entry and its key stay at their place when the form changes: a rehash, a scan and a forkless save see one of the two
+ * forms, and both have the same bytes in an RDB. */
 
 /* The table, for a scan or an iterator of its entries (the GC, a forkless save), or NULL. */
 dict *mvccElemsTable(void) {
@@ -16357,6 +16583,12 @@ static int mvccElemsHas(const_sds mk) {
 
 /* The entry of de, an entry of the table, to read. */
 static const mvccKeyElems *mvccElemsReadEntry(const dictEntry *de, mvccElemsView *v) {
+    mvccPacked *p = mvccPackedOf(dictGetVal(de));
+    if (p) {
+        mvccPackedView(p, v);
+        return v->e;
+    }
+    v->packed = 0;
     v->e = dictGetVal(de);
     return v->e;
 }
@@ -16367,9 +16599,83 @@ static const mvccKeyElems *mvccElemsRead(const_sds mk, mvccElemsView *v) {
     return de ? mvccElemsReadEntry(de, v) : NULL;
 }
 
+/* The keys whose packed entry became a full one since the last mvccElemsPackAgain(). */
+static list *mvcc_unpacked;
+
 /* The entry of de, an entry of the table, to change. */
 static mvccKeyElems *mvccElemsWriteEntry(dictEntry *de) {
-    return dictGetVal(de);
+    mvccPacked *p = mvccPackedOf(dictGetVal(de));
+    if (p == NULL) return dictGetVal(de);
+    mvccElemsView view;
+    mvccPackedView(p, &view);
+    mvccKeyElems *e = mvccPackedOpen(&view, sdslen(dictGetKey(de)));
+    dictSetVal(server.mvcc_elems_table, de, e);
+    mvccPackedFree(p);
+    if (mvcc_unpacked == NULL) mvcc_unpacked = listCreate();
+    listAddNodeTail(mvcc_unpacked, sdsdup(dictGetKey(de)));
+    return e;
+}
+
+/* Pack the entry of de, an entry of the table, if the packed form can have its state. No caller can have a pointer to the
+ * entry then. A forkless save takes the state of the key first, and a key with a large state that is not saved waits.
+ * Return 1 if the entry is packed now. */
+static int mvccElemsPack(dictEntry *de) {
+    sds mk = dictGetKey(de);
+    if (mvccPackedOf(dictGetVal(de))) return 1;
+    if (!mvccPackedFits(dictGetVal(de)) || mmSnapHolds(mk)) return 0;
+    mmSnapBefore(MM_SNAP_ELEMS, mk);
+    mvccPacked *p = mvccPackedNew(dictGetVal(de));
+    if (p == NULL) return 0;
+    if (mvcc_packed_elems == NULL) mvcc_packed_elems = dictCreate(&mvccElemClockDictType);
+    p->charge = (uint32_t)(zmalloc_size(p) + zmalloc_size(de) + zmalloc_size(sdsAllocPtr(mk)) + MVCC_PACKED_BUCKET_BYTES + mvccPackedTieBytes(p));
+    mvccAgesCount(1, (long long)p->charge);
+    atomic_fetch_add_explicit(&mvcc_packed_count, 1, memory_order_relaxed);
+    mvccKeyElemsDestructor(dictGetVal(de));
+    dictSetVal(server.mvcc_elems_table, de, (void *)((uintptr_t)p | 1));
+    return 1;
+}
+
+/* Pack the entry of the key mk, which came from an RDB or a KEY item. */
+static void mvccElemsPackKey(const_sds mk) {
+    dictEntry *de = mvccElemsFind(mk);
+    if (de) mvccElemsPack(de);
+}
+
+/* Pack the entries again that a reader of their full form or a merge opened and that are still there only for their record.
+ * deadline: ustime(), 0 for no limit. Only where no function has a pointer to an entry: the cron, and the loops of a merge
+ * between two keys. So a merge of all keys, or the end of many logs, opens a few entries at a time. */
+static void mvccElemsPackAgain(long long deadline) {
+    for (unsigned long i = 1; mvcc_unpacked && listLength(mvcc_unpacked); i++) {
+        listNode *ln = listFirst(mvcc_unpacked);
+        sds mk = listNodeValue(ln);
+        dictEntry *de = mvccElemsFind(mk);
+        mvccPacked *p = de ? mvccPackedOf(dictGetVal(de)) : NULL;
+        if (de && !p && ((mvccKeyElems *)dictGetVal(de))->slim) mvccElemsPack(de);
+        sdsfree(mk);
+        listDelNode(mvcc_unpacked, ln);
+        if (deadline && (i & 15) == 0 && ustime() >= deadline) break;
+    }
+}
+
+/* The entry of de for a record of the AOF, of the plain replicas or of a slot export, which notes in the entry what the
+ * receiver has. For a packed entry the notes go to the view, and mvccElemsSent() takes them back: it has no elements, so
+ * only dirty can change. */
+static mvccKeyElems *mvccElemsSend(dictEntry *de, mvccElemsView *v) {
+    return mvccElemsReadEntry(de, v) == &v->entry ? &v->entry : dictGetVal(de);
+}
+
+static void mvccElemsSendEnd(dictEntry *de, const mvccElemsView *v) {
+    if (v->packed) mvccPackedOf(dictGetVal(de))->dirty = v->ages.dirty & MVCC_AGES_ALL;
+}
+
+/* The plain replicas do not have the last record of the key mk. */
+static void mvccElemsFeedAgain(const_sds mk) {
+    dictEntry *de = mvccElemsFind(mk);
+    mvccPacked *p = de ? mvccPackedOf(dictGetVal(de)) : NULL;
+    if (p)
+        p->dirty |= MVCC_AGES_FEED;
+    else if (de && ((mvccKeyElems *)dictGetVal(de))->ages)
+        ((mvccKeyElems *)dictGetVal(de))->ages->dirty |= MVCC_AGES_FEED;
 }
 
 /* The entry of the key mk to change, or NULL. The caller calls mmSnapBefore() before the change. */
@@ -16431,8 +16737,16 @@ static void mvccElemsInsert(sds mk, mvccKeyElems *e) {
     serverAssert(dictAdd(server.mvcc_elems_table, mk, e) == DICT_OK);
 }
 
-/* e takes the place of the entry of de, which is freed. */
-static void mvccElemsReplace(dictEntry *de, mvccKeyElems *e) {
+static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep);
+
+/* The entry of de goes: with lazy, its large tables go to the lazy free thread. */
+static void mvccElemsEmptyEntry(dictEntry *de, int lazy) {
+    if (lazy && !mvccPackedOf(dictGetVal(de))) mvccKeyElemsEmpty(dictGetVal(de), 1, 1, 0);
+}
+
+/* e takes the place of the entry of de, which is freed (lazy: mvccElemsEmptyEntry()). */
+static void mvccElemsReplace(dictEntry *de, mvccKeyElems *e, int lazy) {
+    mvccElemsEmptyEntry(de, lazy);
     mvccKeyElemsDestructor(dictGetVal(de));
     dictSetVal(server.mvcc_elems_table, de, e);
 }
@@ -16465,6 +16779,29 @@ static void mvccKeyElemsDelete(sds mk, int lazy);
 static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep);
 static unsigned long long mvcc_elems_lazy_frees = 0;
 
+/* The table entry of the valid element entry of the composed key mk, whose key clock is (ts, tie_break), or NULL. A stale
+ * entry is removed (mvccGetKeyElems()). */
+static dictEntry *mvccElemsFindValid(sds mk, uint64_t ts, const char *tie_break) {
+    mvccElemsView view;
+    dictEntry *de = mvccElemsFind(mk);
+    if (de == NULL) return NULL;
+    const mvccKeyElems *e = mvccElemsReadEntry(de, &view);
+    if (e->key.ts == ts && mvccTieBreakEqual(e->key.tie_break, tie_break)) return de;
+    mvccMarkComposed(mk);
+    mvccKeyElemsDelete(mk, 1);
+    return NULL;
+}
+
+/* Return 1 if the key has a valid element entry (mvccGetKeyElems()). A packed entry stays packed. */
+static int mvccHasKeyElems(int dbid, robj *keyobj) {
+    if (dbid < 0 || keyobj == NULL || !mvccElemsHas(mvccLookupKey(dbid, keyobj))) return 0;
+    mvccTieBuf tie_buf;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int has = mvccElemsFindValid(mk, mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, &tie_buf)) != NULL;
+    sdsfree(mk);
+    return has;
+}
+
 /* Return the element clocks of a key. The entry is valid only while the key clock is the clock that the last element write left.
  * Any other change of the key clock (a write of the full key, a flush, a full sync merge) makes the entry stale, so remove it.
  * With create, make a new entry. Its reset and meta clocks are the current key clock. Without create, a key without an
@@ -16480,20 +16817,10 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     char *key_tb = mvccGetKeyTieBreak(dbid, keyobj, &tie_buf);
     sds key = mvccComposeKey(dbid, keyobj);
     mmSnapBeforeAccess(MM_SNAP_ELEMS, key);
-    mvccElemsView view;
-    const mvccKeyElems *have = mvccElemsRead(key, &view);
-    if (have != NULL) {
-        if (have->key.ts == key_ts && mvccTieBreakEqual(have->key.tie_break, key_tb)) {
-            mvccKeyElems *e = mvccElemsWrite(key);
-            sdsfree(key);
-            return e;
-        }
-        mvccMarkComposed(key);
-        mvccKeyElemsDelete(key, 1);
-    }
-    if (!create) {
+    dictEntry *de = mvccElemsFindValid(key, key_ts, key_tb);
+    if (de || !create) {
         sdsfree(key);
-        return NULL;
+        return de ? mvccElemsWriteEntry(de) : NULL;
     }
     mvccKeyElems *e = zcalloc(sizeof(*e));
     mvccClockSet(&e->key, key_ts, key_tb);
@@ -16943,7 +17270,7 @@ static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
  * again gives it the TTL (replicationMVCCKeyGoesWithTtl()). The plain replicas do the same for the PARTIAL item. */
 static void mvccPartialKeepTtl(int dbid, robj *keyobj) {
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
-    if (o && o->type != OBJ_STRING && objectGetExpire(o) != -1 && mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
+    if (o && o->type != OBJ_STRING && objectGetExpire(o) != -1 && !mvccHasKeyElems(dbid, keyobj)) mvccGetKeyElems(dbid, keyobj, 1);
 }
 
 /* This node removes the key with the value val (NULL: elements of it) without a delete (dbGenericDelete()): an eviction, or a
@@ -19995,13 +20322,19 @@ static int mvccGcLastsWait(const mvccKeyElems *e) {
     return 0;
 }
 
-/* mvccAgesValue() also when the GC removes only what all nodes have. */
-static robj *mvccAgesRoom(sds mk, mvccKeyElems *e) {
-    int valid = mvccAgesValid(e), dbid;
+/* Return 1 if the GC keeps no record for the entry e: no node needs it, or there is no room. */
+static int mvccAgesOut(const mvccKeyElems *e) {
+    int valid = mvccAgesValid(e);
     uint64_t safe = mvcc_ages.safe;
     int peers = safe || mmDeadNodeHolds() || (server.upstream_runtime && listLength(server.upstream_runtime));
-    if (!peers || mvccAgesOver(0) || (valid && e->reset.ts <= safe && e->ages->top <= safe && e->ages->ops <= safe && !mvccGcLastsWait(e)) ||
-        (!valid && safe && e->reset.ts > safe + MVCC_AGES_LAG_US && mvccAgesOver(mvccAgesLimit() / 2))) {
+    return !peers || mvccAgesOver(0) || (valid && e->reset.ts <= safe && e->ages->top <= safe && e->ages->ops <= safe && !mvccGcLastsWait(e)) ||
+           (!valid && safe && e->reset.ts > safe + MVCC_AGES_LAG_US && mvccAgesOver(mvccAgesLimit() / 2));
+}
+
+/* mvccAgesValue() also when the GC removes only what all nodes have. */
+static robj *mvccAgesRoom(sds mk, mvccKeyElems *e) {
+    int dbid;
+    if (mvccAgesOut(e)) {
         if (e->ages) {
             mmSnapBefore(MM_SNAP_ELEMS, mk);
             if (mvccAgesOver(0)) {
@@ -20042,8 +20375,9 @@ static uint64_t mvccAgesOpsOf(sds mk) {
 int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, int merged) {
     int dbid;
     robj *keyobj;
-    mvccKeyElems *e = mvccElemsWrite(mk);
-    int valid = mvccAgesValid(e);
+    mvccElemsView view;
+    mvccKeyElems *e = NULL;
+    int valid = mvccAgesValid(mvccElemsRead(mk, &view));
     if (!valid && ts <= mvcc_ages.safe) return 1;
     if (!valid && (!server.active_replica || !server.multi_master || (!merged && (server.loading || server.mm_merging)))) return 0;
     mmSnapBefore(MM_SNAP_ELEMS, mk);
@@ -20057,6 +20391,7 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break, in
     }
     decrRefCount(keyobj);
     if (!valid || o == NULL) return 0;
+    if (e == NULL) e = mvccElemsWrite(mk);
     e->ages->dirty = MVCC_AGES_ALL;
     mvccMarkComposed(mk);
     mvccGcMarkForReplicas(mk);
@@ -20166,7 +20501,7 @@ static void mvccAgesMarkLate(sds mk, mvccKeyElems *e) {
  * (mmAwayGcHolds()), or for its log of partial writes (mmOpsHoldsElems(), the bytes of a large key are an estimate), or
  * because its slot is importing. The source of the import removes its old state and sends the change, and later items with
  * only the changed elements (ELEMS) need the state that the source sent. */
-static int mvccGcHoldsElems(sds mk, mvccKeyElems *e) {
+static int mvccGcHoldsElems(sds mk, const mvccKeyElems *e) {
     if (server.cluster_enabled && clusterIsAnySlotImporting() && clusterIsSlotImporting(mvccComposedKeySlot(mk))) return 1;
     if (mmAwayGcHolds(mk)) return 1;
     if (mmOpsKeyCount() == 0) return 0;
@@ -20195,19 +20530,46 @@ static int mvccGcLasts(sds mk, mvccKeyElems *e, robj *o) {
     return mvccStreamLastPrune(e, cutoff, NULL, 1) || changed;
 }
 
+/* The element GC of the packed entry of de: as mvccGcKeyElemsScan(), which has nothing to do for a slim entry that keeps
+ * its record. Return 0 if the entry must become a full one for it. */
+static int mvccGcPackedScan(mvccGcScan *gc, dictEntry *de) {
+    mvccElemsView view;
+    const mvccKeyElems *e = mvccElemsReadEntry(de, &view);
+    sds mk = dictGetKey(de);
+    if (mvccGcHoldsElems(mk, e)) return 1;
+    int out = mvccAgesOut(e), passed = e->key.ts < gc->cutoff;
+    if (!out) {
+        int dbid;
+        robj *keyobj, *o = mmAwayValue(mk, &dbid, &keyobj);
+        decrRefCount(keyobj);
+        if (mvccIsCollection(o)) return 1;
+    }
+    if (!mvccComposedKeyExists(mk)) {
+        mvccKeyClockEntry *kc = mvccKcClock(server.mvcc_key_clock, mk);
+        int keeps = mvccGcKeepsTtlRegister(mk, gc->cutoff);
+        if ((passed || gc->cutoff > mvcc_ages.safe) && kc && kc->clock == e->key.ts && (mvccGcHoldsTomb(mk, kc->clock) || (passed && !keeps))) return 1;
+        if (keeps) return 0;
+    }
+    if (!passed) return 0;
+    if (out && mvccAgesOver(0)) mvcc_ages.refused++;
+    listAddNodeTail(gc->victims, sdsdup(mk));
+    return 1;
+}
+
 /* The element GC of one entry. The entry of a missing key goes after its tombstone (mvccGcKeyClockScan()), not before: a
  * tombstone without an entry is a delete of the full key, and the last remove of an element is not. */
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     dictEntry *de = entry;
     mvccGcScan *gc = privdata;
-    mvccKeyElems *e = mvccElemsWriteEntry(de);
     sds mvcc_key = dictGetKey(de);
-    if (mmSnapHolds(mvcc_key)) return;
+    if (mmSnapHolds(mvcc_key) || (mvccPackedOf(dictGetVal(de)) && mvccGcPackedScan(gc, de))) return;
+    mvccKeyElems *e = mvccElemsWriteEntry(de);
     if (mvccGcHoldsElems(mvcc_key, e)) {
         if (e->ages) mvccAgesMarkLate(mvcc_key, e);
         return;
     }
     int passed = e->key.ts < gc->cutoff;
+    if (!passed) mvccKeyElemsUnslim(e);
     if ((passed || gc->cutoff > mvcc_ages.safe) && !mvccComposedKeyExists(mvcc_key)) {
         mvccKeyClockEntry *kc = mvccKcClock(server.mvcc_key_clock, mvcc_key);
         if (kc && kc->clock == e->key.ts && (mvccGcHoldsTomb(mvcc_key, kc->clock) || (passed && !mvccGcKeepsTtlRegister(mvcc_key, gc->cutoff)))) return;
@@ -20218,7 +20580,10 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         return;
     }
     if (e->ages) mvccAgesMarkLate(mvcc_key, e);
-    if (e->slim && o && mvccAgesValid(e)) return;
+    if (e->slim && o && mvccAgesValid(e)) {
+        mvccElemsPack(de);
+        return;
+    }
     if (dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0) > MVCC_GC_ELEMS_KEY_STEP) {
         mvccGcBigKey *bk = zcalloc(sizeof(*bk));
         bk->mk = sdsdup(mvcc_key);
@@ -20272,6 +20637,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     } else if (e->slim) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
+        mvccElemsPack(de);
     }
 }
 
@@ -20354,7 +20720,7 @@ static void mvccKeyElemsDelete(sds mk, int lazy) {
     dictEntry *de = mvccElemsFind(mk);
     if (de == NULL) return;
     mmSnapBefore(MM_SNAP_ELEMS, mk);
-    if (lazy) mvccKeyElemsEmpty(mvccElemsWriteEntry(de), 1, 1, 0);
+    mvccElemsEmptyEntry(de, lazy);
     mvccElemsRemove(mk);
 }
 
@@ -20444,7 +20810,9 @@ static int mvccGcElemsBigStep(long long deadline) {
     while (mvcc_gc.elems_big && listLength(mvcc_gc.elems_big)) {
         listNode *ln = listFirst(mvcc_gc.elems_big);
         mvccGcBigKey *bk = listNodeValue(ln);
-        mvccKeyElems *e = mvccElemsWrite(bk->mk);
+        mvccElemsView view;
+        const mvccKeyElems *have = mvccElemsRead(bk->mk, &view);
+        mvccKeyElems *e = have && !view.packed ? mvccElemsWrite(bk->mk) : NULL;
         if (e != bk->e) {
             if (e) {
                 bk->e = e;
@@ -20699,6 +21067,7 @@ static void mvccEvictedTrim(int steps, long long deadline) {
 void replicationMVCCGcCron(void) {
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
+    mvccElemsPackAgain(ustime() + budget);
     if (server.mm_ops_pending) return;
     int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
     if (!paused) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
@@ -20726,6 +21095,7 @@ void replicationMVCCGcCron(void) {
     if (list_gc) mvccListGcFeedReplicas(mvcc_gc.cutoff, "LISTGC");
     uint64_t ops_cutoff = mvccOpsCutoff();
     mmLatencyRun("mm-gc-ops", ops_gc = mmOpsGc(ops_cutoff, mvcc_gc.cutoff, ustime() + budget));
+    mvccElemsPackAgain(ustime() + budget);
     if (ops_gc) mvccListGcFeedReplicas(ops_cutoff, "OPSGC");
     mmLatencyRun("mm-gc-feed", mvccGcFeedReplicas(); replicationMMSlotExportFeed());
 }
@@ -20839,7 +21209,7 @@ int replicationMVCCTombstoneCheck(char **err) {
     mvccElemsIterStart(&it);
     while ((e = mvccElemsNext(&it, &mk)) != NULL) {
         if (!e->slim) found[3] += e->charge;
-        ages[1] += (e->slim ? (long long)e->charge : 0) + (e->ages ? mvccAgesBytes(e->ages) : 0);
+        ages[1] += (e->slim ? (long long)e->charge : 0) + (e->ages && !it.view.packed ? mvccAgesBytes(e->ages) : 0);
         ages[0] += e->ages != NULL;
         dictIterator *ei = dictGetIterator(e->elems);
         while ((ee = dictNext(ei)) != NULL) {
@@ -21714,7 +22084,7 @@ static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge) 
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     int valid = e->key.ts == mvccGetKeyClock((int)dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj, &(mvccTieBuf){{0}}));
     if (valid && merge && server.cluster_enabled) valid = mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key));
-    if (valid && merge) valid = mvccGetKeyElems((int)dbid, keyobj, 0) == NULL;
+    if (valid && merge) valid = !mvccHasKeyElems((int)dbid, keyobj);
     decrRefCount(keyobj);
     return valid;
 }
@@ -21737,11 +22107,12 @@ static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge) {
     dictEntry *existing = mvccElemsFind(mvcc_key);
     if (existing) {
         mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
-        if (merge && server.lazyfree_lazy_server_del) mvccKeyElemsEmpty(mvccElemsWriteEntry(existing), 1, 1, 0);
-        mvccElemsReplace(existing, e);
+        mvccElemsReplace(existing, e, merge && server.lazyfree_lazy_server_del);
+        mvccElemsPack(existing);
         sdsfree(mvcc_key);
     } else {
         mvccKeyElemsAdd(mvcc_key, e);
+        mvccElemsPackKey(mvcc_key);
     }
 }
 
@@ -21976,8 +22347,9 @@ static int mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts
     size_t tblen = tie_break ? strlen(tie_break) : 0;
     if (tie_break && tblen == 0) tblen = 1;
     mvccElemsView view;
-    mvccKeyElems *w = sent_to >= 0 ? mvccElemsWrite(mvcc_key) : NULL;
-    const mvccKeyElems *e = w ? w : mvccElemsRead(mvcc_key, &view);
+    dictEntry *de = mvccElemsFind(mvcc_key);
+    mvccKeyElems *w = de && sent_to >= 0 ? mvccElemsSend(de, &view) : NULL;
+    const mvccKeyElems *e = w || de == NULL ? w : mvccElemsReadEntry(de, &view);
     mvccElemsSent *sent = w ? &w->sent[sent_to] : NULL;
     unsigned long long gens[3] = {1, mvcc_export_gen, mvcc_feed_gen}, gen = sent ? gens[sent_to] : 0;
     sds removed = NULL, entry;
@@ -22000,6 +22372,7 @@ static int mvccStateRecordAddState(mvccStateRecord *r, sds mvcc_key, uint64_t ts
     if (!sent) return 0;
     mvccElemsSentReset(sent);
     if (dictSize(e->elems) > MVCC_AOF_ELEMS_MIN) sent->known = gen;
+    mvccElemsSendEnd(de, &view);
     return removed != NULL;
 }
 
@@ -22077,8 +22450,7 @@ static void mvccGcElemsKeysAgain(void) {
     dictIterator *di = dictGetIterator(mvcc_gc_elems_keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
-        mvccKeyElems *e = mvccElemsWrite(dictGetKey(de));
-        if (e && e->ages) e->ages->dirty |= MVCC_AGES_FEED;
+        mvccElemsFeedAgain(dictGetKey(de));
         mvccGcMarkForReplicas(dictGetKey(de));
     }
     dictReleaseIterator(di);
@@ -22813,7 +23185,10 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
     }
     mvccDropKeyElems((int)dbid, keyobj, server.lazyfree_lazy_server_del);
     if (!partial) mvccPartialSet(mvcc_key, 0);
-    if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
+    if (e) {
+        mvccKeyElemsAdd(sdsdup(mvcc_key), e);
+        mvccElemsPackKey(mvcc_key);
+    }
     decrRefCount(keyobj);
     mmListResolveKey(mvcc_key, sdslen(mvcc_key));
     return C_OK;
@@ -23173,8 +23548,9 @@ static size_t mmMergedKeySize(sds mvcc_key) {
     robj *key = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
     size_t size = o ? objectComputeSize(key, o, 5, dbid) : 0;
-    dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
-    if (ee) size += ((mvccKeyElems *)dictGetVal(ee))->charge;
+    mvccElemsView view;
+    const mvccKeyElems *e = mvccElemsRead(mvcc_key, &view);
+    if (e) size += e->charge;
     decrRefCount(key);
     return size;
 }
@@ -25484,8 +25860,9 @@ static mvccKeyElems *mvccMergeEntryStart(mvccMergeEntry *m, int dbid, robj *keyo
  * merge made and did not change goes again, so this node has the same state as its plain replicas. */
 static void mvccMergeEntryEnd(mvccMergeEntry *m) {
     if (m->mk == NULL) return;
-    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, m->mk) : NULL;
-    sds after = de ? mvccEncodeKeyElems(m->mk, dictGetVal(de)) : NULL;
+    mvccElemsView view;
+    const mvccKeyElems *e = mvccElemsRead(m->mk, &view);
+    sds after = e ? mvccEncodeKeyElems(m->mk, e) : NULL;
     int notes = mm_merged_notes;
     if (after == NULL || m->before == NULL || sdscmp(after, m->before)) {
         mmMergedNote(m->mk);
@@ -25557,7 +25934,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     int valid = pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb);
     uint64_t base_ts = peer_ts == 0 && !valid && peer ? peer_flush : peer_ts;
     if (!valid && !(pe && pe->key.ts == base_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb))) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
-    int local_deleted = local == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL;
+    int local_deleted = local == NULL && !mvccHasKeyElems(dbid, keyobj);
     mvccKeyElems *le = mvccMergeEntryStart(&entry, dbid, keyobj);
     uint64_t local_flush = mvccKeyFlushClock(dbid, keyobj), peer_deleted = peer == NULL && synthetic ? base_ts : 0;
     if (local_deleted && le->reset.ts > local_flush) local_flush = le->reset.ts;
@@ -25831,9 +26208,9 @@ static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long
         int merge = mmListHasState(mk, sdslen(mk)) || mvccFindPeerList(rsi, mk) != NULL;
         sdsfree(mk);
         if (!merge) return 0;
-    } else if (local == NULL && mvccGetKeyElems(db->id, &keyobj, 0) == NULL && mvccPartialLocal(db->id, &keyobj)) {
+    } else if (local == NULL && !mvccHasKeyElems(db->id, &keyobj) && mvccPartialLocal(db->id, &keyobj)) {
         return 0;
-    } else if (!mvccIsCollection(val) || (local ? local->type != val->type : mvccGetKeyElems(db->id, &keyobj, 0) == NULL && !mm_away_split && !mvccMergeLocalTombstoneNewer(db->id, &keyobj, rsi))) {
+    } else if (!mvccIsCollection(val) || (local ? local->type != val->type : !mvccHasKeyElems(db->id, &keyobj) && !mm_away_split && !mvccMergeLocalTombstoneNewer(db->id, &keyobj, rsi))) {
         return 0;
     }
     if (mvcc_merge_pending == NULL) mvcc_merge_pending = listCreate();
@@ -26937,7 +27314,7 @@ static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk, uint64_t ts
         return dbFind(db, objectGetVal(keyobj)) == NULL && (mm_merge_touched == NULL || dictFind(mm_merge_touched, mk) == NULL);
     uint64_t flush = mvccKeyFlushClock(db->id, keyobj);
     return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetOwnKeyClock(db->id, keyobj) == 0 && (flush == 0 || flush < ts) &&
-           mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL && mvccPartialGet(mk) == 0 &&
+           mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && !mvccHasKeyElems(db->id, keyobj) && mvccPartialGet(mk) == 0 &&
            !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
 }
 
@@ -27111,6 +27488,7 @@ static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
             sdsfree(mk);
         }
         mvccMergeOne(p->dbid, p->key, p->val, p->expire, rsi);
+        mvccElemsPackAgain(0);
         decrRefCount(p->key);
         decrRefCount(p->val);
         zfree(p);
@@ -27146,7 +27524,7 @@ static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveI
         return 1;
     }
     if (!mvccIsCollection(local) && !mvccMergeSeenTombstones(dbid, keyobj, rsi, mvcc_key, local)) return 0;
-    if (mvccFindPeerKeyElems(rsi, mvcc_key) == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
+    if (mvccFindPeerKeyElems(rsi, mvcc_key) == NULL && !mvccHasKeyElems(dbid, keyobj)) return 0;
     mvccMergeOne(dbid, keyobj, NULL, -1, rsi);
     return 1;
 }
@@ -27337,7 +27715,7 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
  * (mvccKeyIsFresh(), mvccApplyOldStringDelete()). */
 static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key) {
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
-    if (local == NULL || local->type == OBJ_LIST || mvccIsCollection(local) || mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
+    if (local == NULL || local->type == OBJ_LIST || mvccIsCollection(local) || !mvccHasKeyElems(dbid, keyobj)) return 0;
     mvccClock pv, pm, lv, lm;
     mvccTieBuf peer_buf, local_buf;
     long long pexp, lexp, reg;
@@ -42416,14 +42794,14 @@ void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj) {
     if (server.loading || dbid < 0) return;
     int multi = server.active_replica && server.multi_master;
     if (server.primary_host && (!multi || mmClusterProto()) ? server.rreplay_exec_depth == 0 : !multi) return;
-    if (mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
+    if (!mvccHasKeyElems(dbid, keyobj)) mvccGetKeyElems(dbid, keyobj, 1);
 }
 
 /* In a merge: the undo of the log of a key with the TTL when removed the key (mmoMergeTake()). If the GC removed its
  * element entry, only the value had the TTL: make the entry again, so the run that makes the key gives it the TTL
  * (replicationMMTtlWriteBefore()). A collection has it already (replicationMVCCKeyGoesWithTtl()). */
 void replicationMMUndoneKeyTtl(int dbid, robj *keyobj, long long when) {
-    if (mvccGetKeyElems(dbid, keyobj, 0) != NULL || mvccGetKeyClock(dbid, keyobj) == 0) return;
+    if (mvccHasKeyElems(dbid, keyobj) || mvccGetKeyClock(dbid, keyobj) == 0) return;
     mvccGetKeyElems(dbid, keyobj, 1)->expire = when;
 }
 
