@@ -3469,8 +3469,9 @@ mma_mesh 3 {mm-divergence-repair no} {
         $C config set multi-master-ops-keep-memory 64mb
     }
 
-    # C leaves again and starts with another origin ID: A does not know if it had the writes of this origin.
-    test "MM away: an old partial write of an origin that the other node does not know does not apply, and the counter tells it" {
+    # C leaves again and starts with another origin ID. A does not know this origin, and all data of A is in its lists, so A
+    # never had the write.
+    test "MM away: an old partial write of an origin that the other node does not know applies one time" {
         mma_late_leave $nodes $net 0
         after 1100
         $C config set save "3600 1"
@@ -3485,6 +3486,7 @@ mma_mesh 3 {mm-divergence-repair no} {
         # B got the frames of C from A, so B still has the old ID as a member: FORGET removes it.
         wait_for_condition 200 100 {![catch {$B multimaster forget $old} err] || [string match *Unknown* $err]} else {fail $err}
         set cnt [$A get cnt]
+        set unknown [status $C mm_ops_late_unknown]
         $C incrby cnt 1000
         after 10
         $A set last 3
@@ -3495,9 +3497,151 @@ mma_mesh 3 {mm-divergence-repair no} {
         $A replicaof add {*}[mm_net_addr $net 2]
         $C replicaof add {*}[mm_net_addr $net 0]
         wait_for_condition 300 100 {[mma_equal [list $A $C]] && [$C get last] eq 4} else {fail "[$A get cnt] [$C get cnt]"}
-        assert_equal $cnt [$C get cnt]
-        assert_equal 1 [status $C mm_ops_late_unknown]
+        assert_equal [incr cnt 1000] [$C get cnt]
+        assert_equal $unknown [status $C mm_ops_late_unknown]
     }
+}
+
+# B never gets a write of C that A has. Then C stops, and A and B forget it. The GC floor of B passes the write, and B gets it in
+# the merge with A. The write that B had before counts one time, also when C comes back with its log.
+mma_mesh 3 {mm-divergence-repair no} {
+    test "MM away: a partial write of a forgotten node that only one node has applies on the other node, one time" {
+        lassign $nodes A B C
+        $A set cnt 10
+        $A set str x
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        $C incrby cnt 5
+        $C append str y
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$B get cnt] == 15} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        $A config set multi-master-no-forward yes
+        mm_net_cut $net {1} {2} reject
+        wait_for_condition 100 100 {[mm_net_links $net 0 2] > 0 && [mm_net_links $net 2 0] > 0 && [mm_net_links $net 1 2] == 0} else {fail "the links are not as in the test"}
+        $C incrby cnt 100
+        $C append str z
+        set late [clock microseconds]
+        wait_for_condition 100 100 {[$A get cnt] == 115 && [$A get str] eq {xyz}} else {fail "A did not get the write"}
+        assert_equal {15 xy} [$B mget cnt str]
+        set id [status $C mm_origin_id]
+        $C config set save "3600 1"
+        $C config rewrite
+        $C save
+        exec kill -9 [srv 0 pid]
+        foreach n [list $A $B] {$n replicaof remove {*}[mm_net_addr $net 2]}
+        foreach n [list $A $B] {
+            wait_for_condition 200 100 {![catch {$n multimaster forget $id} err] || [string match *Unknown* $err]} else {fail $err}
+        }
+        wait_for_condition 300 100 {[status $B mm_ops_gc_floor] > $late && [status $A mm_ops_entries] == 0} else {fail "the GC did not pass the write"}
+        assert_equal {15 xy} [$B mget cnt str]
+        $B replicaof remove {*}[mm_net_addr $net 0]
+        $B replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 300 100 {[$B mget cnt str] eq {115 xyz} && [mma_equal [list $A $B]]} else {fail "A has [$A mget cnt str], B has [$B mget cnt str]"}
+        mm_net_heal $net
+        restart_server 0 true false
+        set C [srv 0 client]
+        set nodes [list $A $B $C]
+        assert_equal {115 xyz} [$C mget cnt str]
+        foreach i {0 1} {
+            [lindex $nodes $i] replicaof add {*}[mm_net_addr $net 2]
+            $C replicaof add {*}[mm_net_addr $net $i]
+        }
+        wait_for_condition 300 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes]} else {fail "no convergence after the return"}
+        after 2000
+        foreach n $nodes {assert_equal {115 xyz} [$n mget cnt str]}
+    }
+}
+
+# A new node C has writes that A and B do not know, and their GC floor is above these writes. C joins: it adds A and B first and writes
+# again, so A and B get a newer write of C before they merge from C. The old writes of C then apply on A and B, one time, also if A
+# restarts between the newer write and the merge. C makes the newer writes in one transaction: they must not apply again.
+mma_mesh 2 {mm-divergence-repair no} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+    test "MM away: the writes of a new node from before its join apply, if the other nodes got a newer write of it before the merge" {
+        lassign $nodes A B
+        set C [srv 0 client]
+        $A set cnt 10
+        $A set str x
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence at the start"}
+        mma_wait_covered $nodes
+        $C incrby cnt 5
+        $C append str2 y
+        set late [clock microseconds]
+        after 10
+        $A set last 1
+        foreach n $nodes {
+            wait_for_condition 300 100 {[status $n mm_ops_gc_floor] > $late} else {fail "the GC did not pass the writes"}
+        }
+        foreach i {0 1} {$C replicaof add {*}[mm_net_addr $net $i]}
+        wait_for_condition 100 100 {[status $C active_upstream_runtime_links] == 2} else {fail "C has no links"}
+        $C multi
+        $C incrby cnt 100
+        $C append str2 z
+        $C exec
+        foreach n $nodes {
+            wait_for_condition 100 100 {[$n mget cnt str2] eq {110 z}} else {fail "no newer write of C: [$n mget cnt str2]"}
+        }
+        $A config set save "3600 1"
+        $A config rewrite
+        restart_server -2 true false
+        set A [srv -2 client]
+        assert_equal {110 z} [$A mget cnt str2]
+        foreach n [list $A $B] {$n replicaof add [srv 0 host] [srv 0 port]}
+        set nodes [list $A $B $C]
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$C get last] == 1 && [$A get cnt] == 115} else {
+            fail "no convergence: [lmap n $nodes {$n mget cnt str2}]"
+        }
+        after 2000
+        foreach n $nodes {assert_equal {115 yz} [$n mget cnt str2]}
+    }
+}
+}
+
+# D starts from a copy of the RDB of X with its own origin ID: its data has a write of X that no list of D shows. E gets the data of D in
+# a merge. D and E forget X, so that their GC floor passes the writes of X. The write from before the copy must not apply again, and the write from
+# after the copy must apply.
+set overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list overrides [concat $overrides {multi-master-origin-id abcdefabcdefabcdefabcdefabcdefabcdefabcd}]] {
+start_server [list overrides $overrides] {
+    test "MM away: a write that came with a copy of the RDB of its node does not apply again, also on a node that merged the copy" {
+        set X [srv -2 client]
+        set E [srv 0 client]
+        $X set cnt 10
+        $X set str x
+        $X incrby cnt 5
+        $X append str y
+        $X save
+        file copy -force [file join [lindex [$X config get dir] 1] dump.rdb] [file join [lindex [[srv -1 client] config get dir] 1] dump.rdb]
+        restart_server -1 true false 1 nosave
+        set D [srv -1 client]
+        assert_equal {15 xy} [$D mget cnt str]
+        $E set own 1
+        $E replicaof add [srv -1 host] [srv -1 port]
+        $D replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[$E mget cnt str] eq {15 xy} && [$D get own] == 1 && [mma_equal [list $D $E]]} else {fail "D and E are not equal"}
+        set id [status $X mm_origin_id]
+        foreach n [list $D $E] {
+            wait_for_condition 200 100 {![catch {$n multimaster forget $id} err] || [string match *Unknown* $err]} else {fail $err}
+        }
+        $X incrby cnt 100
+        set late [clock microseconds]
+        after 10
+        $D set last 1
+        foreach n [list $D $E] {
+            wait_for_condition 300 100 {[status $n mm_ops_gc_floor] > $late} else {fail "the GC did not pass the writes"}
+        }
+        $X replicaof add [srv 0 host] [srv 0 port]
+        $E replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 300 100 {[$X get last] == 1 && [mma_equal [list $X $D $E]]} else {fail "X has [$X mget cnt str], D has [$D mget cnt str], E has [$E mget cnt str]"}
+        assert_equal {115 xy} [$X mget cnt str]
+        $X replicaof add [srv -1 host] [srv -1 port]
+        $D replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 300 100 {[lsort -unique [lmap n [list $X $D $E] {status $n mm_mesh_closed}]] eq 1} else {fail "the mesh did not close"}
+        after 2000
+        foreach n [list $X $D $E] {assert_equal {115 xy} [$n mget cnt str]}
+    }
+}
+}
 }
 
 # C leaves the mesh and makes a partial write of an element, then A deletes the key and writes it again. The GC of A passes the

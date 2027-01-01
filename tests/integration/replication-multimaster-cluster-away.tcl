@@ -1025,3 +1025,35 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         }
     }
 }
+
+# R2 is a new cluster with writes that R0 and R1 do not know, and the GC floor of R0 and R1 is above these writes. R2 adds its peers first and
+# writes again, so R0 and R1 get a newer write of R2 before they merge from it. Each write of R2 then applies one time.
+mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: the writes of a new cluster from before its join apply, if the peers got a newer write of it before the merge" {
+        set ports [lmap i {0 1 2} {srv -$i port}]
+        foreach i {0 1 2} {R $i CONFIG SET repl-ping-replica-period 1}
+        R 0 INCRBY "{x}cnt" 10
+        wait_for_condition 100 100 {[R 1 GET "{x}cnt"] == 10} else {fail "R1 did not get the write"}
+        R 2 INCRBY "{x}cnt" 5
+        R 2 INCRBY "{x}own" 7
+        set late [clock microseconds]
+        after 10
+        R 0 SET "{x}last" 1
+        foreach i {0 1} {
+            wait_for_condition 300 100 {[s -$i mm_ops_gc_floor] > $late} else {fail "the GC of R$i did not pass the writes"}
+        }
+        R 2 CONFIG SET multi-master-peers "127.0.0.1:[lindex $ports 0] 127.0.0.1:[lindex $ports 1]"
+        wait_for_condition 100 100 {[s -2 active_upstream_runtime_links] == 2} else {fail "R2 has no links"}
+        R 2 INCRBY "{x}cnt" 100
+        foreach i {0 1} {
+            wait_for_condition 100 100 {[R $i GET "{x}cnt"] == 110} else {fail "R$i did not get the newer write"}
+        }
+        R 0 CONFIG SET multi-master-peers "127.0.0.1:[lindex $ports 1] 127.0.0.1:[lindex $ports 2]"
+        R 1 CONFIG SET multi-master-peers "127.0.0.1:[lindex $ports 0] 127.0.0.1:[lindex $ports 2]"
+        wait_for_condition 300 100 {[lsort -unique [lmap i {0 1 2} {R $i MGET "{x}cnt" "{x}own" "{x}last"}]] eq {{115 7 1}}} else {
+            fail "no convergence: [lmap i {0 1 2} {R $i MGET "{x}cnt" "{x}own" "{x}last"}]"
+        }
+        after 2000
+        foreach i {0 1 2} {assert_equal {115 7} [R $i MGET "{x}cnt" "{x}own"]}
+    }
+}
