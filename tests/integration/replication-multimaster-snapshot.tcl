@@ -617,6 +617,47 @@ start_server [list overrides $mmf_overrides] {
         assert_equal ok [s rdb_last_bgsave_status]
         assert_equal v [r get k]
     }
+
+    test {MM snapshot: a save that started with multi-master off has the state and the data of its start after multi-master goes on} {
+        r flushall
+        for {set i 0} {$i < 100} {incr i} {
+            r incrby on:cnt:$i 10
+            r append on:app:$i a
+            r rpush on:list:$i a b
+            r set on:str:$i old
+        }
+        set late [clock microseconds]
+        after 2
+        for {set i 0} {$i < 100} {incr i} {
+            r incrby on:cnt:$i 10
+            r append on:app:$i c
+        }
+        r config set multi-master no
+        set fork [file join [lindex [r config get dir] 1] fork-on.rdb]
+        mmf_fork_save $fork
+        r config set rdb-key-save-delay 5000
+        r bgsave
+        assert_equal forkless [s rdb_current_bgsave_type]
+        r config set multi-master yes
+        set peer [valkey_client]
+        $peer select 9
+        $peer replconf capa rreplay-peer
+        set origin [string repeat 6 40]
+        set rid 0
+        for {set i 99} {$i >= 0} {incr i -7} {
+            mm_peer_rreplay $peer $origin 9 [incr rid] $late MMOP on:cnt:$i $late $origin INCRBY 5
+            mm_peer_rreplay $peer $origin 9 [incr rid] $late MMOP on:app:$i $late $origin APPEND b
+            mm_peer_rreplay $peer $origin 9 [incr rid] [clock microseconds] set on:str:$i new
+            r rpush on:list:$i c
+        }
+        $peer close
+        assert_equal {25 abc new {a b c}} [list [r get on:cnt:99] [r get on:app:99] [r get on:str:99] [r lrange on:list:99 0 -1]]
+        assert_equal 1 [s rdb_bgsave_in_progress]
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal {ok forkless} [list [s rdb_last_bgsave_status] [s rdb_last_bgsave_type]]
+        mmf_compare $fork [mmf_path]
+    }
 }
 }
 

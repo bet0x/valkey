@@ -52603,7 +52603,8 @@ static void mmKeptCloseOld(void) {
 }
 
 /* Set server.mm_kept after a change of the config, of the role, of the rules of the primary, or after a load. own 0: an item
- * of the primary or of the AOF changes the rules (mmOpsKeptResume()). */
+ * of the primary or of the AOF changes the rules (mmOpsKeptResume()). A forkless save that runs stops when the states are no
+ * longer maintained: it gets the changes of the keys only with the multi-master rules. */
 static void mmKeptUpdate(int own) {
     int maintained = mmStatesMaintained();
     if (!maintained && !server.mm_kept) {
@@ -52611,6 +52612,7 @@ static void mmKeptUpdate(int own) {
             replicationMMKeyClockCount(server.mvcc_key_clock) == 0)
             return;
         server.mm_kept = 1;
+        mmSnapCancel("multi-master goes off");
         mmListKeptBegin();
         mmOpsKeptBegin();
         server.mm_ops_tracking = 0;
