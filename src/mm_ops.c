@@ -1145,8 +1145,10 @@ static int mmoBarIdx(int which) {
  * real one, and mmoBarrier() finds it again when it is read. So a removal of many entries is O(1) for each entry. */
 static void mmoBarrierSet(mmoKey *k, int which, const mmoEntry *en) {
     int i = mmoBarIdx(which);
-    sdsfree(k->bar_tb[i]);
-    k->bar_tb[i] = en ? sdsdup(en->tb) : NULL;
+    if (en == NULL || k->bar_tb[i] == NULL || sdscmp(k->bar_tb[i], en->tb)) {
+        sdsfree(k->bar_tb[i]);
+        k->bar_tb[i] = en ? sdsdup(en->tb) : NULL;
+    }
     k->bar_ts[i] = en ? en->ts : 0;
 }
 
@@ -1701,8 +1703,13 @@ static mmoEntry *mmoEntryNew(uint64_t ts, sds tb, int kind, sds elem, robj **in,
     return en;
 }
 
+/* The tie-break "<origin ID>:0" of an own partial write. Each one needs it, so it is made with one allocation. */
 static sds mmoOwnTieBreak(void) {
-    return sdscatfmt(sdsempty(), "%s:0", server.mm_origin_id);
+    size_t len = strlen(server.mm_origin_id);
+    sds tb = sdsnewlen(NULL, len + 2);
+    memcpy(tb, server.mm_origin_id, len);
+    memcpy(tb + len, ":0", 2);
+    return tb;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
