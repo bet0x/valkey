@@ -1757,12 +1757,16 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         mm_net_cut $net {1} {2} reject
         $C debug mm-repair-request-off 1
         set switch "replica [join [mm_net_addr $net 0] :] after its primary switch"
-        set switches [count_log_message 0 $switch]
+        set lines [count_log_lines 0]
         $A debug mm-heartbeat-off 0
         mm_net_control [lindex $net 0] "heal [dict get [lindex $net 2] src]"
         mm_net_control [lindex $net 2] "heal [dict get [lindex $net 0] src]"
         wait_for_condition 300 100 {[$A get hs] == 105 && [$A hget hh f] == 105} else {fail "A did not get the value of C"}
-        assert_equal $switches [count_log_message 0 $switch]
+        # The merge gives A the value, and A can continue the stream directly after it.
+        set log [exec tail -n +[expr {$lines + 1}] [srv 0 stdout]]
+        set merged [string first "Upstream [join [mm_net_addr $net 0] :] merged an RDB of this node" $log]
+        set switched [string first $switch $log]
+        assert {$switched == -1 || ($merged != -1 && $merged < $switched)}
         $C debug mm-repair-request-off 0
         assert_no_match "*[status $A mm_origin_id]*" [$A debug mm-gc-mark hs]
         assert_no_match "*[status $A mm_origin_id]*" [$A debug mm-gc-mark hh]
