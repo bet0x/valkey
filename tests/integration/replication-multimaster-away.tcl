@@ -4532,3 +4532,68 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         foreach n [list $A $B $C] {$n debug mm-tombstone-check}
     }
 }
+
+# Ask the node at level for a full sync with merge, as a replica with the data covers cover and the process tags tags does, and
+# return the socket.
+proc mma_raw_sync {level cover tags} {
+    set s [socket [srv $level host] [srv $level port]]
+    fconfigure $s -translation binary -buffering none
+    puts -nonewline $s "REPLCONF capa eof capa psync2\r\n"
+    assert_equal {+OK} [string trim [gets $s]]
+    puts -nonewline $s "PSYNC ? -1 MM-COVER $cover MM-DATA-TAGS $tags\r\n"
+    return $s
+}
+
+# Return the RDB that the node sends to a socket of mma_raw_sync.
+proc mma_raw_rdb {s} {
+    fconfigure $s -blocking 0
+    set data {}
+    wait_for_condition 200 50 {
+        [append data [read $s]] ne {} && [regexp {\$EOF:([0-9a-f]{40})\r\n(.*)$} $data -> mark rdb] && [string first $mark $rdb] >= 0
+    } else {
+        fail "no RDB: [string range $data 0 200]"
+    }
+    close $s
+    return $rdb
+}
+
+# Two replicas share one RDB of B, and only one of them can lack own writes of A in a range (the entry b of its process tags). The
+# RDB has the write in the range and leaves out the other ones, if this replica asks first and also if it asks last. C stops before the
+# writes, so that the GC of B keeps their clocks: without them the RDB has all keys.
+mma_mesh 3 {mm-divergence-repair no rdbcompression no} {
+    test "MM away: an RDB for two replicas has the writes that only one of them can lack" {
+        lassign $nodes A B C
+        mma_wait_covered $nodes
+        pause_process [s [lindex $levels 2] process_id]
+        foreach {key name} {old base lost floor new end} {
+            $A set range:$key value-$key
+            set now [clock microseconds]
+            wait_for_condition 100 100 {[$B exists range:$key] && [mma_count_covered $B $now] >= 1} else {fail "B does not have range:$key"}
+            set $name [status $A mm_frame_clock]
+        }
+        assert {$base < $floor && $floor < $end}
+        $B save
+        set fd [open [file join [lindex [$B config get dir] 1] [lindex [$B config get dbfilename] 1]] rb]
+        set rdb [read $fd]
+        close $fd
+        assert {[regexp {\|((?:,?[0-9a-f]{40}:[0-9]+)+),\+T,((?:,?[0-9a-f]{40}:[0-9]+:[0-9]+:[0-9]+)+)} $rdb -> cover tags]}
+        $B config set repl-diskless-sync-delay 2
+        foreach order {{1 0} {0 1}} {
+            set rdbs [status $B mm_merge_filter_rdbs]
+            set shared [status $B mm_merge_filter_shared]
+            set socks {}
+            foreach range $order {
+                set entry [expr {$range ? ",[status $A mm_origin_id]:b$base:$floor" : {}}]
+                lappend socks [mma_raw_sync [lindex $levels 1] $cover $tags$entry]
+                wait_for_condition 100 10 {[regexp -all {state=wait_bgsave} [$B info replication]] == [llength $socks]} else {
+                    fail "the sync does not wait: [$B info replication]"
+                }
+            }
+            foreach s $socks {
+                set rdb [mma_raw_rdb $s]
+                assert_equal {0 1 0} [lmap key {old lost new} {expr {[string first value-$key $rdb] >= 0}}]
+            }
+            assert_equal {1 1} [list [expr {[status $B mm_merge_filter_rdbs] - $rdbs}] [expr {[status $B mm_merge_filter_shared] - $shared}]]
+        }
+    }
+}
