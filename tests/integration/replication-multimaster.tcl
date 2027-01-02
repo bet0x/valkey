@@ -213,7 +213,7 @@ start_server {overrides {save {}}} {
             fail "the keys did not get to the replicas"
         }
         $nodeA config set maxmemory-policy allkeys-random
-        $nodeA config set maxmemory [expr {[s -2 used_memory] - 100000}]
+        $nodeA config set maxmemory [expr {[s -2 used_memory] - [s -2 mem_not_counted_for_evict] - 100000}]
         $nodeA set mm:imp:evict:trigger v
         $nodeA config set maxmemory 0
         assert_morethan 300 [$nodeA dbsize]
