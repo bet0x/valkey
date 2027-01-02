@@ -4510,3 +4510,16 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
         foreach n $nodes {$n debug mm-tombstone-check}
     }
 }
+
+# As before, but C reaches only B. A merged from B before B got the lost write, so A tells B a data cover with all its own writes, and
+# the range that it can lack. The RDB of B for A must have the write.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a write that a node lost in a crash comes back from a peer that got it after the repair of the node" {
+        lassign [mma_lost_write $nodes $net] A B C
+        mma_mark_pad [list $B $C]
+        mma_mark_link $net 1 2 heal
+        wait_for_condition 300 100 {[$B exists lost]} else {fail "B did not get the write from C"}
+        wait_for_condition 300 100 {[$A exists lost] && [mma_equal [list $A $B]]} else {fail "A did not get its lost write from B"}
+        foreach n [list $A $B $C] {$n debug mm-tombstone-check}
+    }
+}

@@ -48474,10 +48474,15 @@ static sds upstreamRuntimeRestartCovers(valkeyUpstreamRuntime *runtime) {
 
 /* The process tags of this node (mmDataTagsCat()) that it sends with PSYNC ... MM-DATA-TAGS <tags>, after MM-SWITCH
  * or MM-COVER: the primary counts the data covers of this node only for the processes of the origins that this node
- * knows (mmPsyncDataTagCap()). An older primary ignores the argument. NULL if there is no tag. */
+ * knows (mmPsyncDataTagCap()). While this node can lack own writes of an earlier process (mmAwayOwnLost()), the entry
+ * "<this node>:b<base>:<floor>" follows: the primary does not leave out a key with a write in that range, also if it got the write
+ * after this node merged from it. An older primary ignores the argument or the entry. NULL if there is no tag. */
 sds replicationMMDataTagsArg(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return NULL;
     sds list = mmDataTagsCat(sdsempty());
+    uint64_t base, floor;
+    if (mmAwayOwnLost(&base, &floor))
+        list = sdscatprintf(list, ",%.*s:b%llu:%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)base, (unsigned long long)floor);
     if (sdslen(list) == 0) {
         sdsfree(list);
         return NULL;
@@ -48486,20 +48491,36 @@ sds replicationMMDataTagsArg(void) {
     return list;
 }
 
+/* Read the entry "<origin>:b<base>:<floor>" of replica c. Return 0 if e is another entry. An entry b that is not valid
+ * counts as no range. */
+static int mmLostRangeParse(client *c, const char *e) {
+    if (strlen(e) < CONFIG_RUN_ID_SIZE + 5 || e[CONFIG_RUN_ID_SIZE] != ':' || e[CONFIG_RUN_ID_SIZE + 1] != 'b') return 0;
+    char *end;
+    uint64_t base = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 2, &end);
+    uint64_t floor = *end == ':' ? mmClockStrtoull(end + 1, &end) : 0;
+    if (*end != '\0' || base >= floor) return 1;
+    c->repl_data->mm_lost_from = base;
+    c->repl_data->mm_lost_to = floor;
+    memcpy(c->repl_data->mm_lost_origin, e, CONFIG_RUN_ID_SIZE);
+    return 1;
+}
+
 /* Set the process tags of replica c (c->repl_data->mm_data_tags) to the list value, or to no tag if value is NULL. An
- * entry that is not valid is left out: the data cover of its origin then counts as 0 when this node has a tag for it. */
+ * entry that is not valid is left out: the data cover of its origin then counts as 0 when this node has a tag for it. The entry b of
+ * the replica (replicationMMDataTagsArg()) goes to mm_lost_from and mm_lost_to. */
 static void mmReplicaDataTagsSet(client *c, sds value) {
     if (c->repl_data->mm_data_tags)
         dictEmpty(c->repl_data->mm_data_tags, NULL);
     else
         c->repl_data->mm_data_tags = dictCreate(&mmDataTagDictType);
+    c->repl_data->mm_lost_from = c->repl_data->mm_lost_to = 0;
     if (value == NULL) return;
     int count = 0;
     sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
     char origin[CONFIG_RUN_ID_SIZE + 1];
     mmDataTag t;
     for (int i = 0; entries && i < count; i++) {
-        if (!mmDataTagParse(entries[i], origin, &t)) continue;
+        if (mmLostRangeParse(c, entries[i]) || !mmDataTagParse(entries[i], origin, &t)) continue;
         mmDataTag *copy = zmalloc(sizeof(*copy));
         *copy = t;
         sds key = sdsnew(origin);
@@ -48750,7 +48771,7 @@ typedef struct mmRdbFilterCover {
     uint64_t cover;
     uint64_t max;
     uint64_t live;
-    uint64_t lost_from; /* Only in a side of a merge: the data can lack the writes lost_from+1..lost_to (mmAwayLoseOwn()). */
+    uint64_t lost_from; /* The data can lack the writes lost_from+1..lost_to (mmAwayLoseOwn(), mmRdbFilterTakeCover()). */
     uint64_t lost_to;   /* 0: there is no such range. */
 } mmRdbFilterCover;
 
@@ -48800,11 +48821,6 @@ static const mmRdbFilterCover *mmRdbFilterCoverFind(const char *origin) {
     for (int i = 0; i < mm_rdb_filter.n; i++)
         if (!strncasecmp(mm_rdb_filter.covers[i].origin, origin, CONFIG_RUN_ID_SIZE)) return &mm_rdb_filter.covers[i];
     return NULL;
-}
-
-static uint64_t mmRdbFilterCoverOf(const char *origin) {
-    const mmRdbFilterCover *c = mmRdbFilterCoverFind(origin);
-    return c ? c->cover : 0;
 }
 
 /* Return 1 if the replica of the filtered RDB can lack the write of the clock (ts, tie_break): the tie-break does not
@@ -49072,10 +49088,13 @@ void replicationMMMergeFilteredNote(sds value) {
 /* Return 0 if a cover of the replica (from PSYNC MM-COVER) is below need, the cover that the filter needs for origin:
  * the GC of this node (or of a node whose data this node merged) removed the clocks of writes older than gc. A write of
  * the origin older than gc that the replica lacks can be in the data of this node without a clock, so the filter could
- * not see it. need is gc, or the highest clock of the origin in the data of this node if that is lower. */
+ * not see it. need is gc, or the highest clock of the origin in the data of this node if that is lower. The own writes that the
+ * replica can lack count as lacked: its cover ends below them. */
 static int mmRdbFilterCoverOk(const char *origin, uint64_t max_clock, uint64_t gc, const char **why_origin, uint64_t why[2]) {
     uint64_t need = max_clock < gc ? max_clock : gc;
-    uint64_t have = mmRdbFilterCoverOf(origin);
+    const mmRdbFilterCover *c = mmRdbFilterCoverFind(origin);
+    uint64_t have = c ? c->cover : 0;
+    if (c && c->lost_to && c->lost_from < have) have = c->lost_from;
     if (have >= need) return 1;
     *why_origin = origin;
     why[0] = have;
@@ -49086,7 +49105,8 @@ static int mmRdbFilterCoverOk(const char *origin, uint64_t max_clock, uint64_t g
 /* The cover of a replica (PSYNC MM-COVER "<origin>:<clock>,...") for the filter of an RDB to a cohort of replicas.
  * first: set the filter covers to it. Else each filter cover becomes the lower of it and the cover of this replica for
  * the same origin (0 if this replica has none): the RDB leaves out only the keys whose writes each replica of the
- * cohort has. Return 0 if the cover is not valid. */
+ * cohort has. A write in the range that a replica can lack of its own writes (mm_lost_from) is not left out. Return 0 if the
+ * cover is not valid. */
 static int mmRdbFilterTakeCover(client *replica, int first) {
     sds cover = replica->repl_data->mm_merge_cover;
     int count = 0, ok = 1;
@@ -49110,7 +49130,13 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
             break;
         }
         memcpy(covers[n].origin, entries[i], CONFIG_RUN_ID_SIZE);
-        covers[n++].cover = mmPsyncDataTagCap(replica, entries[i], v);
+        covers[n].cover = mmPsyncDataTagCap(replica, entries[i], v);
+        if (replica->repl_data->mm_lost_to && covers[n].cover > replica->repl_data->mm_lost_from &&
+            !strncasecmp(replica->repl_data->mm_lost_origin, entries[i], CONFIG_RUN_ID_SIZE)) {
+            covers[n].lost_from = replica->repl_data->mm_lost_from;
+            covers[n].lost_to = replica->repl_data->mm_lost_to;
+        }
+        n++;
     }
     if (entries) sdsfreesplitres(entries, count);
     if (!ok) {
@@ -49125,11 +49151,13 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
     }
     for (int i = 0; i < mm_rdb_filter.n; i++) {
         uint64_t other = 0;
+        mmRdbFilterCover *f = &mm_rdb_filter.covers[i];
         for (int j = 0; j < n; j++) {
-            if (!strncasecmp(covers[j].origin, mm_rdb_filter.covers[i].origin, CONFIG_RUN_ID_SIZE)) {
-                other = covers[j].cover;
-                break;
-            }
+            if (strncasecmp(covers[j].origin, f->origin, CONFIG_RUN_ID_SIZE)) continue;
+            other = covers[j].cover;
+            if (covers[j].lost_to && (f->lost_to == 0 || covers[j].lost_from < f->lost_from)) f->lost_from = covers[j].lost_from;
+            if (covers[j].lost_to > f->lost_to) f->lost_to = covers[j].lost_to;
+            break;
         }
         if (other < mm_rdb_filter.covers[i].cover) mm_rdb_filter.covers[i].cover = other;
     }
@@ -49255,6 +49283,9 @@ static uint64_t replicationMMRdbFilterGcHold(void) {
                 !mmRdbFilterOriginKnown(entries[i]))
                 continue;
             uint64_t v = mmPsyncDataTagCapOf(replica, entries[i], mmClockStrtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL));
+            if (replica->repl_data->mm_lost_to && v > replica->repl_data->mm_lost_from &&
+                !strncasecmp(replica->repl_data->mm_lost_origin, entries[i], CONFIG_RUN_ID_SIZE))
+                v = replica->repl_data->mm_lost_from;
             if (v > 0 && v >= gc && (hold == 0 || v < hold)) hold = v;
         }
         if (entries) sdsfreesplitres(entries, count);

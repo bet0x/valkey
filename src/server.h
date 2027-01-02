@@ -1482,6 +1482,9 @@ typedef struct ClientReplicationData {
     int mm_own_from_set;
     int mm_data_from_fresh;                  /* 1 if the data-from clock of this link counts the frames that this process applied (mm-data-fresh). */
     dict *mm_data_tags;                      /* The process tag of each origin of the sender of this link (REPLCONF mm-data-tags, PSYNC MM-DATA-TAGS). */
+    uint64_t mm_lost_from;                   /* PSYNC MM-DATA-TAGS: the replica can lack its own writes mm_lost_from+1..mm_lost_to (mmAwayOwnLost() there). */
+    uint64_t mm_lost_to;                     /* 0: it lacks none. */
+    char mm_lost_origin[CONFIG_RUN_ID_SIZE]; /* The origin ID of the replica in that entry. */
     uint64_t mm_data_tag_gen;                /* The gen of the own tag that this forward link of an origin told last, 0 if none. */
     int mm_data_tag_seen;                    /* 1 if this forward link of an origin told the tag of its process (REPLCONF mm-data-tag, mmDataTagLinkEnsure()). */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
