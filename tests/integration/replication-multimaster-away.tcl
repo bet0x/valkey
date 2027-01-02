@@ -4461,3 +4461,52 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
         foreach n $nodes {$n debug mm-tombstone-check}
     }
 }
+
+# For a mesh of 3: A writes the key lost, which only C gets, and loses it in a crash. Then A repairs with B and starts again cleanly.
+# C has no link, and A does not have it as upstream. Return the clients.
+proc mma_lost_write {nodes net} {
+    lassign $nodes A B C
+    for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+    mma_wait_settled $nodes
+    $A save
+    foreach {i j} {0 1 1 2} {mma_mark_link $net $i $j cut}
+    after 1200
+    $A set lost v
+    wait_for_condition 100 100 {[$C exists lost]} else {fail "C did not get the write"}
+    mma_mark_link $net 0 2 cut
+    $A replicaof remove {*}[mm_net_addr $net 2]
+    $A config rewrite
+    exec kill -9 [srv -2 pid]
+    restart_server -2 true false
+    set A [srv -2 client]
+    assert_equal {20 0} [list [mma_count $A old:*] [$A exists lost]]
+    mma_mark_link $net 0 1 heal
+    wait_for_condition 300 100 {[status $A mm_restart_repair] == 0} else {fail "no repair with B: [$A info multimaster]"}
+    after 1200
+    $A set later v
+    after 1500
+    $A config rewrite
+    restart_server -2 true false 1 save
+    set A [srv -2 client]
+    wait_for_condition 300 100 {[status $A master_link_status] eq {up}} else {fail "A has no link after the restart"}
+    after 1500
+    return [list $A $B $C]
+}
+
+# A wrote a key that only C has, lost it in a crash, and repaired with B. Then A starts again cleanly, so its data is from its last
+# save: also then C must offer its data, as A can lack own writes of an earlier process. Without the repair of a divergence
+# nothing else brings the key back.
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    test "MM away: a write that a node lost in a crash comes back also after a clean restart of the node" {
+        lassign [mma_lost_write $nodes $net] A B C
+        $A replicaof add {*}[mm_net_addr $net 2]
+        mm_net_heal $net
+        set nodes [list $A $B $C]
+        wait_for_condition 600 100 {
+            [lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1 && [mma_equal $nodes] && [$A exists lost]
+        } else {
+            fail "the lost write on A, B and C: [lmap n $nodes {$n exists lost}]"
+        }
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}

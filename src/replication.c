@@ -7809,7 +7809,9 @@ static int mmDataCoverClock(client *c, const char *value) {
  * node or comes on this link (mmDataCoverRaise()). "Applied" counts the ACKs of each process of this node. After a start
  * that is not from the last save before a shutdown (mm_dcover.lost_start) the data can lack frames that the last process
  * ACKed, so the clock counts only if the origin made it for this process (fresh: the first replay id of this process);
- * else *ask is set and the reply +MMDATAFRESH <boot> asks the origin for such a clock (upstreamRuntimeDataFresh()). */
+ * else *ask is set and the reply +MMDATAFRESH <boot> asks the origin for such a clock (upstreamRuntimeDataFresh()). Also while this
+ * node can lack own writes of an earlier process after a clean restart (mmAwayOwnLost()): the clock counts, but the origin must
+ * see that this node can lack writes, and offer a merge (upstreamRuntimeRestartMerge()). */
 static int mmDataCoverFrom(client *c, const char *value, const char *fresh, int *ask) {
     char *end;
     errno = 0;
@@ -7820,7 +7822,8 @@ static int mmDataCoverFrom(client *c, const char *value, const char *fresh, int 
     c->repl_data->mm_data_from = from;
     c->repl_data->mm_data_from_set = 1;
     c->repl_data->mm_data_from_fresh = !mm_dcover.lost_start || boot == server.rreplay_boot_seq;
-    *ask = !c->repl_data->mm_data_from_fresh;
+    uint64_t base, floor;
+    *ask = !c->repl_data->mm_data_from_fresh || (boot != server.rreplay_boot_seq && mmAwayOwnLost(&base, &floor));
     if (*ask) mm_dcover.fresh_asks++;
     return C_OK;
 }
