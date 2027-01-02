@@ -18409,6 +18409,9 @@ static dict *mvcc_peer_partial = NULL;
 static dict *mvcc_merge_partial = NULL;
 static uint64_t mvcc_merge_partial_start = 0;
 
+/* The keys of mvcc_merge_partial whose key clock (the value) is the clock of a deleted value (mvccMergePassedNote()). */
+static dict *mvcc_merge_passed = NULL;
+
 /* The keys whose value this merge made exact (mvccMergePartialExact()). */
 static dict *mvcc_merge_exact = NULL;
 
@@ -18432,6 +18435,22 @@ static uint64_t mvccPeerPartialGet(const rdbSaveInfo *rsi, sds mvcc_key) {
     return de ? dictGetUnsignedIntegerVal(de) : 0;
 }
 
+/* A local key with the state local (mvccPartialGet()) is complete on the peer, but it has no key clock there. Its local key clock
+ * is older than that state and than the GC floor of the peer: a later delete removed that value on the peer, a partial
+ * write made the key again, and the GC of the peer removed the key clock with the made-over mark (replicationMMOpsMakesKey()).
+ * If the RDB of the peer came before that GC, the key clock has the mark there, and this node takes it
+ * (mvccMergeTakeMadeOver()). The result must not depend on the time of the GC: if the key is complete after the merge,
+ * mvccMergePartialEnd() gives the local key clock the mark. Without the mark the digests of the two nodes stay different
+ * until the peer merges from this node. */
+static void mvccMergePassedNote(serverDb *db, robj *keyobj, sds mk, uint64_t local, const rdbSaveInfo *rsi) {
+    uint64_t clock = mvccGetOwnKeyClock(db->id, keyobj);
+    if (rsi == NULL || clock == 0 || clock >= local || clock >= rsi->mm_ops_floor || rdbInfoMVCCKeyClock(rsi, mk) || dbFind(db, objectGetVal(keyobj)) == NULL) return;
+    if (mvcc_merge_passed == NULL) mvcc_merge_passed = dictCreate(&mvccPartialDictType);
+    if (dictFind(mvcc_merge_passed, mk)) return;
+    dictAdd(mvcc_merge_passed, sdsdup(mk), NULL);
+    dictSetUnsignedIntegerVal(dictFind(mvcc_merge_passed, mk), clock);
+}
+
 /* A key of the peer RDB of a merge: note its state after the merge. A local key gets the lower clock of the two sides, and
  * a key without local state gets the clock of the peer. mvccMergePartialEnd() sets it: the steps after the load compare
  * the state of both sides from before the merge. */
@@ -18442,6 +18461,7 @@ static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi) 
     sds mk = mvccComposeKey(db->id, &keyobj);
     if (dictFind(mvccHeldKeys(), mk)) mvccHeldPut(&mvcc_held.seen, mk, 0);
     uint64_t local = mvccPartialGet(mk), peer = mvccPeerPartialGet(rsi, mk), since = local;
+    if (local && peer == 0) mvccMergePassedNote(db, &keyobj, mk, local, rsi);
     if (local > peer)
         since = peer;
     else if (local == 0 && peer && dbFind(db, key) == NULL && mvccGetOwnKeyClock(db->id, &keyobj) == 0 && !mmOpsMergeHasKey(db->id, key, sdslen(key)))
@@ -18538,7 +18558,21 @@ static void mvccMergePartialFree(void) {
     mvcc_merge_exact = NULL;
     if (mvcc_merge_partial) dictRelease(mvcc_merge_partial);
     if (mvcc_peer_partial) dictRelease(mvcc_peer_partial);
-    mvcc_merge_partial = mvcc_peer_partial = NULL;
+    if (mvcc_merge_passed) dictRelease(mvcc_merge_passed);
+    mvcc_merge_partial = mvcc_peer_partial = mvcc_merge_passed = NULL;
+}
+
+/* The key mk is complete after a merge: its key clock gets the made-over mark if it is still the clock of a deleted value
+ * (mvccMergePassedNote()). */
+static void mvccMergePassedMark(sds mk) {
+    dictEntry *de = mvcc_merge_passed ? dictFind(mvcc_merge_passed, mk) : NULL;
+    mvccKeyClockEntry *e = de ? mvccKcClock(server.mvcc_key_clock, mk) : NULL;
+    if (e == NULL || e->clock != dictGetUnsignedIntegerVal(de)) return;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    robj *keyobj = createStringObject(mk + sizeof(dbid_be), sdslen(mk) - sizeof(dbid_be));
+    mvccMarkKeyClockMadeOver((int)ntohu64(dbid_be), keyobj);
+    decrRefCount(keyobj);
 }
 
 /* The merge keeps or takes the value of a side that can lack older writes, or it holds the key: the key has the state
@@ -18672,6 +18706,7 @@ static void mvccMergePartialEnd(void) {
             mvccKeyClockEntry *e = now == 0 && since ? mvccKcClock(server.mvcc_key_clock, mk) : NULL;
             if (e && e->clock > mvcc_merge_partial_start) continue;
             mvccPartialSet(mk, since);
+            if (since == 0) mvccMergePassedMark(mk);
             mvccMergeNoteChangeOf(mk);
         }
         dictReleaseIterator(di);

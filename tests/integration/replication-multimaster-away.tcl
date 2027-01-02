@@ -1078,6 +1078,8 @@ proc mma_doubt_add {n type k} {
 # Only P asks for the repairs. R has P as its only upstream, and it has all frames and the GC settings of P, so it has the
 # same doubts. With its logs, R would apply the old deletes, and P would ask for one more repair of that real difference. R
 # must get the repaired data of P with a full sync after the merge of P, not only from one more repair.
+# P merges after the GC of A removed the key clocks with the made-over mark that A got in its merge: P must give its own key clocks
+# the mark then, or the key clocks stay different and P asks for a second round.
 if {[mm_net_supported]} {
 start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes multi-master-ops-keep-memory 0}} {
 mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
@@ -1126,6 +1128,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         $A set last a
         $P set lastp p
         $A config set mm-divergence-repair no
+        $P debug mm-repair-pause 1
         mm_net_heal $net
         wait_for_condition 300 100 {[$P get last] eq {a} && [$A get lastp] eq {p}} else {fail "no frames after the cut"}
         wait_for_condition 100 10 {[status $R mm_ops_in_doubt] == [status $P mm_ops_in_doubt]} else {
@@ -1135,6 +1138,11 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         $P select 5
         foreach type {str hash zset} {assert_equal 0 [$P exists flushed:$type]}
         $P select 9
+        wait_for_condition 300 100 {[count_log_message [expr {1-$size}] "completed: its lost frames are repaired"] > 0} else {fail "A did not merge from P"}
+        wait_for_condition 300 100 {[status $A mvcc_key_clock_entries] < [status $P mvcc_key_clock_entries] - 20} else {
+            fail "the GC of A did not remove the key clocks: [status $A mvcc_key_clock_entries], P [status $P mvcc_key_clock_entries]"
+        }
+        $P debug mm-repair-pause 0
         wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
         set bad {}
         foreach {op type cmd want} $mma_old_writes {foreach i {1 2 3} {foreach n $nodes {
@@ -1160,6 +1168,7 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         set doubts [status $P mm_ops_in_doubt]
         wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "the replica has other data than its primary"}
         assert_equal 0 [count_log_message [expr {-$size}] "for the repair of a divergence starts"]
+        assert_equal 0 [count_log_message 0 "ended, but the divergence stays"]
         after 6000
         assert_equal $repairs [lmap n $nodes {status $n mm_divergence_repairs}]
         assert_equal $doubts [status $P mm_ops_in_doubt]
